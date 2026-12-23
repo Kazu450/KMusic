@@ -19,12 +19,9 @@ class OnboardingScreen extends StatefulWidget {
 }
 
 class _OnboardingScreenState extends State<OnboardingScreen>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with WidgetsBindingObserver {
   int _step = 0;
-  static const int _totalSteps = 5;
-
-  final _nameController = TextEditingController();
-  late final AnimationController _pulseController;
+  static const int _totalSteps = 4;
 
   bool _audioGranted = false;
   bool _notificationsGranted = false;
@@ -37,21 +34,12 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _pulseController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2400),
-    )..repeat(reverse: true);
-    _nameController.addListener(() {
-      if (mounted) setState(() {});
-    });
     _refreshPermissions();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _pulseController.dispose();
-    _nameController.dispose();
     super.dispose();
   }
 
@@ -183,7 +171,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       }
     }
 
-    await controller.completeOnboarding(name: _nameController.text);
+    await controller.completeOnboarding();
     if (!_hasAddedOrScanned &&
         controller.allTracks.isEmpty &&
         (_audioGranted || !Platform.isAndroid)) {
@@ -226,13 +214,6 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     if (_step > 0) {
       setState(() => _step--);
     }
-  }
-
-  String _timeGreeting() {
-    final hour = DateTime.now().hour;
-    if (hour < 12) return 'Good morning';
-    if (hour < 18) return 'Good afternoon';
-    return 'Good evening';
   }
 
   @override
@@ -292,7 +273,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                         ),
                       ),
                       const SizedBox(width: 12),
-                      if (_step == 1 || _step == 2)
+                      if (_step == 1)
                         TextButton(
                           onPressed: _nextStep,
                           style: TextButton.styleFrom(
@@ -369,10 +350,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       case 0:
         return _buildWelcomeStep(p);
       case 1:
-        return _buildNameStep(p);
-      case 2:
         return _buildStyleStep(p, controller);
-      case 3:
+      case 2:
         return _buildPermissionsStep(p);
       default:
         return _buildLibrarySetupStep(p, controller);
@@ -384,39 +363,17 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 12),
-        AnimatedBuilder(
-          animation: _pulseController,
-          builder: (context, child) {
-            final glow = 0.08 + (_pulseController.value * 0.14);
-            final scale = 0.98 + (_pulseController.value * 0.04);
-            return Transform.scale(
-              scale: scale,
-              child: Container(
-                width: 68,
-                height: 68,
-                decoration: BoxDecoration(
-                  color: p.surface,
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(
-                    color: p.brandAccent.withValues(alpha: 0.28 + glow),
-                    width: 1.2,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: p.brandAccent.withValues(alpha: glow),
-                      blurRadius: 24,
-                      spreadRadius: 1,
-                    ),
-                  ],
-                ),
-                child: Icon(
-                  Icons.graphic_eq_rounded,
-                  size: 32,
-                  color: p.brandAccent,
-                ),
-              ),
-            );
-          },
+        _StaggerFade(
+          delayMs: 0,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(18),
+            child: Image.asset(
+              'assets/kmusic_launcher.png',
+              width: 76,
+              height: 76,
+              excludeFromSemantics: true,
+            ),
+          ),
         ),
         const SizedBox(height: 28),
         _StaggerFade(
@@ -436,7 +393,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         _StaggerFade(
           delayMs: 140,
           child: Text(
-            'Your local music library, elevated with lossless playback, word-synced lyrics, and a distraction-free AMOLED interface.',
+            'Play the music files already on your phone. Scan a folder or import tracks to get started.',
             style: TextStyle(fontSize: 14, color: p.textMuted, height: 1.5),
           ),
         ),
@@ -445,8 +402,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           delayMs: 220,
           child: _FeatureItem(
             icon: Icons.high_quality_outlined,
-            title: 'Lossless & Hi-Res Audio',
-            subtitle: 'FLAC, WAV, M4A, MP3, OGG, and OPUS with 5-band EQ',
+            title: 'See your audio specs',
+            subtitle: 'See the format, sample rate, and bitrate below the seek bar when available.',
           ),
         ),
         const SizedBox(height: 18),
@@ -454,8 +411,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           delayMs: 300,
           child: _FeatureItem(
             icon: Icons.lyrics_outlined,
-            title: 'Word-Synced Lyrics & Motion Art',
-            subtitle: 'Smooth animated lyrics and dynamic album backdrops',
+            title: 'Synced lyrics and animated artwork',
+            subtitle: 'Find synced lyrics and animated covers when available, or add your own.',
           ),
         ),
         const SizedBox(height: 18),
@@ -463,95 +420,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           delayMs: 380,
           child: _FeatureItem(
             icon: Icons.auto_graph_rounded,
-            title: 'Your Listening Rewind',
-            subtitle:
-                'Track top songs, artists, and albums with backup support',
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildNameStep(KazuPalette p) {
-    final trimmed = _nameController.text.trim();
-    final preview = trimmed.isEmpty
-        ? _timeGreeting()
-        : '${_timeGreeting()}, $trimmed';
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const SizedBox(height: 12),
-        Text(
-          'What should we call you?',
-          style: TextStyle(
-            fontSize: 28,
-            fontWeight: FontWeight.w800,
-            color: p.textPrimary,
-            letterSpacing: -0.6,
-            height: 1.15,
-          ),
-        ),
-        const SizedBox(height: 10),
-        Text(
-          'Personalize your Home greeting. You can change or clear this anytime in Settings.',
-          style: TextStyle(fontSize: 14, color: p.textMuted, height: 1.45),
-        ),
-        const SizedBox(height: 28),
-        TextField(
-          controller: _nameController,
-          autofocus: true,
-          textCapitalization: TextCapitalization.words,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (_) => _nextStep(),
-          style: TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-            color: p.textPrimary,
-          ),
-          decoration: const InputDecoration(
-            hintText: 'Enter your name',
-            prefixIcon: Icon(Icons.person_outline_rounded, size: 20),
-          ),
-        ),
-        const SizedBox(height: 22),
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 200),
-          child: Container(
-            key: ValueKey<String>(preview),
-            width: double.infinity,
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: p.surface,
-              borderRadius: BorderRadius.circular(KazuPalette.radiusCard),
-              border: Border.all(color: p.border, width: 1),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'HOME PREVIEW',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.0,
-                    color: p.textMuted,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  preview,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: p.textPrimary,
-                    letterSpacing: -0.3,
-                  ),
-                ),
-              ],
-            ),
+            title: 'Your listening Rewind',
+            subtitle: 'See your top songs, artists, and albums by month, year, or all time.',
           ),
         ),
       ],

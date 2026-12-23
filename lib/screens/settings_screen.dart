@@ -27,12 +27,12 @@ class SettingsScreen extends StatelessWidget {
           SleepTimerMode.off => 'Off',
           SleepTimerMode.endOfTrack => 'End of track',
           SleepTimerMode.minutes => () {
-              final r = controller.sleepRemaining;
-              if (r == null) return 'Active';
-              final mm = r.inMinutes.toString().padLeft(2, '0');
-              final ss = (r.inSeconds % 60).toString().padLeft(2, '0');
-              return '$mm:$ss remaining';
-            }(),
+            final r = controller.sleepRemaining;
+            if (r == null) return 'Active';
+            final mm = r.inMinutes.toString().padLeft(2, '0');
+            final ss = (r.inSeconds % 60).toString().padLeft(2, '0');
+            return '$mm:$ss remaining';
+          }(),
         };
 
         return ListView(
@@ -56,76 +56,24 @@ class SettingsScreen extends StatelessWidget {
             _SettingsGroup(
               children: [
                 _SettingsActionRow(
-                  title: 'Your name',
-                  subtitle: controller.userName.isEmpty
-                      ? 'Not set · tap to personalize greeting'
-                      : controller.userName,
-                  onTap: () async {
-                    final nameCtrl =
-                        TextEditingController(text: controller.userName);
-                    final saved = await showDialog<String>(
-                      context: context,
-                      builder: (ctx) => AlertDialog(
-                        title: Text(
-                          'Your Name',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: p.textPrimary,
-                          ),
-                        ),
-                        content: TextField(
-                          controller: nameCtrl,
-                          autofocus: true,
-                          textCapitalization: TextCapitalization.words,
-                          decoration: const InputDecoration(
-                            hintText: 'Enter your name',
-                          ),
-                          onSubmitted: (v) => Navigator.pop(ctx, v),
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx),
-                            child: const Text('Cancel'),
-                          ),
-                          ElevatedButton(
-                            onPressed: () =>
-                                Navigator.pop(ctx, nameCtrl.text),
-                            child: const Text('Save'),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (saved != null) {
-                      await controller.setUserName(saved);
-                    }
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
                   title: 'Player background',
                   subtitle: controller.playerBackgroundStyle.label,
                   onTap: () async {
                     final picked =
                         await showCleanOptionSheet<PlayerBackgroundStyle>(
-                      context: context,
-                      title: 'Player Background',
-                      selectedValue: controller.playerBackgroundStyle,
-                      options: PlayerBackgroundStyle.values
-                          .map(
-                            (s) => CleanSheetOption<PlayerBackgroundStyle>(
-                              value: s,
-                              label: s.label,
-                              subtitle: s.subtitle,
-                            ),
-                          )
-                          .toList(),
-                    );
+                          context: context,
+                          title: 'Player Background',
+                          selectedValue: controller.playerBackgroundStyle,
+                          options: PlayerBackgroundStyle.values
+                              .map(
+                                (s) => CleanSheetOption<PlayerBackgroundStyle>(
+                                  value: s,
+                                  label: s.label,
+                                  subtitle: s.subtitle,
+                                ),
+                              )
+                              .toList(),
+                        );
                     if (picked != null) {
                       await controller.setPlayerBackgroundStyle(picked);
                     }
@@ -151,7 +99,8 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 _SettingsSwitchRow(
                   title: 'Animated Artwork Canvas',
-                  subtitle: 'Ambient color backdrop and uploaded video or GIF loops',
+                  subtitle:
+                      'Ambient color backdrop and uploaded video or GIF loops',
                   value: controller.animatedCanvasEnabled,
                   onChanged: controller.setAnimatedCanvasEnabled,
                 ),
@@ -170,7 +119,8 @@ class SettingsScreen extends StatelessWidget {
                       title: 'Animated Artwork Quality',
                       selectedValue: controller.animatedArtworkQuality,
                       options: [
-                        for (final quality in StorageService.animatedArtworkQualities)
+                        for (final quality
+                            in StorageService.animatedArtworkQualities)
                           CleanSheetOption<int>(
                             value: quality,
                             label: '${quality}p',
@@ -191,7 +141,8 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 _SettingsSwitchRow(
                   title: 'Show audio specs in player',
-                  subtitle: 'Display format, sample rate, and kbps on Now Playing',
+                  subtitle:
+                      'Display format, sample rate, and kbps on Now Playing',
                   value: controller.showPlayerAudioSpecs,
                   onChanged: controller.setShowPlayerAudioSpecs,
                 ),
@@ -203,7 +154,8 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 _SettingsSwitchRow(
                   title: 'Auto-fetch Synced Lyrics',
-                  subtitle: 'Automatically fetch word-synced and line-synced lyrics',
+                  subtitle:
+                      'Automatically fetch word-synced and line-synced lyrics',
                   value: controller.autoFetchLyrics,
                   onChanged: controller.setAutoFetchLyrics,
                 ),
@@ -223,19 +175,20 @@ class SettingsScreen extends StatelessWidget {
                       context: context,
                       title: 'Lyrics Timing Offset',
                       selectedValue: controller.lyricsOffsetMs,
-                      options: const [-500, -300, -200, -100, 0, 100, 200, 300, 500]
-                          .map(
-                            (v) => CleanSheetOption<int>(
-                              value: v,
-                              label: v == 0
-                                  ? 'No offset'
-                                  : '${v > 0 ? '+' : ''}$v ms',
-                              subtitle: v > 0
-                                  ? 'Lyrics appear earlier'
-                                  : (v < 0 ? 'Lyrics appear later' : null),
-                            ),
-                          )
-                          .toList(),
+                      options:
+                          const [-500, -300, -200, -100, 0, 100, 200, 300, 500]
+                              .map(
+                                (v) => CleanSheetOption<int>(
+                                  value: v,
+                                  label: v == 0
+                                      ? 'No offset'
+                                      : '${v > 0 ? '+' : ''}$v ms',
+                                  subtitle: v > 0
+                                      ? 'Lyrics appear earlier'
+                                      : (v < 0 ? 'Lyrics appear later' : null),
+                                ),
+                              )
+                              .toList(),
                     );
                     if (picked != null) {
                       await controller.setLyricsOffsetMs(picked);
@@ -342,7 +295,8 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 _SettingsActionRow(
                   title: 'Clear library index',
-                  subtitle: 'Removes tracks from app index without deleting files',
+                  subtitle:
+                      'Removes tracks from app index without deleting files',
                   onTap: () async {
                     await controller.clearLibrary();
                     if (context.mounted) {
@@ -359,8 +313,7 @@ class SettingsScreen extends StatelessWidget {
               children: [
                 _SettingsSwitchRow(
                   title: 'Persistent queue',
-                  subtitle:
-                      'Remember your playback queue and position across restarts',
+                  subtitle: 'Remember your playback queue and position across restarts',
                   value: controller.persistentQueue,
                   onChanged: controller.setPersistentQueue,
                 ),
@@ -429,7 +382,8 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 _SettingsActionRow(
                   title: 'Export Rewind backup',
-                  subtitle: 'Save listening history, playlists & favorites (.json)',
+                  subtitle:
+                      'Save listening history, playlists & favorites (.json)',
                   busySubtitle: 'Exporting backup…',
                   onAsyncTap: () async {
                     final saved = await controller.exportHistoryBackup();
@@ -489,10 +443,7 @@ class SettingsScreen extends StatelessWidget {
                       const SizedBox(height: 4),
                       Text(
                         'Version 1.0.0 · Local lossless and compressed audio player',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: p.textMuted,
-                        ),
+                        style: TextStyle(fontSize: 12, color: p.textMuted),
                       ),
                     ],
                   ),
@@ -504,6 +455,7 @@ class SettingsScreen extends StatelessWidget {
       },
     );
   }
+
   Future<void> _showHiddenAlbumsSheet(
     BuildContext context,
     MusicController controller,
@@ -727,7 +679,9 @@ class _SettingsActionRowState extends State<_SettingsActionRow> {
     final p = context.palette;
     final busy = _busy || widget.busy;
     return InkWell(
-      onTap: busy ? null : (widget.onAsyncTap == null ? widget.onTap : _runAction),
+      onTap: busy
+          ? null
+          : (widget.onAsyncTap == null ? widget.onTap : _runAction),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         child: Row(
@@ -746,11 +700,10 @@ class _SettingsActionRowState extends State<_SettingsActionRow> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    busy ? widget.busySubtitle ?? widget.subtitle : widget.subtitle,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: p.textMuted,
-                    ),
+                    busy
+                        ? widget.busySubtitle ?? widget.subtitle
+                        : widget.subtitle,
+                    style: TextStyle(fontSize: 12, color: p.textMuted),
                   ),
                 ],
               ),
@@ -801,10 +754,7 @@ class _SettingsSwitchRow extends StatelessWidget {
                 const SizedBox(height: 2),
                 Text(
                   subtitle,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: p.textMuted,
-                  ),
+                  style: TextStyle(fontSize: 12, color: p.textMuted),
                 ),
               ],
             ),

@@ -123,7 +123,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
       setState(() {
         _albumName = result.album;
         _artistName = result.artist;
-        if (result.artworkPath != null) {
+        if (result.artworkRestored || result.artworkPath != null) {
           _artworkPath = result.artworkPath;
         }
       });

@@ -410,7 +410,7 @@ class LibraryScanner {
         sampleRateHz: sampleRateHz,
         fileSizeBytes: stat.size,
         folderPath: p.dirname(file.path),
-        dateAdded: stat.modified.year > 1970 ? stat.modified : DateTime.now(),
+        dateAdded: stat.modified,
         artworkPath: artworkPath,
       );
     } catch (_) {

@@ -133,6 +133,39 @@ class StorageService {
     return StorageService(prefs, dir);
   }
 
+  Map<String, dynamic>? loadMetadataDefaults(String trackId) {
+    final raw = _prefs.getString('kazu_metadata_defaults_$trackId');
+    if (raw == null) return null;
+    try {
+      return jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveMetadataDefaults(
+    String trackId,
+    Map<String, dynamic> defaults,
+  ) async {
+    if (!await _prefs.setString(
+      'kazu_metadata_defaults_$trackId',
+      jsonEncode(defaults),
+    )) {
+      throw const FileSystemException('Could not save original metadata');
+    }
+  }
+
+  Future<String?> preserveMetadataArtwork(String? artworkPath) async {
+    if (artworkPath == null) return null;
+    final original = File(artworkPath);
+    final directory = await Directory(
+      p.join(_appDocDir.path, 'metadata_original_artwork'),
+    ).create(recursive: true);
+    final retained = File(p.join(directory.path, p.basename(artworkPath)));
+    if (!await retained.exists()) await original.copy(retained.path);
+    return retained.path;
+  }
+
   File get _tracksFile => File(p.join(_appDocDir.path, 'kazu_tracks.json'));
   File get _playlistsFile =>
       File(p.join(_appDocDir.path, 'kazu_playlists.json'));
@@ -316,7 +349,7 @@ class StorageService {
       _prefs.setBool(_keyColorMiniPlayer, enabled);
 
   bool loadShowPlayerAudioSpecs() =>
-      _prefs.getBool(_keyShowPlayerSpecs) ?? false;
+      _prefs.getBool(_keyShowPlayerSpecs) ?? true;
   Future<void> saveShowPlayerAudioSpecs(bool enabled) =>
       _prefs.setBool(_keyShowPlayerSpecs, enabled);
 

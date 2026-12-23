@@ -92,7 +92,7 @@ class MusicController extends ChangeNotifier {
 
   bool _isAmoledDark = true;
   PlayerBackgroundStyle _playerBackgroundStyle = PlayerBackgroundStyle.gradient;
-  bool _showPlayerAudioSpecs = false;
+  bool _showPlayerAudioSpecs = true;
   bool _colorMiniPlayer = true;
   String? _miniPlayerTintTrackId;
   int _miniPlayerTintRequest = 0;
@@ -285,7 +285,7 @@ class MusicController extends ChangeNotifier {
     final cached = _cachedRecentlyAddedTracks;
     if (cached != null) return cached;
     final list = List<AudioTrack>.from(_tracks)
-      ..sort((a, b) => b.dateAdded.compareTo(a.dateAdded));
+      ..sort(AudioTrack.compareRecentlyAdded);
     _cachedRecentlyAddedTracks = list;
     return list;
   }
@@ -768,7 +768,7 @@ class MusicController extends ChangeNotifier {
         case LibrarySortField.album:
           cmp = a.album.toLowerCase().compareTo(b.album.toLowerCase());
         case LibrarySortField.dateAdded:
-          cmp = a.dateAdded.compareTo(b.dateAdded);
+          cmp = -AudioTrack.compareRecentlyAdded(a, b);
         case LibrarySortField.format:
           cmp = a.format.compareTo(b.format);
         case LibrarySortField.duration:
@@ -2989,6 +2989,257 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
+  AudioTrack? originalMetadata(String trackId) {
+    final snapshot = _storage.loadMetadataDefaults(trackId);
+    if (snapshot == null) return null;
+    return AudioTrack.fromJson(snapshot);
+  }
+
+  AudioTrack? originalGroupMetadata(Set<String> trackIds) {
+    for (final track in _tracks) {
+      if (!trackIds.contains(track.id)) continue;
+      final original = originalMetadata(track.id);
+      if (original != null) return original;
+    }
+    return null;
+  }
+
+  String? defaultAlbumArtwork(AudioTrack? original, String? currentArtwork) {
+    if (original == null ||
+        _storage.loadMetadataDefaults(original.id)?['coverCaptured'] != true) {
+      return currentArtwork;
+    }
+    return original.artworkPath;
+  }
+
+  Set<String> primaryArtistTrackIds(String artistId) => {
+    for (final track in _tracks)
+      if (track.primaryArtistId == artistId) track.id,
+  };
+
+  Future<void> _rememberMetadataDefaults(
+    AudioTrack track, {
+    bool changingArtwork = false,
+  }) async {
+    final previous = _storage.loadMetadataDefaults(track.id);
+    if (previous != null &&
+        (!changingArtwork || previous['coverCaptured'] == true)) {
+      return;
+    }
+
+    final defaults = previous ?? track.toJson();
+    if (previous == null) {
+      defaults['originalTextTags'] = await readEditableTagDefaults(
+        track.filePath,
+      );
+    }
+    if (changingArtwork) {
+      defaults['artworkPath'] = await _storage.preserveMetadataArtwork(
+        track.artworkPath,
+      );
+      defaults['coverCaptured'] = true;
+    }
+    await _storage.saveMetadataDefaults(track.id, defaults);
+  }
+
+  Future<({AudioTrack? track, String? error})> restoreMetadataDefaults(
+    String scope,
+    Set<String> trackIds, {
+    String? artistName,
+    String? artistId,
+    String? albumName,
+  }) async {
+    final targets = _tracks
+        .where((track) => trackIds.contains(track.id))
+        .toList();
+    if (targets.isEmpty) {
+      if (scope == 'artist' && artistId != null && artistName != null) {
+        final representative = artistById(artistId)?.tracks.firstOrNull;
+        if (representative != null) {
+          final key = _artistStorageKey(artistName, artistId);
+          await _storage.saveCustomArtistPhoto(key, null);
+          await _storage.saveCustomArtistGenre(key, null);
+          _invalidateCatalogViews();
+          notifyListeners();
+          _rescanRestoredArtist(artistName, artistId);
+          return (track: representative, error: null);
+        }
+      }
+      return (track: null, error: 'No matching audio files found');
+    }
+    final originals = <String, AudioTrack>{};
+    final edits = <({AudioTagTarget file, AudioTagChanges changes})>[];
+    for (final track in targets) {
+      final snapshot = _storage.loadMetadataDefaults(track.id);
+      if (snapshot == null) continue;
+      final original = AudioTrack.fromJson(snapshot);
+      originals[track.id] = original;
+      final coverCaptured =
+          scope == 'album' && snapshot['coverCaptured'] == true;
+      final coverPath = coverCaptured ? original.artworkPath : null;
+      Picture? artwork;
+      if (coverPath != null) {
+        try {
+          final bytes = await File(coverPath).readAsBytes();
+          final mime = p.extension(coverPath).toLowerCase() == '.png'
+              ? 'image/png'
+              : 'image/jpeg';
+          artwork = Picture(bytes, mime, PictureType.coverFront);
+        } catch (_) {
+          return (track: null, error: 'The original cover is unavailable');
+        }
+      }
+      final song = scope == 'track';
+      final album = scope == 'album';
+      final titleChanged = song && track.title != original.title;
+      final albumChanged = (song || album) && track.album != original.album;
+      final artistChanged =
+          track.nowPlayingArtistCredit != original.nowPlayingArtistCredit;
+      final originalTags =
+          snapshot['originalTextTags'] as Map<String, dynamic>?;
+      edits.add((
+        file: (path: track.filePath, dateAdded: track.dateAdded),
+        changes: AudioTagChanges(
+          title: titleChanged && originalTags == null ? original.title : null,
+          artist: artistChanged && originalTags == null
+              ? original.nowPlayingArtistCredit
+              : null,
+          album: albumChanged && originalTags == null ? original.album : null,
+          originalTextTags: {
+            if (originalTags != null) ...{
+              if (titleChanged) 'title': originalTags['title'],
+              if (artistChanged) 'artist': originalTags['artist'],
+              if (albumChanged) 'album': originalTags['album'],
+            },
+          },
+          trackNumber: song && track.trackNumber != original.trackNumber
+              ? (value: original.trackNumber)
+              : null,
+          year: (song || album) && track.year != original.year
+              ? (value: original.year)
+              : null,
+          genre: song && track.genre != original.genre
+              ? (value: original.genre)
+              : null,
+          releaseType: album && track.releaseType != original.releaseType
+              ? (value: original.releaseType)
+              : null,
+          artwork: artwork,
+          clearArtwork: coverCaptured && coverPath == null,
+        ),
+      ));
+    }
+
+    if (edits.any((edit) => edit.changes.hasChanges) &&
+        !await _ensureTagWritePermission()) {
+      return (
+        track: null,
+        error: 'Allow "All files access" in Settings, then tap Save again',
+      );
+    }
+
+    final restored = <AudioTrack>[];
+    String? error;
+    final results = edits.isEmpty
+        ? <AudioTagResult>[]
+        : await writeAudioTagEdits(edits);
+    var index = 0;
+    for (final track in targets) {
+      final original = originals[track.id];
+      if (original == null) {
+        restored.add(track);
+        continue;
+      }
+      final edit = edits[index];
+      final result = results[index++];
+      if (result.bytes == null) {
+        error ??= '${p.basename(track.filePath)}: ${result.error}';
+        continue;
+      }
+      final restoreCover =
+          scope == 'album' &&
+          _storage.loadMetadataDefaults(track.id)?['coverCaptured'] == true;
+      restored.add(
+        track.copyWith(
+          artworkPath: restoreCover ? original.artworkPath : null,
+          clearArtwork: restoreCover && original.artworkPath == null,
+          localArtistId: scope == 'artist' ? original.localArtistId : null,
+          clearLocalArtistId:
+              scope == 'artist' && original.localArtistId == null,
+          fileSizeBytes: result.bytes,
+        ),
+      );
+      if (edit.changes.hasChanges)
+        unawaited(_notifyMediaScanner(track.filePath));
+    }
+
+    final rescanned = await _scanner.refreshLibraryTags(restored);
+    final updatedById = {for (final track in rescanned) track.id: track};
+    _tracks = _tracks.map((track) => updatedById[track.id] ?? track).toList();
+    if (_currentTrack case final current?) {
+      _currentTrack = updatedById[current.id] ?? current;
+    }
+    _audioHandler.updateTracksMetadata(updatedById);
+    if (error == null && artistName != null && artistId != null) {
+      if (scope == 'artist') {
+        final key = _artistStorageKey(artistName, artistId);
+        await _storage.saveCustomArtistPhoto(key, null);
+        await _storage.saveCustomArtistGenre(key, null);
+      } else if (scope == 'album' && albumName != null) {
+        final key = _albumMetadataKey(albumName, artistName, artistId);
+        await _storage.saveCustomAlbumReleaseType(key, null);
+        await _storage.saveCustomAlbumReleaseYear(key, null);
+      }
+    }
+    await _storage.saveTracks(_tracks);
+    _invalidateLibraryCache();
+    if (_currentTrack case final current?) {
+      if (updatedById.containsKey(current.id)) {
+        _syncCurrentTrackCanvasState(current);
+        unawaited(_loadArtworkPalette(current));
+      }
+    }
+    notifyListeners();
+
+    final restoredTrack = rescanned.firstOrNull;
+    if (restoredTrack != null) {
+      if (scope == 'artist') {
+        _rescanRestoredArtist(
+          restoredTrack.artist,
+          restoredTrack.primaryArtistId,
+        );
+      } else {
+        unawaited(_rescanRestoredAlbums(rescanned));
+      }
+    }
+    return (track: restoredTrack, error: error);
+  }
+
+  void _rescanRestoredArtist(String artist, String artistId) {
+    unawaited(
+      fetchArtistProfilePhoto(
+        artist,
+        artistId: artistId,
+      ).then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+    );
+  }
+
+  Future<void> _rescanRestoredAlbums(List<AudioTrack> tracks) async {
+    final seen = <(String, String)>{};
+    for (final track in tracks) {
+      if (!seen.add((track.album, track.artist))) continue;
+      try {
+        await scanSingleAlbumCatalog(
+          track.album,
+          track.artist,
+          sampleTrackTitle: track.title,
+        );
+      } catch (_) {
+        // The local tag rescan has already finished. An online lookup can be retried.
+      }
+    }
+  }
+
   Future<({bool wroteFile, String? error})> updateAlbumMetadata({
     required String oldAlbum,
     required String oldArtist,
@@ -3085,6 +3336,9 @@ class MusicController extends ChangeNotifier {
 
     final List<AudioTagResult> results;
     try {
+      for (final track in targets) {
+        await _rememberMetadataDefaults(track, changingArtwork: artworkChanged);
+      }
       results = await writeEditedAudioTags(
         [
           for (final track in targets)
@@ -3257,6 +3511,7 @@ class MusicController extends ChangeNotifier {
             fileWritten = true;
             break;
           }
+          await _rememberMetadataDefaults(track);
           final result = (await writeEditedAudioTags(
             [(path: track.filePath, dateAdded: track.dateAdded)],
             AudioTagChanges(
@@ -3345,6 +3600,7 @@ class MusicController extends ChangeNotifier {
       final updatedById = <String, AudioTrack>{};
       for (final track in _tracks) {
         if (track.primaryArtistId == artistId) {
+          await _rememberMetadataDefaults(track);
           final ids = Map<String, String>.of(track.embeddedArtistIds);
           if (ids.remove(track.artist) case final String embeddedId) {
             ids[trimmedArtist] = embeddedId;
@@ -3360,8 +3616,12 @@ class MusicController extends ChangeNotifier {
             _currentTrack = nextTrack;
           }
           try {
-            await writeArtistTag(track.filePath, trimmedArtist);
-            unawaited(_notifyMediaScanner(track.filePath));
+            final result = (await writeEditedAudioTags([
+              (path: track.filePath, dateAdded: track.dateAdded),
+            ], AudioTagChanges(artist: trimmedArtist))).single;
+            if (result.bytes != null) {
+              unawaited(_notifyMediaScanner(track.filePath));
+            }
           } catch (_) {
             // Read-only paths still retain updated app library metadata.
           }
@@ -3871,11 +4131,7 @@ class MusicController extends ChangeNotifier {
     }
   }
 
-  Future<void> completeOnboarding({String? name}) async {
-    if (name != null) {
-      _userName = name.trim();
-      await _storage.saveUserName(_userName);
-    }
+  Future<void> completeOnboarding() async {
     _onboardingCompleted = true;
     await _storage.saveOnboardingCompleted(true);
     notifyListeners();

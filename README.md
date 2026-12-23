@@ -23,7 +23,7 @@ KMusic is an Android player for the music files you keep on your phone. Scan fol
 
 ## Install on Android
 
-When an APK is published, download it from [GitHub Releases](https://github.com/Kazu450/KMusic/releases). If Android shows **App scan recommended**, tap **Scan app** and wait for the result.
+[Download the latest KMusic APK](https://github.com/Kazu450/KMusic/releases/latest). If Android shows **App scan recommended**, tap **Scan app** and wait for the result.
 
 ## Build from source
 

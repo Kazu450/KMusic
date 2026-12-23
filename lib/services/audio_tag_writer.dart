@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -20,6 +21,8 @@ class AudioTagChanges {
     this.genre,
     this.releaseType,
     this.artwork,
+    this.clearArtwork = false,
+    this.originalTextTags = const {},
   });
 
   final String? title;
@@ -30,6 +33,20 @@ class AudioTagChanges {
   final ({String? value})? genre;
   final ({String? value})? releaseType;
   final Picture? artwork;
+  final bool clearArtwork;
+  final Map<String, dynamic> originalTextTags;
+
+  bool get hasChanges =>
+      title != null ||
+      artist != null ||
+      album != null ||
+      trackNumber != null ||
+      year != null ||
+      genre != null ||
+      releaseType != null ||
+      artwork != null ||
+      clearArtwork ||
+      originalTextTags.isNotEmpty;
 }
 
 Future<void> _audioEditTail = Future.value();
@@ -37,22 +54,34 @@ Future<void> _audioEditTail = Future.value();
 /// Keep edits serialized across screens and run synchronous tag codecs off the UI.
 Future<T> runAudioFileEdit<T>(Future<T> Function() operation) {
   final edit = _audioEditTail.then((_) => Isolate.run(operation));
-  _audioEditTail = edit.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+  _audioEditTail = edit.then<void>(
+    (_) {},
+    onError: (Object _, StackTrace _) {},
+  );
   return edit;
 }
 
 Future<List<AudioTagResult>> writeEditedAudioTags(
   List<AudioTagTarget> files,
   AudioTagChanges changes,
-) => runAudioFileEdit(() => _writeEditedAudioTags(files, changes));
+) => writeAudioTagEdits([
+  for (final file in files) (file: file, changes: changes),
+]);
+
+Future<List<AudioTagResult>> writeAudioTagEdits(
+  List<({AudioTagTarget file, AudioTagChanges changes})> edits,
+) => runAudioFileEdit(() => _writeEditedAudioTags(edits));
 
 Future<List<AudioTagResult>> _writeEditedAudioTags(
-  List<AudioTagTarget> files,
-  AudioTagChanges changes,
+  List<({AudioTagTarget file, AudioTagChanges changes})> edits,
 ) async {
   final results = <AudioTagResult>[];
-  for (final file in files) {
+  for (final (:file, :changes) in edits) {
     try {
+      if (!changes.hasChanges) {
+        results.add((bytes: await File(file.path).length(), error: null));
+        continue;
+      }
       final bytes = await writeAudioTags(
         File(file.path),
         dateAdded: file.dateAdded,
@@ -77,26 +106,46 @@ Future<List<AudioTagResult>> _writeEditedAudioTags(
             setEmbeddedReleaseType(meta, releaseType.value);
           }
           if (changes.artwork case final artwork?) meta.setPictures([artwork]);
+          if (changes.clearArtwork) meta.setPictures([]);
+          _restoreTextTags(meta, changes.originalTextTags);
         },
-        verifyExtra: changes.releaseType == null ? null : (staged) =>
-            embeddedReleaseType(readAllMetadata(staged, getImage: false)) ==
-                changes.releaseType!.value,
-        verifyArtwork: changes.artwork != null,
+        verifyExtra:
+            changes.releaseType == null && changes.originalTextTags.isEmpty
+            ? null
+            : (staged) {
+                final raw = readAllMetadata(staged, getImage: false);
+                if (changes.releaseType != null &&
+                    embeddedReleaseType(raw) != changes.releaseType!.value) {
+                  return false;
+                }
+                if (changes.originalTextTags.isEmpty) return true;
+                final restored = _editableTextTags(raw);
+                return changes.originalTextTags.entries.every(
+                  (entry) =>
+                      jsonEncode(restored[entry.key]) ==
+                      jsonEncode(entry.value),
+                );
+              },
+        verifyArtwork: changes.artwork != null || changes.clearArtwork,
         verify: (tags) =>
             (changes.title == null || tags.title?.trim() == changes.title) &&
             (changes.album == null || tags.album?.trim() == changes.album) &&
             (changes.artist == null || tags.artist?.trim() == changes.artist) &&
             (changes.trackNumber == null ||
                 tags.trackNumber == changes.trackNumber!.value) &&
-            (changes.year == null || editableTagYear(tags) == changes.year!.value) &&
+            (changes.year == null ||
+                editableTagYear(tags) == changes.year!.value) &&
             (changes.genre == null ||
                 (changes.genre!.value == null
                     ? tags.genres.isEmpty
                     : tags.genres.map((genre) => genre.trim()).join(', ') ==
-                        changes.genre!.value)) &&
+                          changes.genre!.value)) &&
+            (!changes.clearArtwork || tags.pictures.isEmpty) &&
             (changes.artwork == null ||
-                tags.pictures.any((picture) =>
-                    _sameBytes(picture.bytes, changes.artwork!.bytes))),
+                tags.pictures.any(
+                  (picture) =>
+                      _sameBytes(picture.bytes, changes.artwork!.bytes),
+                )),
       );
       results.add((bytes: bytes, error: null));
     } catch (error) {
@@ -111,6 +160,71 @@ Future<List<AudioTagResult>> _writeEditedAudioTags(
     }
   }
   return results;
+}
+
+Future<Map<String, dynamic>?> readEditableTagDefaults(String path) =>
+    Isolate.run(() {
+      try {
+        return _editableTextTags(readAllMetadata(File(path), getImage: false));
+      } catch (_) {
+        return null;
+      }
+    });
+
+Map<String, dynamic> _editableTextTags(ParserTag tags) => switch (tags) {
+  Mp3Metadata() => {
+    'title': tags.songName,
+    'album': tags.album,
+    'artist': [tags.leadPerformer, tags.bandOrOrchestra],
+  },
+  VorbisMetadata() => {
+    'title': tags.title,
+    'album': tags.album,
+    'artist': [tags.artist, tags.albumArtist, tags.performer],
+  },
+  Mp4Metadata() => {
+    'title': tags.title,
+    'album': tags.album,
+    'artist': tags.artist,
+  },
+  RiffMetadata() => {
+    'title': tags.title,
+    'album': tags.album,
+    'artist': tags.artist,
+  },
+  ApeMetadata() => {
+    'title': tags.title,
+    'album': tags.album,
+    'artist': tags.artist,
+  },
+};
+
+void _restoreTextTags(ParserTag tags, Map<String, dynamic> defaults) {
+  if (tags is VorbisMetadata) {
+    if (defaults.containsKey('title'))
+      tags.title = List<String>.from(defaults['title'] as List);
+    if (defaults.containsKey('album'))
+      tags.album = List<String>.from(defaults['album'] as List);
+    if (defaults['artist'] case final List credits) {
+      tags.artist = List<String>.from(credits[0] as List);
+      tags.albumArtist = List<String>.from(credits[1] as List);
+      tags.performer = List<String>.from(credits[2] as List);
+    }
+    return;
+  }
+
+  if (defaults.containsKey('title'))
+    tags.setTitle(defaults['title'] as String?);
+  if (defaults.containsKey('album'))
+    tags.setAlbum(defaults['album'] as String?);
+  if (!defaults.containsKey('artist')) return;
+  if (tags is Mp3Metadata) {
+    final credits = defaults['artist'] as List;
+    tags.leadPerformer = credits[0] as String?;
+    tags.bandOrOrchestra = credits[1] as String?;
+    return;
+  }
+  tags.setArtist(defaults['artist'] as String?);
 }
 
 bool _sameBytes(List<int> a, List<int> b) {
@@ -138,16 +252,6 @@ void _setArtist(ParserTag tags, String artist) {
       tags.artist = artist;
   }
 }
-
-Future<void> writeArtistTag(String path, String artist) => runAudioFileEdit(
-      () async {
-        final file = File(path);
-        if (!await file.exists()) return;
-        final original = await file.lastModified();
-        updateMetadata(file, (tags) => _setArtist(tags, artist));
-        await file.setLastModified(original);
-      },
-    );
 
 /// Checks the rewritten tags and preserves the library date before replacing
 /// the original file. A failed or unsupported write leaves the original intact.
@@ -177,7 +281,9 @@ Future<int> writeAudioTags(
         case ApeMetadata():
           ApeWriter().writeContents(source, staged, tags);
         default:
-          throw const FormatException('The audio format does not support editing tags');
+          throw const FormatException(
+            'The audio format does not support editing tags',
+          );
       }
     },
     verify: (staged) =>
@@ -230,7 +336,11 @@ Future<int> rewriteVerifiedAudioFile(
         current.size != original.size) {
       throw const FileSystemException('Audio file changed while saving');
     }
-    await staged.rename(file.path);
+    final installed = await staged.rename(file.path);
+    // Some storage providers update the timestamp when replacing a file.
+    if (!(await installed.lastModified()).isAtSameMomentAs(dateAdded)) {
+      await installed.setLastModified(dateAdded);
+    }
     return size;
   } finally {
     try {
@@ -259,15 +369,14 @@ String? _releaseTypeFromLine(String line) {
 
 String? embeddedReleaseType(ParserTag tags) {
   final value = switch (tags) {
-    Mp3Metadata() => tags.contentGroupDescription
-        ?.split('\n')
-        .map(_releaseTypeFromLine)
-        .whereType<String>()
-        .lastOrNull,
-    VorbisMetadata() => tags.description
-        .map(_releaseTypeFromLine)
-        .whereType<String>()
-        .lastOrNull,
+    Mp3Metadata() =>
+      tags.contentGroupDescription
+          ?.split('\n')
+          .map(_releaseTypeFromLine)
+          .whereType<String>()
+          .lastOrNull,
+    VorbisMetadata() =>
+      tags.description.map(_releaseTypeFromLine).whereType<String>().lastOrNull,
     ApeMetadata() => tags.unknowns['KAZU_RELEASE_TYPE'],
     RiffMetadata() => tags.unknowns['IKRT'],
     _ => null,

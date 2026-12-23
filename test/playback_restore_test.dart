@@ -26,6 +26,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('audio specs default to on and an explicit opt-out persists', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs, Directory.systemTemp);
+    expect(storage.loadShowPlayerAudioSpecs(), isTrue);
+    await storage.saveShowPlayerAudioSpecs(false);
+    expect(StorageService(prefs, Directory.systemTemp).loadShowPlayerAudioSpecs(), isFalse);
+  });
+
   test('album color for the mini player defaults on and persists', () async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();

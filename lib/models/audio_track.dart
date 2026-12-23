@@ -26,10 +26,7 @@ enum LibrarySortField {
   final String label;
 }
 
-enum CollectionViewMode {
-  list,
-  grid,
-}
+enum CollectionViewMode { list, grid }
 
 enum CollectionSortField {
   recents('Recents'),
@@ -99,8 +96,7 @@ class AudioTrack {
     final seen = <String>{};
     final result = <String>[];
     for (final part in raw.split(RegExp(r'[;/,|]'))) {
-      final cleaned =
-          part.trim().replaceAll(RegExp(r'^\(\d+\)\s*'), '').trim();
+      final cleaned = part.trim().replaceAll(RegExp(r'^\(\d+\)\s*'), '').trim();
       if (cleaned.isEmpty) continue;
       if (RegExp(r'^\d+$').hasMatch(cleaned)) continue;
       final lower = cleaned.toLowerCase();
@@ -119,10 +115,7 @@ class AudioTrack {
 
     void addRaw(String raw) {
       final normalized = raw.replaceAll(
-        RegExp(
-          r'\s+(?:feat\.?|ft\.?|featuring|with)\s+',
-          caseSensitive: false,
-        ),
+        RegExp(r'\s+(?:feat\.?|ft\.?|featuring|with)\s+', caseSensitive: false),
         ', ',
       );
       for (final part in _splitCollaborators(normalized)) {
@@ -167,10 +160,7 @@ class AudioTrack {
 
     void addRaw(String raw) {
       final normalized = raw.replaceAll(
-        RegExp(
-          r'\s+(?:feat\.?|ft\.?|featuring|with)\s+',
-          caseSensitive: false,
-        ),
+        RegExp(r'\s+(?:feat\.?|ft\.?|featuring|with)\s+', caseSensitive: false),
         ', ',
       );
       for (final part in _splitCollaborators(normalized)) {
@@ -202,16 +192,14 @@ class AudioTrack {
 
   /// All credited artists for display and navigation: primary `artist`(s) plus
   /// any extracted `featuredArtists`, deduplicated case-insensitively.
-  List<String> get allArtists => extractAllArtists(
-        artist: artist,
-        title: title,
-        performers: performers,
-      );
+  List<String> get allArtists =>
+      extractAllArtists(artist: artist, title: title, performers: performers);
 
   static String normalizeArtistName(String name) =>
       name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
 
-  static String legacyArtistId(String name) => 'name:${normalizeArtistName(name)}';
+  static String legacyArtistId(String name) =>
+      'name:${normalizeArtistName(name)}';
 
   static bool isLegacyArtistId(String id) => id.startsWith('name:');
 
@@ -236,8 +224,12 @@ class AudioTrack {
     };
     if (embeddedArtistIds.containsKey(artist) || localArtistId != null) {
       final parts = extractAllArtists(artist: artist, title: '');
-      names.removeWhere((name) =>
-          name != artist && parts.contains(name) && !embeddedArtistIds.containsKey(name));
+      names.removeWhere(
+        (name) =>
+            name != artist &&
+            parts.contains(name) &&
+            !embeddedArtistIds.containsKey(name),
+      );
     }
     final emitted = <String>{};
     for (final name in names) {
@@ -255,6 +247,11 @@ class AudioTrack {
 
   /// The file's artist tag, independent of the library's parsed artist list.
   String get nowPlayingArtistCredit => embeddedArtistCredit ?? artist;
+
+  static int compareRecentlyAdded(AudioTrack a, AudioTrack b) {
+    final byDate = b.dateAdded.compareTo(a.dateAdded);
+    return byDate != 0 ? byDate : a.filePath.compareTo(b.filePath);
+  }
 
   static final _collaboratorSeparator = RegExp(
     r'\s*(?:;|/|&|\+|×|\bx\b|\bvs\.?\b|,(?!\s*(?:the|jr\.?|sr\.?|ii|iii)\b))\s*',
@@ -371,6 +368,7 @@ class AudioTrack {
     String? folderPath,
     DateTime? dateAdded,
     String? artworkPath,
+    bool clearArtwork = false,
     Map<String, String>? embeddedArtistIds,
     String? localArtistId,
     bool clearLocalArtistId = false,
@@ -387,10 +385,13 @@ class AudioTrack {
       genre: clearGenre ? null : (genre ?? this.genre),
       releaseType: clearReleaseType ? null : (releaseType ?? this.releaseType),
       performers: performers ?? this.performers,
-      embeddedArtistCredit:
-          artist == null || artist == this.artist ? embeddedArtistCredit : null,
+      embeddedArtistCredit: artist == null || artist == this.artist
+          ? embeddedArtistCredit
+          : null,
       embeddedArtistIds: embeddedArtistIds ?? this.embeddedArtistIds,
-      localArtistId: clearLocalArtistId ? null : localArtistId ?? this.localArtistId,
+      localArtistId: clearLocalArtistId
+          ? null
+          : localArtistId ?? this.localArtistId,
       durationMs: durationMs ?? this.durationMs,
       format: format ?? this.format,
       bitrateKbps: bitrateKbps ?? this.bitrateKbps,
@@ -398,7 +399,7 @@ class AudioTrack {
       fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes,
       folderPath: folderPath ?? this.folderPath,
       dateAdded: dateAdded ?? this.dateAdded,
-      artworkPath: artworkPath ?? this.artworkPath,
+      artworkPath: clearArtwork ? null : (artworkPath ?? this.artworkPath),
     );
   }
 
@@ -438,7 +439,8 @@ class AudioTrack {
       title: json['title'] as String? ?? 'Unknown Title',
       artist: json['artist'] as String? ?? 'Unknown Artist',
       embeddedArtistCredit: json['embeddedArtistCredit'] as String?,
-      embeddedArtistIds: (json['embeddedArtistIds'] as Map<String, dynamic>?)
+      embeddedArtistIds:
+          (json['embeddedArtistIds'] as Map<String, dynamic>?)
               ?.cast<String, String>() ??
           const {},
       localArtistId: json['localArtistId'] as String?,
@@ -458,7 +460,8 @@ class AudioTrack {
       sampleRateHz: json['sampleRateHz'] as int?,
       fileSizeBytes: json['fileSizeBytes'] as int? ?? 0,
       folderPath: json['folderPath'] as String? ?? '',
-      dateAdded: DateTime.tryParse(json['dateAdded'] as String? ?? '') ??
+      dateAdded:
+          DateTime.tryParse(json['dateAdded'] as String? ?? '') ??
           DateTime.now(),
       artworkPath: json['artworkPath'] as String?,
     );
@@ -490,10 +493,16 @@ class AlbumGroup {
   final int? detectedTrackCount;
   final DateTime? releaseDate;
 
-  String get primaryArtistId => tracks
-      .where((track) => AudioTrack.normalizeArtistName(track.artist) ==
-          AudioTrack.normalizeArtistName(artist))
-      .firstOrNull?.primaryArtistId ?? AudioTrack.legacyArtistId(artist);
+  String get primaryArtistId =>
+      tracks
+          .where(
+            (track) =>
+                AudioTrack.normalizeArtistName(track.artist) ==
+                AudioTrack.normalizeArtistName(artist),
+          )
+          .firstOrNull
+          ?.primaryArtistId ??
+      AudioTrack.legacyArtistId(artist);
 
   String get identityKey {
     final id = primaryArtistId;
@@ -504,9 +513,10 @@ class AlbumGroup {
   }
 
   Set<String> get artistIds {
-    final primaryNames = AudioTrack.extractAllArtists(artist: artist, title: '')
-        .map(AudioTrack.normalizeArtistName)
-        .toSet();
+    final primaryNames = AudioTrack.extractAllArtists(
+      artist: artist,
+      title: '',
+    ).map(AudioTrack.normalizeArtistName).toSet();
     final primaryName = AudioTrack.normalizeArtistName(artist);
     final primaryIds = <String>{};
     final counts = <String, int>{};
@@ -515,7 +525,9 @@ class AlbumGroup {
         primaryIds.add(track.primaryArtistId);
       }
       for (final credit in track.artistCredits) {
-        if (primaryNames.contains(AudioTrack.normalizeArtistName(credit.name))) {
+        if (primaryNames.contains(
+          AudioTrack.normalizeArtistName(credit.name),
+        )) {
           primaryIds.add(credit.id);
         }
         counts.update(credit.id, (count) => count + 1, ifAbsent: () => 1);
@@ -537,9 +549,7 @@ class AlbumGroup {
       }
     }
     if (counts.isEmpty) return null;
-    return counts.entries
-        .reduce((a, b) => b.value > a.value ? b : a)
-        .key;
+    return counts.entries.reduce((a, b) => b.value > a.value ? b : a).key;
   }
 
   /// Resolves the album's release date with user & file-embedded tags always
@@ -576,8 +586,10 @@ class AlbumGroup {
     }
 
     for (final part in artist.split(
-      RegExp(r'\s*(?:,|;|&|\s+x\s+|\s+feat\.?\s+|\s+ft\.?\s+)\s*',
-          caseSensitive: false),
+      RegExp(
+        r'\s*(?:,|;|&|\s+x\s+|\s+feat\.?\s+|\s+ft\.?\s+)\s*',
+        caseSensitive: false,
+      ),
     )) {
       addUnique(part);
     }
@@ -695,9 +707,7 @@ class AlbumGroup {
       }
     }
     if (counts.isEmpty) return null;
-    final top = counts.entries.reduce(
-      (a, b) => b.value > a.value ? b : a,
-    );
+    final top = counts.entries.reduce((a, b) => b.value > a.value ? b : a);
     return display[top.key];
   }
 
