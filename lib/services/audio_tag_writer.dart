@@ -1,0 +1,304 @@
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:audio_metadata_reader/audio_metadata_reader.dart';
+// The public readAllMetadata API returns this type without exporting it.
+// ignore: implementation_imports
+import 'package:audio_metadata_reader/src/metadata/base.dart' show ParserTag;
+import 'package:path/path.dart' as p;
+
+typedef AudioTagTarget = ({String path, DateTime dateAdded});
+typedef AudioTagResult = ({int? bytes, String? error});
+
+class AudioTagChanges {
+  const AudioTagChanges({
+    this.title,
+    this.artist,
+    this.album,
+    this.trackNumber,
+    this.year,
+    this.genre,
+    this.releaseType,
+    this.artwork,
+  });
+
+  final String? title;
+  final String? artist;
+  final String? album;
+  final ({int? value})? trackNumber;
+  final ({int? value})? year;
+  final ({String? value})? genre;
+  final ({String? value})? releaseType;
+  final Picture? artwork;
+}
+
+Future<void> _audioEditTail = Future.value();
+
+/// Keep edits serialized across screens and run synchronous tag codecs off the UI.
+Future<T> runAudioFileEdit<T>(Future<T> Function() operation) {
+  final edit = _audioEditTail.then((_) => Isolate.run(operation));
+  _audioEditTail = edit.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+  return edit;
+}
+
+Future<List<AudioTagResult>> writeEditedAudioTags(
+  List<AudioTagTarget> files,
+  AudioTagChanges changes,
+) => runAudioFileEdit(() => _writeEditedAudioTags(files, changes));
+
+Future<List<AudioTagResult>> _writeEditedAudioTags(
+  List<AudioTagTarget> files,
+  AudioTagChanges changes,
+) async {
+  final results = <AudioTagResult>[];
+  for (final file in files) {
+    try {
+      final bytes = await writeAudioTags(
+        File(file.path),
+        dateAdded: file.dateAdded,
+        update: (meta) {
+          if (changes.title case final String title) meta.setTitle(title);
+          if (changes.artist case final String artist) _setArtist(meta, artist);
+          if (changes.album case final String album) meta.setAlbum(album);
+          if (changes.trackNumber case final number?) {
+            meta.setTrackNumber(number.value);
+          }
+          if (changes.year case final year?) {
+            if (meta is Mp3Metadata) meta.originalReleaseYear = null;
+            final value = year.value;
+            meta.setYear(value == null ? null : DateTime(value));
+          }
+          if (changes.genre case final genre?) {
+            if (meta is Mp3Metadata) meta.contentType = null;
+            final value = genre.value;
+            meta.setGenres([?value]);
+          }
+          if (changes.releaseType case final releaseType?) {
+            setEmbeddedReleaseType(meta, releaseType.value);
+          }
+          if (changes.artwork case final artwork?) meta.setPictures([artwork]);
+        },
+        verifyExtra: changes.releaseType == null ? null : (staged) =>
+            embeddedReleaseType(readAllMetadata(staged, getImage: false)) ==
+                changes.releaseType!.value,
+        verifyArtwork: changes.artwork != null,
+        verify: (tags) =>
+            (changes.title == null || tags.title?.trim() == changes.title) &&
+            (changes.album == null || tags.album?.trim() == changes.album) &&
+            (changes.artist == null || tags.artist?.trim() == changes.artist) &&
+            (changes.trackNumber == null ||
+                tags.trackNumber == changes.trackNumber!.value) &&
+            (changes.year == null || editableTagYear(tags) == changes.year!.value) &&
+            (changes.genre == null ||
+                (changes.genre!.value == null
+                    ? tags.genres.isEmpty
+                    : tags.genres.map((genre) => genre.trim()).join(', ') ==
+                        changes.genre!.value)) &&
+            (changes.artwork == null ||
+                tags.pictures.any((picture) =>
+                    _sameBytes(picture.bytes, changes.artwork!.bytes))),
+      );
+      results.add((bytes: bytes, error: null));
+    } catch (error) {
+      results.add((
+        bytes: null,
+        error: switch (error) {
+          FormatException() => error.message,
+          FileSystemException() => error.message,
+          _ => 'Could not write the audio file',
+        },
+      ));
+    }
+  }
+  return results;
+}
+
+bool _sameBytes(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var index = 0; index < a.length; index++) {
+    if (a[index] != b[index]) return false;
+  }
+  return true;
+}
+
+void _setArtist(ParserTag tags, String artist) {
+  switch (tags) {
+    case VorbisMetadata():
+      tags.artist = [artist];
+      tags.performer = [];
+      tags.albumArtist = [artist];
+    case Mp3Metadata():
+      tags.leadPerformer = artist;
+      tags.bandOrOrchestra = artist;
+    case Mp4Metadata():
+      tags.artist = artist;
+    case RiffMetadata():
+      tags.artist = artist;
+    case ApeMetadata():
+      tags.artist = artist;
+  }
+}
+
+Future<void> writeArtistTag(String path, String artist) => runAudioFileEdit(
+      () async {
+        final file = File(path);
+        if (!await file.exists()) return;
+        final original = await file.lastModified();
+        updateMetadata(file, (tags) => _setArtist(tags, artist));
+        await file.setLastModified(original);
+      },
+    );
+
+/// Checks the rewritten tags and preserves the library date before replacing
+/// the original file. A failed or unsupported write leaves the original intact.
+Future<int> writeAudioTags(
+  File file, {
+  required DateTime dateAdded,
+  required void Function(ParserTag tags) update,
+  required bool Function(AudioMetadata tags) verify,
+  bool Function(File staged)? verifyExtra,
+  bool verifyArtwork = false,
+}) {
+  return rewriteVerifiedAudioFile(
+    file,
+    dateAdded: dateAdded,
+    rewrite: (source, staged) async {
+      final tags = readAllMetadata(source);
+      update(tags);
+      switch (tags) {
+        case Mp3Metadata():
+          Id3v4Writer().writeContents(source, staged, tags);
+        case Mp4Metadata():
+          Mp4Writer().writeContents(source, staged, tags);
+        case VorbisMetadata() when _isFlac(source):
+          FlacWriter().writeContents(source, staged, tags);
+        case RiffMetadata():
+          RiffWriter().writeContents(source, staged, tags);
+        case ApeMetadata():
+          ApeWriter().writeContents(source, staged, tags);
+        default:
+          throw const FormatException('The audio format does not support editing tags');
+      }
+    },
+    verify: (staged) =>
+        verify(readMetadata(staged, getImage: verifyArtwork)) &&
+        verifyExtra?.call(staged) != false,
+  );
+}
+
+bool _isFlac(File source) {
+  final input = source.openSync();
+  try {
+    return FlacParser.canUserParser(input);
+  } finally {
+    input.closeSync();
+  }
+}
+
+Future<int> rewriteVerifiedAudioFile(
+  File file, {
+  required DateTime dateAdded,
+  required Future<void> Function(File source, File staged) rewrite,
+  required bool Function(File staged) verify,
+}) async {
+  if (Platform.isAndroid && file.path.startsWith('/data/')) {
+    throw const FileSystemException(
+      'This is a temporary import. Scan the folder with the original audio file to edit it.',
+    );
+  }
+  final original = await file.stat();
+  if (original.type != FileSystemEntityType.file) {
+    throw const FileSystemException('Audio file not found on storage');
+  }
+  final temp = await file.parent.createTemp('.kazu-tags-');
+  try {
+    final staged = File(p.join(temp.path, p.basename(file.path)));
+    await rewrite(file, staged);
+    if (!verify(staged)) {
+      throw const FormatException(
+        'The audio format did not save the edited tags',
+      );
+    }
+    final size = await staged.length();
+    await staged.setLastModified(dateAdded);
+    if ((await staged.lastModified()).difference(dateAdded).abs() >
+        const Duration(seconds: 2)) {
+      throw const FileSystemException('Could not preserve the date added');
+    }
+    final current = await file.stat();
+    if (current.modified != original.modified ||
+        current.size != original.size) {
+      throw const FileSystemException('Audio file changed while saving');
+    }
+    await staged.rename(file.path);
+    return size;
+  } finally {
+    try {
+      await temp.delete(recursive: true);
+    } on FileSystemException {
+      // The temporary directory does not affect the saved audio file.
+    }
+  }
+}
+
+const _releaseTypePrefix = 'KMusic release type: ';
+const _legacyReleaseTypePrefix = 'Kazu Music release type: ';
+const _releaseTypes = {'Album', 'EP', 'Single'};
+
+int? editableTagYear(AudioMetadata tags) {
+  final year = tags.year?.year;
+  return year != null && year >= 1900 && year <= 2100 ? year : null;
+}
+
+String? _releaseTypeFromLine(String line) {
+  for (final prefix in [_releaseTypePrefix, _legacyReleaseTypePrefix]) {
+    if (line.startsWith(prefix)) return line.substring(prefix.length);
+  }
+  return null;
+}
+
+String? embeddedReleaseType(ParserTag tags) {
+  final value = switch (tags) {
+    Mp3Metadata() => tags.contentGroupDescription
+        ?.split('\n')
+        .map(_releaseTypeFromLine)
+        .whereType<String>()
+        .lastOrNull,
+    VorbisMetadata() => tags.description
+        .map(_releaseTypeFromLine)
+        .whereType<String>()
+        .lastOrNull,
+    ApeMetadata() => tags.unknowns['KAZU_RELEASE_TYPE'],
+    RiffMetadata() => tags.unknowns['IKRT'],
+    _ => null,
+  };
+  return _releaseTypes.contains(value) ? value : null;
+}
+
+void setEmbeddedReleaseType(ParserTag tags, String? value) {
+  final marker = value == null ? null : '$_releaseTypePrefix$value';
+  switch (tags) {
+    case Mp3Metadata():
+      final groups = tags.contentGroupDescription?.split('\n') ?? <String>[];
+      groups.removeWhere((line) => _releaseTypeFromLine(line) != null);
+      if (marker != null) groups.add(marker);
+      tags.contentGroupDescription = groups.isEmpty ? null : groups.join('\n');
+    case VorbisMetadata():
+      tags.description.removeWhere(
+        (line) => _releaseTypeFromLine(line) != null,
+      );
+      if (marker != null) tags.description.add(marker);
+    case ApeMetadata():
+      tags.unknowns.remove('KAZU_RELEASE_TYPE');
+      if (value != null) tags.unknowns['KAZU_RELEASE_TYPE'] = value;
+    case RiffMetadata():
+      tags.unknowns.remove('IKRT');
+      if (value != null) tags.unknowns['IKRT'] = value;
+    case Mp4Metadata():
+      if (value != null) {
+        throw const FormatException(
+          'Release type cannot be written to this audio format',
+        );
+      }
+  }
+}

@@ -9,12 +9,33 @@ KMusic is an Android player for the music files you keep on your phone. Scan fol
 
 ## Screenshots
 
-<img src="docs/screenshots/home.png" alt="KMusic Home with Quick Play and Recently Added" width="230">
-<img src="docs/screenshots/audio-formats.png" alt="Now Playing with FLAC audio specs" width="230">
-<img src="docs/screenshots/artwork-and-lyrics.png" alt="Animated album artwork and synced lyrics" width="230">
-<img src="docs/screenshots/rewind.png" alt="Rewind listening stats and story" width="230">
-<img src="docs/screenshots/customize.png" alt="Track metadata editing and album artwork options" width="230">
+<p align="center">
+  <img src="docs/screenshots/home.png" alt="Home with Quick Play and Recently Added" width="29%">
+  <img src="docs/screenshots/audio-formats.png" alt="Now Playing with FLAC audio specs" width="29%">
+  <img src="docs/screenshots/artwork-and-lyrics.png" alt="Animated artwork and synced lyrics" width="29%">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/rewind.png" alt="Rewind listening stats and story" width="29%">
+  <img src="docs/screenshots/customize.png" alt="Track editing and album artwork options" width="29%">
+</p>
+
 
 ## Install on Android
 
-Download the APK from [GitHub Releases](https://github.com/Kazu450/KMusic/releases). If Android shows **App scan recommended**, tap **Scan app** and wait for the result.
+When an APK is published, download it from [GitHub Releases](https://github.com/Kazu450/KMusic/releases). If Android shows **App scan recommended**, tap **Scan app** and wait for the result.
+
+## Build from source
+
+Install Flutter with Dart 3.13.2 or later and set up the Android SDK. From the repository root, run the following with an Android device or emulator connected.
+
+```sh
+flutter pub get
+flutter run
+```
+
+Run the test suite with `flutter test`.
+
+## License
+
+KMusic is available under the [MIT License](LICENSE).

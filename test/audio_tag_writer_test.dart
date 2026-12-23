@@ -1,0 +1,265 @@
+import 'dart:io';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:audio_metadata_reader/audio_metadata_reader.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kazu_music/models/audio_track.dart';
+import 'package:kazu_music/services/audio_tag_writer.dart';
+import 'package:kazu_music/services/embedded_lyrics.dart';
+import 'package:kazu_music/services/library_scanner.dart';
+import 'package:kazu_music/services/lyrics_service.dart';
+import 'package:kazu_music/services/storage_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late Directory folder;
+
+  setUp(() async {
+    folder = await Directory.systemTemp.createTemp('kazu-tags-test-');
+  });
+
+  tearDown(() => folder.delete(recursive: true));
+
+  test('MP3 lyrics and existing artist IDs survive a fresh library scan', () async {
+    const artistId = '12345678-1234-1234-1234-123456789abc';
+    const pasted = '[00:03.00]<00:03.00>Café <00:04.00>東京';
+    final frames = [
+      ..._id3Frame('TIT1', 'Kazu Music release type: EP'),
+      ..._id3Frame('TPE1', 'Echo'),
+      ..._id3Frame('TXXX', 'MusicBrainz Artist Id\u0000$artistId'),
+    ];
+    final file = File('${folder.path}/embedded.mp3');
+    await file.writeAsBytes([
+      ...ascii.encode('ID3'), 4, 0, 0, ..._syncSafe(frames.length),
+      ...frames, ..._mpegFrames(),
+    ]);
+    final added = DateTime.utc(2020, 1, 1);
+    await file.setLastModified(added);
+    await writeEmbeddedLyrics(file, dateAdded: added, lyrics: pasted);
+    await File('${folder.path}/embedded.lrc').writeAsString('[00:01]Old sidecar');
+    expect(readMetadata(file).lyrics, pasted);
+
+    SharedPreferences.setMockInitialValues({});
+    final storage = StorageService(await SharedPreferences.getInstance(), folder);
+    final track = (await LibraryScanner(storage).scanDirectories([folder.path])).single;
+    expect(track.primaryArtistId, 'mbid:$artistId');
+    expect(track.releaseType, 'EP');
+    expect(track.dateAdded.isAtSameMomentAs(added), isTrue);
+    final service = LyricsService(storage);
+    expect(await service.hasCustomLyricsForTrack(track), isFalse);
+    final doc = await service.loadLyricsForTrack(track, allowOnline: false);
+    expect(doc?.lines.single.text, 'Café 東京');
+    expect(doc?.hasExactWordTimings, isTrue);
+    expect(await service.loadRawLyricsForEditing(track), pasted);
+    await writeEmbeddedLyrics(file, dateAdded: added, lyrics: null);
+    expect(readMetadata(file).lyrics, isNull);
+  });
+
+  test('FLAC lyrics preserve other Vorbis comments and audio bytes', () async {
+    final file = File('${folder.path}/embedded.flac');
+    final streamInfo = ByteData(34)..setUint64(
+      10, (44100 << 44) | (1 << 41) | (15 << 36) | 44100,
+    );
+    final comments = [
+      'ARTIST=Echo',
+      'MUSICBRAINZ_ARTISTID=12345678-1234-1234-1234-123456789abc',
+      'LYRICS=Old line',
+    ];
+    final vorbis = [
+      ..._littleEndianLength(0), ..._littleEndianLength(comments.length),
+      for (final comment in comments) ...[
+        ..._littleEndianLength(comment.length), ...ascii.encode(comment),
+      ],
+    ];
+    final audio = List<int>.generate(256, (index) => index);
+    await file.writeAsBytes([
+      ...ascii.encode('fLaC'), 0, 0, 0, 34, ...streamInfo.buffer.asUint8List(),
+      0x84, 0, vorbis.length >> 8, vorbis.length & 255, ...vorbis, ...audio,
+    ]);
+    const lyrics = '[00:03.00]New line café';
+    final added = DateTime.utc(2020, 1, 1);
+    await file.setLastModified(added);
+    await writeEmbeddedLyrics(file, dateAdded: added, lyrics: lyrics);
+    expect(readMetadata(file).lyrics, lyrics);
+    final metadata = readAllMetadata(file) as VorbisMetadata;
+    expect(metadata.artist, ['Echo']);
+    expect(metadata.unknowns['MUSICBRAINZ_ARTISTID'], comments[1].split('=').last);
+    final bytes = await file.readAsBytes();
+    expect(bytes.sublist(bytes.length - audio.length), audio);
+    expect((await file.lastModified()).isAtSameMomentAs(added), isTrue);
+  });
+
+  test('ID3v2.3 lyrics keep non-ASCII text', () async {
+    final file = File('${folder.path}/legacy.mp3');
+    final frame = [...ascii.encode('TPE1'), 0, 0, 0, 5, 0, 0, 0, ...ascii.encode('Echo')];
+    await file.writeAsBytes([
+      ...ascii.encode('ID3'), 3, 0, 0, ..._syncSafe(frame.length),
+      ...frame, ..._mpegFrames(),
+    ]);
+    const lyrics = 'Café 東京';
+    final added = DateTime.utc(2020, 1, 1);
+    await writeEmbeddedLyrics(file, dateAdded: added, lyrics: lyrics);
+    expect(readMetadata(file).lyrics, lyrics);
+    expect(readMetadata(file).artist, 'Echo');
+  });
+
+  test('the scanner reads distinct MusicBrainz IDs from same-name MP3 files', () async {
+    const firstId = '12345678-1234-1234-1234-123456789abc';
+    const secondId = '12345678-1234-1234-1234-123456789abd';
+    for (final (name, id) in [('first', firstId), ('second', secondId)]) {
+      final frames = [
+        ..._id3Frame('TPE1', 'Echo'),
+        ..._id3Frame('TALB', 'Debut'),
+        ..._id3Frame('TXXX', 'MusicBrainz Artist Id\u0000$id'),
+      ];
+      await File('${folder.path}/$name.mp3').writeAsBytes([
+        ...ascii.encode('ID3'), 4, 0, 0, ..._syncSafe(frames.length),
+        ...frames, ..._mpegFrames(),
+      ]);
+    }
+    SharedPreferences.setMockInitialValues({});
+    final storage = StorageService(await SharedPreferences.getInstance(), folder);
+    final tracks = await LibraryScanner(storage).scanDirectories([folder.path]);
+    expect(tracks.map((track) => track.artist), ['Echo', 'Echo']);
+    expect(tracks.map((track) => track.primaryArtistId).toSet(),
+        {'mbid:$firstId', 'mbid:$secondId'});
+  });
+
+  test(
+    'fresh scan recovers edited MP3 tags and original library date',
+    () async {
+      final track = File('${folder.path}/older.mp3');
+      final newer = File('${folder.path}/newer.mp3');
+      final added = DateTime.utc(2021, 3, 4, 10);
+      await track.writeAsBytes(_mpegFrames());
+      await newer.writeAsBytes(_mpegFrames());
+      await track.setLastModified(added);
+      await newer.setLastModified(added.add(const Duration(days: 1)));
+
+      await writeAudioTags(
+        track,
+        dateAdded: added,
+        update: (tags) {
+          tags.setTitle('New title');
+          tags.setArtist('New artist; Guest, Another & Final');
+          if (tags is Mp3Metadata) tags.bandOrOrchestra = 'Album artist';
+          tags.setAlbum('New album');
+          tags.setTrackNumber(2);
+          tags.setYear(DateTime(1998));
+          tags.setGenres(['Jazz']);
+          setEmbeddedReleaseType(tags, 'EP');
+        },
+        verify: (tags) =>
+            tags.title == 'New title' && tags.album == 'New album',
+        verifyExtra: (staged) =>
+            embeddedReleaseType(readAllMetadata(staged, getImage: false)) ==
+            'EP',
+      );
+
+      SharedPreferences.setMockInitialValues({});
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        folder,
+      );
+      final tracks = await LibraryScanner(storage)
+          .scanDirectories([folder.path]);
+      tracks.sort((a, b) => b.dateAdded.compareTo(a.dateAdded));
+      expect(
+        tracks.first.filePath,
+        newer.path.replaceAll('/', Platform.pathSeparator),
+      );
+      final edited = tracks.last;
+      expect(edited.title, 'New title');
+      expect(edited.artist, 'Album artist');
+      expect(edited.nowPlayingArtistCredit, 'New artist; Guest, Another & Final');
+      final cached = AudioTrack.fromJson(edited.toJson());
+      expect(cached.nowPlayingArtistCredit, edited.nowPlayingArtistCredit);
+      expect(edited.album, 'New album');
+      expect(edited.trackNumber, 2);
+      expect(edited.year, 1998);
+      expect(edited.genre, 'Jazz');
+      expect(edited.releaseType, 'EP');
+      expect(edited.dateAdded.isAtSameMomentAs(added), isTrue);
+    },
+  );
+
+  test('background album edit reports each file and preserves its date', () async {
+    final first = File('${folder.path}/first.mp3');
+    final last = File('${folder.path}/last.mp3');
+    final added = DateTime.utc(2021, 3, 4);
+    for (final file in [first, last]) {
+      await file.writeAsBytes(_mpegFrames());
+      await file.setLastModified(added);
+    }
+
+    final results = await writeEditedAudioTags(
+      [
+        (path: first.path, dateAdded: added),
+        (path: '${folder.path}/missing.mp3', dateAdded: added),
+        (path: last.path, dateAdded: added),
+      ],
+      const AudioTagChanges(album: 'Edited album', releaseType: (value: 'EP')),
+    );
+
+    expect(results.map((result) => result.bytes != null), [true, false, true]);
+    expect(results[1].error, isNotEmpty);
+    for (final file in [first, last]) {
+      expect(readMetadata(file).album, 'Edited album');
+      expect(embeddedReleaseType(readAllMetadata(file, getImage: false)), 'EP');
+      expect((await file.lastModified()).isAtSameMomentAs(added), isTrue);
+    }
+  });
+
+  test(
+    'failed tag verification keeps the original bytes and timestamp',
+    () async {
+      final track = File('${folder.path}/original.mp3');
+      final before = _mpegFrames();
+      final added = DateTime.utc(2021, 3, 4);
+      await track.writeAsBytes(before);
+      await track.setLastModified(added);
+
+      await expectLater(
+        writeAudioTags(
+          track,
+          dateAdded: added,
+          update: (tags) => tags.setTitle('Edited'),
+          verify: (_) => false,
+        ),
+        throwsFormatException,
+      );
+
+      expect(await track.readAsBytes(), before);
+      expect((await track.lastModified()).isAtSameMomentAs(added), isTrue);
+      expect(await folder.list().length, 1);
+    },
+  );
+}
+
+List<int> _syncSafe(int length) => [
+  (length >> 21) & 127,
+  (length >> 14) & 127,
+  (length >> 7) & 127,
+  length & 127,
+];
+
+Uint8List _littleEndianLength(int length) =>
+    (ByteData(4)..setUint32(0, length, Endian.little)).buffer.asUint8List();
+
+List<int> _id3Frame(String id, String text) {
+  final payload = [3, ...utf8.encode(text)];
+  return [...ascii.encode(id), ..._syncSafe(payload.length), 0, 0, ...payload];
+}
+
+Uint8List _mpegFrames() {
+  // MPEG-1 Layer III, 128 kbps at 44.1 kHz, without ID3 tags.
+  const frameLength = 417;
+  const header = [0xff, 0xfb, 0x90, 0x64];
+  final bytes = Uint8List(frameLength * 3);
+  for (var offset = 0; offset < bytes.length; offset += frameLength) {
+    bytes.setRange(offset, offset + header.length, header);
+  }
+  return bytes;
+}

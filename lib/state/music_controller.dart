@@ -1,0 +1,4315 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:ui' as ui;
+
+import 'package:audio_metadata_reader/audio_metadata_reader.dart';
+import 'package:audio_service/audio_service.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+import 'package:permission_handler/permission_handler.dart';
+
+import '../models/audio_track.dart';
+import '../models/eq_preset.dart';
+import '../models/listening_history.dart';
+import '../models/lyrics.dart';
+import '../models/playlist.dart';
+import '../services/artwork_palette_service.dart';
+import '../services/audio_handler.dart';
+import '../services/audio_tag_writer.dart';
+import '../services/catalog_scan_service.dart';
+import '../services/embedded_lyrics.dart';
+import '../services/library_scanner.dart';
+import '../services/lyrics_service.dart';
+import '../services/storage_service.dart';
+import '../theme/app_tokens.dart';
+import '../widgets/synced_lyrics_view.dart';
+
+enum LibraryViewState { loading, empty, error, data }
+
+class PlaybackSource {
+  const PlaybackSource({required this.label, this.title, this.contextKey});
+
+  final String label;
+  final String? title;
+  final String? contextKey;
+
+  static const String songsKey = 'library::songs';
+
+  static String albumKey(String albumName, String artistName) =>
+      'album::${albumName.trim().toLowerCase()}::${artistName.trim().toLowerCase()}';
+
+  static String playlistKey(String playlistId) =>
+      'playlist::${playlistId.trim().toLowerCase()}';
+
+  static String artistKey(String artistName) =>
+      'artist::${artistName.trim().toLowerCase()}';
+
+  static String folderKey(String folderTitle) =>
+      'folder::${folderTitle.trim().toLowerCase()}';
+}
+
+class MusicController extends ChangeNotifier {
+  MusicController({
+    required this._storage,
+    required this._scanner,
+    required this._audioHandler,
+    LyricsService? lyricsService,
+    ArtworkPaletteService? paletteService,
+    CatalogScanService? catalogScanService,
+  }) : _lyricsService = lyricsService ?? LyricsService(_storage),
+       _paletteService = paletteService ?? ArtworkPaletteService(),
+       _catalogScanService =
+           catalogScanService ?? CatalogScanService(_storage) {
+    _bindStreams();
+  }
+
+  final StorageService _storage;
+  final LibraryScanner _scanner;
+  final KazuAudioHandler _audioHandler;
+  final LyricsService _lyricsService;
+  final ArtworkPaletteService _paletteService;
+  final CatalogScanService _catalogScanService;
+
+  final List<StreamSubscription<dynamic>> _subs = [];
+
+  LibraryViewState _viewState = LibraryViewState.loading;
+  String? _errorMessage;
+  bool _isScanning = false;
+  bool _isImporting = false;
+  bool _isPlaybackLoading = false;
+  bool _isScanningCatalog = false;
+  bool _isPruningMissing = false;
+
+  List<AudioTrack> _tracks = [];
+  List<Playlist> _playlists = [];
+  Set<String> _favoriteIds = {};
+  List<String> _watchedFolders = [];
+
+  bool _isAmoledDark = true;
+  PlayerBackgroundStyle _playerBackgroundStyle = PlayerBackgroundStyle.gradient;
+  bool _showPlayerAudioSpecs = false;
+  bool _colorMiniPlayer = true;
+  String? _miniPlayerTintTrackId;
+  int _miniPlayerTintRequest = 0;
+  Color? _miniPlayerAlbumTint;
+  bool _persistentQueue = true;
+  int _lastQueuePosSavedMs = 0;
+  bool _restoringQueue = false;
+  Future<void>? _queueRestoration;
+  bool _playPendingAfterRestore = false;
+  bool _isInitialized = false;
+  bool _autoFetchLyrics = true;
+  bool _animatedCanvasEnabled = true;
+  int _lyricsOffsetMs = 0;
+  int _trackLyricsOffsetMs = 0;
+  LibrarySortField _sortField = LibrarySortField.title;
+  bool _sortAscending = true;
+  String _searchQuery = '';
+  final Map<String, CollectionViewMode> _collectionViewModes = {};
+  final Map<String, CollectionSortField> _collectionSortFields = {};
+  final Map<String, bool> _collectionSortReversed = {};
+  Map<String, int> _recentPlayTimestamps = {};
+  List<RecentSearchItem> _recentSearches = [];
+  Set<String> _hiddenAlbumKeys = {};
+  Set<String> _shuffledContextKeys = {};
+  String _userName = '';
+  String _userBio = '';
+  String? _userAvatarPath;
+  String? _userBannerPath;
+  bool _onboardingCompleted = false;
+
+  List<PlayEvent> _playHistory = [];
+  DateTime? _lastHistoryBackupAt;
+  AudioTrack? _trackedSessionTrack;
+  DateTime? _trackedSessionStartedAt;
+  int _trackedSessionListenedMs = 0;
+  int? _lastSessionSamplePosMs;
+  bool _trackedSessionCommitted = false;
+  int _trackedSessionEventIndex = -1;
+
+  bool _eqEnabled = false;
+  String _eqPresetName = 'Flat';
+  List<double> _eqBands = [0.0, 0.0, 0.0, 0.0, 0.0];
+
+  AudioTrack? _currentTrack;
+  PlaybackSource? _playbackSource;
+  bool _isPlaying = false;
+  final ValueNotifier<Duration> positionNotifier = ValueNotifier(Duration.zero);
+  final ValueNotifier<Duration> durationNotifier = ValueNotifier(Duration.zero);
+  AudioServiceRepeatMode _repeatMode = AudioServiceRepeatMode.none;
+  bool _shuffleEnabled = false;
+  Duration? _sleepRemaining;
+
+  List<AudioTrack>? _cachedFilteredSortedTracks;
+  List<AlbumGroup>? _cachedAlbums;
+  List<ArtistGroup>? _cachedArtists;
+  Map<String, Set<String>>? _cachedAlbumIdsByName;
+  List<FolderGroup>? _cachedFolders;
+  List<Playlist>? _cachedSortedPlaylists;
+  List<AlbumGroup>? _cachedSortedAlbums;
+  List<AlbumGroup>? _cachedVisibleSortedAlbums;
+  List<ArtistGroup>? _cachedSortedArtists;
+  List<AudioTrack>? _cachedRecentlyAddedTracks;
+
+  void _invalidateLibraryCache() {
+    _cachedFilteredSortedTracks = null;
+    _cachedAlbums = null;
+    _cachedArtists = null;
+    _cachedAlbumIdsByName = null;
+    _cachedFolders = null;
+    _cachedRecentlyAddedTracks = null;
+    _invalidateCollectionSortCaches();
+  }
+
+  void _invalidateCatalogViews() {
+    _cachedAlbums = null;
+    _cachedArtists = null;
+    _cachedSortedAlbums = null;
+    _cachedVisibleSortedAlbums = null;
+    _cachedSortedArtists = null;
+  }
+
+  void _invalidateCollectionSortCaches() {
+    _cachedSortedPlaylists = null;
+    _cachedSortedAlbums = null;
+    _cachedVisibleSortedAlbums = null;
+    _cachedSortedArtists = null;
+  }
+
+  Future<List<Color>> extractPalette(String? artworkPath) =>
+      _paletteService.extractPalette(artworkPath);
+
+  LyricsLoadState _lyricsState = LyricsLoadState.empty;
+  LyricsDocument? _currentLyrics;
+  String? _lyricsError;
+  String? _lyricsTrackId;
+  int _lyricsRequest = 0;
+  List<Color> _currentArtworkColors = ArtworkPaletteService.defaultPalette;
+  String? _customCanvasPath;
+  String? _customCanvasFallbackUrl;
+  final Set<String> _priorityMotionInFlight = <String>{};
+  final Set<String> _artistPhotoInFlight = <String>{};
+  Timer? _activationDebounceTimer;
+  int _activationToken = 0;
+  Timer? _audioDispatchTimer;
+  int _audioDispatchToken = 0;
+  Future<void>? _audioDispatchInFlight;
+  List<AudioTrack>? _pendingPlaybackQueue;
+  int? _pendingPlaybackIndex;
+  Future<void> Function(int)? _pendingPlaybackDispatch;
+
+  LibraryViewState get viewState => _viewState;
+  String? get errorMessage => _errorMessage;
+  bool get isScanning => _isScanning;
+  bool get isImporting => _isImporting;
+  bool get isPlaybackLoading => _isPlaybackLoading;
+  bool get isScanningCatalog => _isScanningCatalog;
+  bool get isAmoledDark => _isAmoledDark;
+  PlayerBackgroundStyle get playerBackgroundStyle => _playerBackgroundStyle;
+  bool get showPlayerAudioSpecs => _showPlayerAudioSpecs;
+  bool get colorMiniPlayer => _colorMiniPlayer;
+  Color? get miniPlayerAlbumTint {
+    if (!_colorMiniPlayer) return null;
+    return (_miniPlayerTintTrackId == _currentTrack?.id
+            ? _miniPlayerAlbumTint
+            : null) ??
+        ArtworkPaletteService.defaultPalette.first;
+  }
+
+  bool get persistentQueue => _persistentQueue;
+  String get userName => _userName;
+  String get userBio => _userBio;
+  String? get userAvatarPath => _userAvatarPath;
+  String? get userBannerPath => _userBannerPath;
+  bool get onboardingCompleted => _onboardingCompleted;
+  bool get autoFetchLyrics => _autoFetchLyrics;
+  bool get animatedCanvasEnabled => _animatedCanvasEnabled;
+  int get animatedArtworkQuality => _storage.loadAnimatedArtworkQuality();
+  int get lyricsOffsetMs => _lyricsOffsetMs;
+  LibrarySortField get sortField => _sortField;
+  bool get sortAscending => _sortAscending;
+  String get searchQuery => _searchQuery;
+
+  LyricsLoadState get lyricsState => _lyricsState;
+  LyricsDocument? get currentLyrics => _currentLyrics;
+  String? get lyricsError => _lyricsError;
+  List<Color> get currentArtworkColors => _currentArtworkColors;
+  String? get currentCustomCanvasPath => _customCanvasPath;
+  String? get currentCustomCanvasFallbackUrl => _customCanvasFallbackUrl;
+
+  bool get eqEnabled => _eqEnabled;
+  String get eqPresetName => _eqPresetName;
+  List<double> get eqBands => List.unmodifiable(_eqBands);
+  bool get isEqualizerSupported => _audioHandler.isEqualizerSupported;
+
+  AudioTrack? get currentTrack => _currentTrack;
+  PlaybackSource? get playbackSource => _playbackSource;
+  bool get isPlaying => _isPlaying;
+  Duration get position => positionNotifier.value;
+  Duration get duration => durationNotifier.value;
+  AudioServiceRepeatMode get repeatMode => _repeatMode;
+  bool get shuffleEnabled => _shuffleEnabled;
+  bool isContextShuffled(String contextKey) =>
+      _shuffledContextKeys.contains(contextKey);
+  SleepTimerMode get sleepMode => _audioHandler.sleepMode;
+  Duration? get sleepRemaining => _sleepRemaining;
+
+  List<AudioTrack> get queueTracks => _audioHandler.currentTracks;
+  List<AudioTrack>? _trackSnapshotSource;
+  List<AudioTrack> _trackSnapshot = const [];
+
+  List<AudioTrack> get allTracks {
+    if (!identical(_trackSnapshotSource, _tracks)) {
+      _trackSnapshot = List.unmodifiable(_tracks);
+      _trackSnapshotSource = _tracks;
+    }
+    return _trackSnapshot;
+  }
+
+  List<Playlist> get playlists => List.unmodifiable(_playlists);
+  List<String> get watchedFolders => List.unmodifiable(_watchedFolders);
+  static String albumVisibilityKey(AlbumGroup album) => album.identityKey;
+
+  bool isAlbumHidden(AlbumGroup album) =>
+      _hiddenAlbumKeys.contains(albumVisibilityKey(album));
+
+  List<AlbumGroup> get visibleSortedAlbums => _cachedVisibleSortedAlbums ??=
+      sortedAlbums.where((a) => !isAlbumHidden(a)).toList();
+
+  List<AudioTrack> get recentlyAddedTracks {
+    final cached = _cachedRecentlyAddedTracks;
+    if (cached != null) return cached;
+    final list = List<AudioTrack>.from(_tracks)
+      ..sort((a, b) => b.dateAdded.compareTo(a.dateAdded));
+    _cachedRecentlyAddedTracks = list;
+    return list;
+  }
+
+  List<AlbumGroup> get hiddenAlbums => albums.where(isAlbumHidden).toList();
+
+  Future<void> hideAlbumFromLibrary(AlbumGroup album) async {
+    _hiddenAlbumKeys.add(albumVisibilityKey(album));
+    _invalidateCollectionSortCaches();
+    await _storage.saveHiddenAlbums(_hiddenAlbumKeys);
+    notifyListeners();
+  }
+
+  Future<void> unhideAlbumFromLibrary(AlbumGroup album) async {
+    _hiddenAlbumKeys.remove(albumVisibilityKey(album));
+    _invalidateCollectionSortCaches();
+    await _storage.saveHiddenAlbums(_hiddenAlbumKeys);
+    notifyListeners();
+  }
+
+  Future<void> unhideAllAlbums() async {
+    if (_hiddenAlbumKeys.isEmpty) return;
+    _hiddenAlbumKeys.clear();
+    _invalidateCollectionSortCaches();
+    await _storage.saveHiddenAlbums(_hiddenAlbumKeys);
+    notifyListeners();
+  }
+
+  List<PlayEvent> get playHistory => List.unmodifiable(_playHistory);
+  List<RecentSearchItem> get recentSearches =>
+      List.unmodifiable(_recentSearches);
+  DateTime? get lastHistoryBackupAt => _lastHistoryBackupAt;
+
+  ReplayStats replayStatsFor(ReplayPeriod period, {DateTime? date}) {
+    final trackArt = ReplayStats.buildTrackArtMap(_tracks);
+    final trackArtists = <String, List<String>>{
+      for (final t in _tracks) t.id: t.allArtists,
+    };
+
+    // Build artist art map across all credited artists (including features),
+    // independent of any active Library search filter.
+    final artistArt = {
+      for (final group in _allArtistGroups) group.id: group.artworkPath,
+    };
+
+    // Group tracks into canonical collab-aware albums so collab albums stay
+    // merged in Rewind and show all collaborating album artists.
+    final grouped = groupTracksIntoAlbums(_tracks);
+    final albumArt = <String, String?>{};
+    final trackAlbumById = <String, ReplayAlbumInfo>{};
+    for (var i = 0; i < grouped.length; i++) {
+      final list = grouped[i];
+      if (list.isEmpty) continue;
+      final albumName = list.first.album;
+      final art = list
+          .map((t) => t.artworkPath)
+          .whereType<String>()
+          .firstOrNull;
+      final artistCounts = <String, int>{};
+      for (final t in list) {
+        artistCounts[t.artist] = (artistCounts[t.artist] ?? 0) + 1;
+      }
+      final primaryArtist = artistCounts.entries
+          .reduce((a, b) => b.value > a.value ? b : a)
+          .key;
+      final group = AlbumGroup(
+        name: albumName,
+        artist: primaryArtist,
+        tracks: list,
+        artworkPath: art,
+      );
+      final info = ReplayAlbumInfo(
+        key: 'album::$i::${albumName.toLowerCase()}',
+        name: group.name,
+        artist: group.displayArtist,
+        artists: group.albumArtists,
+        artworkPath: art,
+      );
+      albumArt['${group.name.toLowerCase()}::${group.displayArtist.toLowerCase()}'] =
+          art;
+      albumArt['${group.name.toLowerCase()}::${group.artist.toLowerCase()}'] =
+          art;
+      for (final t in list) {
+        trackAlbumById[t.id] = info;
+      }
+    }
+
+    final trackGenre = <String, String?>{
+      for (final t in _tracks)
+        t.id: t.parsedGenres.isNotEmpty
+            ? t.parsedGenres.first
+            : _catalogScanService.getCachedAlbum(t.album, t.artist)?.genre,
+    };
+    return ReplayStats.compute(
+      _playHistory,
+      period: period,
+      now: date,
+      trackArtById: trackArt,
+      artistArtByKey: artistArt,
+      albumArtByKey: albumArt,
+      trackGenreById: trackGenre,
+      trackArtistsById: trackArtists,
+      trackArtistCreditsById: {
+        for (final track in _tracks) track.id: track.artistCredits.toList(),
+      },
+      trackAlbumById: trackAlbumById,
+    );
+  }
+
+  Future<String?> exportHistoryBackup() async {
+    final payload = StorageService.encodeBackupPayload(
+      history: _playHistory,
+      playlists: _playlists,
+      favoriteIds: _favoriteIds,
+    );
+    final bytes = Uint8List.fromList(utf8.encode(payload));
+    final saved = await FilePicker.saveFile(
+      dialogTitle: 'Export Rewind Backup',
+      fileName: StorageService.backupFileName,
+      bytes: bytes,
+    );
+    if (saved == null) return null;
+    await _storage.saveLastBackupAt(DateTime.now());
+    _lastHistoryBackupAt = _storage.loadLastBackupAt();
+    notifyListeners();
+    return saved.toString();
+  }
+
+  /// Imports and merges a Replay backup `.json` file. Returns the number of
+  /// newly added listening events, or `-1` if the file was invalid.
+  Future<int> importHistoryBackup() async {
+    final picked = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: const ['json'],
+    );
+    if (picked == null || picked.path == null) return 0;
+    try {
+      final raw = await File(picked.path!).readAsString();
+      final parsed = StorageService.parseBackupPayload(raw);
+      if (parsed == null) return -1;
+
+      final beforeCount = _playHistory.length;
+      _playHistory = ReplayStats.mergeEvents(_playHistory, parsed.history);
+      await _storage.savePlayHistory(_playHistory);
+
+      if (parsed.favoriteIds.isNotEmpty) {
+        _favoriteIds.addAll(parsed.favoriteIds);
+        await _storage.saveFavorites(_favoriteIds);
+      }
+
+      if (parsed.playlists.isNotEmpty) {
+        final existingIds = _playlists.map((p) => p.id).toSet();
+        var playlistsChanged = false;
+        for (final pl in parsed.playlists) {
+          if (!existingIds.contains(pl.id)) {
+            _playlists.add(pl);
+            playlistsChanged = true;
+          }
+        }
+        if (playlistsChanged) {
+          await _storage.savePlaylists(_playlists);
+        }
+      }
+
+      notifyListeners();
+      return _playHistory.length - beforeCount;
+    } catch (_) {
+      return -1;
+    }
+  }
+
+  void _startPlaySession(AudioTrack track, int initialPosMs) {
+    _trackedSessionTrack = track;
+    _trackedSessionStartedAt = DateTime.now();
+    _trackedSessionListenedMs = 0;
+    _lastSessionSamplePosMs = initialPosMs;
+    _trackedSessionCommitted = false;
+    _trackedSessionEventIndex = -1;
+  }
+
+  void _handlePositionForHistory(Duration pos) {
+    final track = _currentTrack;
+    if (!_isPlaying || track == null) return;
+
+    final posMs = pos.inMilliseconds;
+    if (_trackedSessionTrack?.id != track.id) {
+      _flushActivePlaySession(reset: true);
+      _startPlaySession(track, posMs);
+      return;
+    }
+
+    final prevMs = _lastSessionSamplePosMs ?? posMs;
+    final delta = posMs - prevMs;
+    _lastSessionSamplePosMs = posMs;
+
+    // Loop repeat-one wrap: flush completed loop and start a fresh play session.
+    if (delta < -10000 && _trackedSessionCommitted) {
+      _flushActivePlaySession(reset: true);
+      _startPlaySession(track, posMs);
+      return;
+    }
+
+    // Ignore manual seeks; only accumulate real forward playback steps.
+    if (delta > 0 && delta <= 4000) {
+      _trackedSessionListenedMs += delta;
+    }
+
+    final durMs = track.durationMs > 0
+        ? track.durationMs
+        : durationNotifier.value.inMilliseconds;
+    final thresholdMs = durMs > 0
+        ? min(30000, (durMs * 0.5).round().clamp(5000, 30000))
+        : 30000;
+
+    if (!_trackedSessionCommitted && _trackedSessionListenedMs >= thresholdMs) {
+      _trackedSessionCommitted = true;
+      final genre = track.parsedGenres.isNotEmpty
+          ? track.parsedGenres.first
+          : _catalogScanService
+                .getCachedAlbum(track.album, track.artist)
+                ?.genre;
+      final event = PlayEvent(
+        trackId: track.id,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        genre: genre,
+        artists: track.allArtists,
+        durationMs: durMs,
+        listenedMs: _trackedSessionListenedMs,
+        playedAt: _trackedSessionStartedAt ?? DateTime.now(),
+      );
+      _playHistory.add(event);
+      _trackedSessionEventIndex = _playHistory.length - 1;
+      unawaited(_persistPlayHistory());
+      notifyListeners();
+    }
+  }
+
+  void _flushActivePlaySession({required bool reset}) {
+    if (_trackedSessionCommitted &&
+        _trackedSessionEventIndex >= 0 &&
+        _trackedSessionEventIndex < _playHistory.length) {
+      final existing = _playHistory[_trackedSessionEventIndex];
+      if (_trackedSessionListenedMs > existing.listenedMs) {
+        _playHistory[_trackedSessionEventIndex] = existing.copyWith(
+          listenedMs: _trackedSessionListenedMs,
+        );
+        unawaited(_persistPlayHistory());
+      }
+    }
+    if (reset) {
+      _trackedSessionTrack = null;
+      _trackedSessionStartedAt = null;
+      _trackedSessionListenedMs = 0;
+      _lastSessionSamplePosMs = null;
+      _trackedSessionCommitted = false;
+      _trackedSessionEventIndex = -1;
+    }
+  }
+
+  Future<void> _persistPlayHistory() async {
+    await _storage.savePlayHistory(_playHistory);
+  }
+
+  CollectionViewMode collectionViewMode(String section) =>
+      _collectionViewModes[section] ?? CollectionViewMode.list;
+
+  CollectionSortField collectionSortField(String section) =>
+      _collectionSortFields[section] ?? CollectionSortField.recents;
+
+  bool collectionSortAscending(String section) {
+    final field = collectionSortField(section);
+    final defaultAscending =
+        field == CollectionSortField.alphabetical ||
+        field == CollectionSortField.artist;
+    return defaultAscending != (_collectionSortReversed[section] ?? false);
+  }
+
+  Future<void> toggleCollectionSortDirection(String section) async {
+    final reversed = !(_collectionSortReversed[section] ?? false);
+    _collectionSortReversed[section] = reversed;
+    _invalidateCollectionSortCaches();
+    notifyListeners();
+    await _storage.saveCollectionSortReversed(section, reversed);
+  }
+
+  Future<void> toggleCollectionViewMode(String section) async {
+    final next = collectionViewMode(section) == CollectionViewMode.list
+        ? CollectionViewMode.grid
+        : CollectionViewMode.list;
+    _collectionViewModes[section] = next;
+    await _storage.saveCollectionViewMode(section, next);
+    notifyListeners();
+  }
+
+  Future<void> setCollectionSortField(
+    String section,
+    CollectionSortField field,
+  ) async {
+    _collectionSortFields[section] = field;
+    _invalidateCollectionSortCaches();
+    await _storage.saveCollectionSortField(section, field);
+    notifyListeners();
+  }
+
+  Future<void> markPlaylistPlayed(String playlistId) async {
+    await _recordRecentPlay(['playlist:$playlistId']);
+  }
+
+  Future<void> _recordRecentPlay(List<String> keys) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (final k in keys) {
+      if (k.isNotEmpty) _recentPlayTimestamps[k] = now;
+    }
+    if (_recentPlayTimestamps.length > 300) {
+      final sorted = _recentPlayTimestamps.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      _recentPlayTimestamps = Map.fromEntries(sorted.take(250));
+    }
+    _invalidateCollectionSortCaches();
+    await _storage.saveRecentPlayTimestamps(_recentPlayTimestamps);
+  }
+
+  List<Playlist> get sortedPlaylists {
+    final cached = _cachedSortedPlaylists;
+    if (cached != null) return cached;
+    final list = List<Playlist>.from(_playlists);
+    final field = collectionSortField('playlists');
+    list.sort((a, b) {
+      switch (field) {
+        case CollectionSortField.recents:
+          final ra =
+              _recentPlayTimestamps['playlist:${a.id}'] ??
+              a.updatedAt.millisecondsSinceEpoch;
+          final rb =
+              _recentPlayTimestamps['playlist:${b.id}'] ??
+              b.updatedAt.millisecondsSinceEpoch;
+          final cmp = rb.compareTo(ra);
+          return cmp != 0
+              ? cmp
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.recentlyAdded:
+          final cmp = b.createdAt.compareTo(a.createdAt);
+          return cmp != 0
+              ? cmp
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.mostTracks:
+          final cmp = tracksForPlaylist(b).length
+              .compareTo(tracksForPlaylist(a).length);
+          return cmp != 0
+              ? cmp
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.alphabetical:
+        case CollectionSortField.artist:
+          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      }
+    });
+    return _cachedSortedPlaylists =
+        (_collectionSortReversed['playlists'] ?? false)
+        ? list.reversed.toList()
+        : list;
+  }
+
+  int _newestTrackMs(List<AudioTrack> tracks) {
+    var newest = 0;
+    for (final t in tracks) {
+      final ms = t.dateAdded.millisecondsSinceEpoch;
+      if (ms > newest) newest = ms;
+    }
+    return newest;
+  }
+
+  List<AlbumGroup> get sortedAlbums {
+    final cached = _cachedSortedAlbums;
+    if (cached != null) return cached;
+    final list = List<AlbumGroup>.from(albums);
+    final field = collectionSortField('albums');
+    list.sort((a, b) {
+      switch (field) {
+        case CollectionSortField.recents:
+          final ra =
+              _recentPlayTimestamps['album:${CatalogScanService.albumKey(a.name, a.artist)}'] ??
+              0;
+          final rb =
+              _recentPlayTimestamps['album:${CatalogScanService.albumKey(b.name, b.artist)}'] ??
+              0;
+          if (ra != rb) return rb.compareTo(ra);
+          final na = _newestTrackMs(a.tracks);
+          final nb = _newestTrackMs(b.tracks);
+          if (na != nb) return nb.compareTo(na);
+          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.recentlyAdded:
+          final cmp = _newestTrackMs(b.tracks)
+              .compareTo(_newestTrackMs(a.tracks));
+          return cmp != 0
+              ? cmp
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.mostTracks:
+          final cmp = b.tracks.length.compareTo(a.tracks.length);
+          return cmp != 0
+              ? cmp
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.artist:
+          final cmp = a.artist.toLowerCase().compareTo(b.artist.toLowerCase());
+          return cmp != 0
+              ? cmp
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.alphabetical:
+          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      }
+    });
+    return _cachedSortedAlbums = (_collectionSortReversed['albums'] ?? false)
+        ? list.reversed.toList()
+        : list;
+  }
+
+  List<ArtistGroup> get sortedArtists {
+    final cached = _cachedSortedArtists;
+    if (cached != null) return cached;
+    final list = List<ArtistGroup>.from(artists);
+    final field = collectionSortField('artists');
+    list.sort((a, b) {
+      switch (field) {
+        case CollectionSortField.recents:
+          final ra = _recentPlayTimestamps[_recentArtistKey(a.name, a.id)] ?? 0;
+          final rb = _recentPlayTimestamps[_recentArtistKey(b.name, b.id)] ?? 0;
+          if (ra != rb) return rb.compareTo(ra);
+          final na = _newestTrackMs(a.tracks);
+          final nb = _newestTrackMs(b.tracks);
+          if (na != nb) return nb.compareTo(na);
+          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.recentlyAdded:
+          final cmp = _newestTrackMs(b.tracks)
+              .compareTo(_newestTrackMs(a.tracks));
+          return cmp != 0
+              ? cmp
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.mostTracks:
+          final cmp = b.tracks.length.compareTo(a.tracks.length);
+          return cmp != 0
+              ? cmp
+              : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        case CollectionSortField.alphabetical:
+        case CollectionSortField.artist:
+          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      }
+    });
+    return _cachedSortedArtists = (_collectionSortReversed['artists'] ?? false)
+        ? list.reversed.toList()
+        : list;
+  }
+
+  List<AudioTrack> get favoriteTracks =>
+      _tracks.where((t) => _favoriteIds.contains(t.id)).toList();
+
+  bool isFavorite(String trackId) => _favoriteIds.contains(trackId);
+
+  List<AudioTrack> get filteredSortedTracks {
+    final cached = _cachedFilteredSortedTracks;
+    if (cached != null) return cached;
+
+    final query = _searchQuery.trim().toLowerCase();
+    final filtered = query.isEmpty
+        ? List<AudioTrack>.from(_tracks)
+        : _tracks.where((t) {
+            return t.title.toLowerCase().contains(query) ||
+                t.artist.toLowerCase().contains(query) ||
+                t.album.toLowerCase().contains(query) ||
+                t.format.toLowerCase().contains(query);
+          }).toList();
+
+    filtered.sort((a, b) {
+      int cmp;
+      switch (_sortField) {
+        case LibrarySortField.title:
+          cmp = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        case LibrarySortField.artist:
+          cmp = a.artist.toLowerCase().compareTo(b.artist.toLowerCase());
+        case LibrarySortField.album:
+          cmp = a.album.toLowerCase().compareTo(b.album.toLowerCase());
+        case LibrarySortField.dateAdded:
+          cmp = a.dateAdded.compareTo(b.dateAdded);
+        case LibrarySortField.format:
+          cmp = a.format.compareTo(b.format);
+        case LibrarySortField.duration:
+          cmp = a.durationMs.compareTo(b.durationMs);
+      }
+      return _sortAscending ? cmp : -cmp;
+    });
+    _cachedFilteredSortedTracks = filtered;
+    return filtered;
+  }
+
+  /// Groups tracks into albums, merging collaboration/multi-artist tracks that
+  /// belong to the same album (same folder or overlapping artists) while keeping
+  /// unrelated same-titled albums in different folders separate.
+  static List<List<AudioTrack>> groupTracksIntoAlbums(List<AudioTrack> tracks) {
+    final byTitle = <String, List<AudioTrack>>{};
+    for (final track in tracks) {
+      final normTitle = track.album.trim().toLowerCase();
+      if (normTitle.isEmpty || normTitle == 'unknown album') {
+        final key = 'unknown::${track.primaryArtistId}';
+        byTitle.putIfAbsent(key, () => []).add(track);
+      } else {
+        byTitle.putIfAbsent(normTitle, () => []).add(track);
+      }
+    }
+
+    final mergedGroups = <List<AudioTrack>>[];
+    for (final bucket in byTitle.values) {
+      if (bucket.length <= 1) {
+        mergedGroups.add(bucket);
+        continue;
+      }
+
+      // Cluster tracks within the same album title: merge if same folder OR
+      // if they share any artist in `allArtists`.
+      final clusters = <List<AudioTrack>>[];
+      final clusterFolders = <Set<String>>[];
+      final clusterArtists = <Set<String>>[];
+      final clusterIdentities = <Map<String, String>>[];
+
+      for (final track in bucket) {
+        final folder = track.folderPath.trim().toLowerCase();
+        final identities = {
+          for (final credit in track.artistCredits)
+            if (credit.name.toLowerCase() != 'unknown artist')
+              AudioTrack.normalizeArtistName(credit.name): credit.id,
+        };
+        final artists = identities.values.toSet();
+        bool conflicts(Map<String, String> a, Map<String, String> b) =>
+            a.entries.any(
+              (entry) =>
+                  b.containsKey(entry.key) && b[entry.key] != entry.value,
+            );
+
+        final matchingIndices = <int>[];
+        final matchingIdentities = Map<String, String>.of(identities);
+        for (var i = 0; i < clusters.length; i++) {
+          final sameFolder =
+              folder.isNotEmpty && clusterFolders[i].contains(folder);
+          final sharedArtist = artists.any(
+            (a) => clusterArtists[i].contains(a),
+          );
+          if ((sameFolder || sharedArtist) &&
+              !conflicts(matchingIdentities, clusterIdentities[i])) {
+            matchingIndices.add(i);
+            matchingIdentities.addAll(clusterIdentities[i]);
+          }
+        }
+
+        if (matchingIndices.isEmpty) {
+          clusters.add([track]);
+          clusterFolders.add({if (folder.isNotEmpty) folder});
+          clusterArtists.add(Set<String>.from(artists));
+          clusterIdentities.add(identities);
+        } else {
+          final primary = matchingIndices.first;
+          clusters[primary].add(track);
+          if (folder.isNotEmpty) clusterFolders[primary].add(folder);
+          clusterArtists[primary].addAll(artists);
+          clusterIdentities[primary].addAll(identities);
+
+          // Merge any additional clusters bridged by this track.
+          for (var j = matchingIndices.length - 1; j >= 1; j--) {
+            final other = matchingIndices[j];
+            clusters[primary].addAll(clusters[other]);
+            clusterFolders[primary].addAll(clusterFolders[other]);
+            clusterArtists[primary].addAll(clusterArtists[other]);
+            clusterIdentities[primary].addAll(clusterIdentities[other]);
+            clusters.removeAt(other);
+            clusterFolders.removeAt(other);
+            clusterArtists.removeAt(other);
+            clusterIdentities.removeAt(other);
+          }
+        }
+      }
+
+      mergedGroups.addAll(clusters);
+    }
+
+    return mergedGroups;
+  }
+
+  List<AlbumGroup> get albums {
+    final cached = _cachedAlbums;
+    if (cached != null) return cached;
+
+    final query = _searchQuery.trim().toLowerCase();
+    final grouped = groupTracksIntoAlbums(_tracks);
+
+    final result = <AlbumGroup>[];
+    for (final list in grouped) {
+      list.sort(
+        (a, b) => (a.trackNumber ?? 999).compareTo(b.trackNumber ?? 999),
+      );
+      final art = list
+          .map((t) => t.artworkPath)
+          .whereType<String>()
+          .firstOrNull;
+      final albumName = list.first.album;
+
+      // Pick the most frequent primary track.artist as canonical album artist.
+      final artistCounts = <String, int>{};
+      for (final t in list) {
+        artistCounts[t.artist] = (artistCounts[t.artist] ?? 0) + 1;
+      }
+      final artistName = artistCounts.entries
+          .reduce((a, b) => b.value > a.value ? b : a)
+          .key;
+
+      final artistId = list
+          .firstWhere((track) => track.artist == artistName)
+          .primaryArtistId;
+      final scan = _canUseAlbumNameCatalog(albumName, artistName)
+          ? _catalogScanService.getCachedAlbum(albumName, artistName)
+          : null;
+      final customRelease =
+          _storage.loadCustomAlbumReleaseType(
+            _albumMetadataKey(albumName, artistName, artistId),
+          ) ??
+          list
+              .map((track) => track.releaseType)
+              .whereType<String>()
+              .firstOrNull;
+      final customYear = customAlbumReleaseYearFor(
+        albumName,
+        artistName,
+        artistId: artistId,
+      );
+      final localGenre = _mostFrequentGenre(list);
+      final group = AlbumGroup(
+        name: albumName,
+        artist: artistName,
+        tracks: list,
+        artworkPath: art,
+        genre: localGenre ?? scan?.genre,
+        detectedReleaseType: scan?.releaseType,
+        customReleaseType: customRelease,
+        customReleaseYear: customYear,
+        detectedTrackCount: scan?.trackCount,
+        releaseDate: scan?.releaseDate,
+      );
+
+      if (query.isNotEmpty &&
+          !group.name.toLowerCase().contains(query) &&
+          !group.displayArtist.toLowerCase().contains(query)) {
+        continue;
+      }
+      result.add(group);
+    }
+
+    result.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    _cachedAlbums = result;
+    return result;
+  }
+
+  List<ArtistGroup> get artists {
+    final query = _searchQuery.trim().toLowerCase();
+    final groups = _allArtistGroups;
+    return query.isEmpty
+        ? groups
+        : groups
+              .where((group) => group.name.toLowerCase().contains(query))
+              .toList();
+  }
+
+  static Map<String, ({String name, List<AudioTrack> tracks})>
+  groupTracksByArtistId(List<AudioTrack> tracks) {
+    final groups = <String, ({String name, List<AudioTrack> tracks})>{};
+    for (final track in tracks) {
+      for (final credit in track.artistCredits) {
+        groups
+            .putIfAbsent(credit.id, () => (name: credit.name, tracks: []))
+            .tracks
+            .add(track);
+      }
+    }
+    return groups;
+  }
+
+  List<ArtistGroup> get _allArtistGroups {
+    final cached = _cachedArtists;
+    if (cached != null) return cached;
+
+    final groups = groupTracksByArtistId(_tracks);
+    final idsByName = <String, Set<String>>{};
+    for (final entry in groups.entries) {
+      idsByName
+          .putIfAbsent(
+            AudioTrack.normalizeArtistName(entry.value.name),
+            () => {},
+          )
+          .add(entry.key);
+    }
+    final result = groups.entries.map((entry) {
+      final id = entry.key;
+      final artistName = entry.value.name;
+      final allowNameLookup =
+          AudioTrack.isLegacyArtistId(id) &&
+          idsByName[AudioTrack.normalizeArtistName(artistName)]!.length == 1;
+      final list = entry.value.tracks
+        ..sort(
+          (a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
+        );
+      final albumCount = list.map((t) => t.album).toSet().length;
+      final customPhoto = customArtistPhotoFor(artistName, artistId: id);
+      final fetchedPhoto = allowNameLookup
+          ? _cachedArtistPhoto(artistName)
+          : null;
+      final art =
+          customPhoto ??
+          fetchedPhoto ??
+          list.map((t) => t.artworkPath).whereType<String>().firstOrNull;
+      final genres = _collectArtistGenres(
+        artistName,
+        list,
+        artistId: id,
+        allowNameLookup: allowNameLookup,
+      );
+      return ArtistGroup(
+        name: artistName,
+        identityId: id,
+        tracks: list,
+        albumCount: albumCount,
+        artworkPath: art,
+        genres: genres,
+      );
+    }).toList();
+
+    result.sort((a, b) {
+      final byName = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      return byName == 0 ? a.id.compareTo(b.id) : byName;
+    });
+    _cachedArtists = result;
+    return result;
+  }
+
+  ArtistGroup? artistById(String id) =>
+      _allArtistGroups.where((artist) => artist.id == id).firstOrNull;
+
+  ArtistGroup? uniqueArtistNamed(String name) {
+    final key = AudioTrack.normalizeArtistName(name);
+    final matches = _allArtistGroups
+        .where((artist) => AudioTrack.normalizeArtistName(artist.name) == key)
+        .take(2)
+        .toList();
+    return matches.length == 1 ? matches.single : null;
+  }
+
+  String? _mostFrequentGenre(List<AudioTrack> tracks) {
+    final counts = <String, int>{};
+    final display = <String, String>{};
+    for (final t in tracks) {
+      for (final g in t.parsedGenres) {
+        final lower = g.toLowerCase();
+        counts[lower] = (counts[lower] ?? 0) + 1;
+        display.putIfAbsent(lower, () => g);
+      }
+    }
+    if (counts.isEmpty) return null;
+    final top = counts.entries.reduce((a, b) => b.value > a.value ? b : a);
+    return display[top.key];
+  }
+
+  String _artistStorageKey(String artistName, String? artistId) =>
+      artistId == null || AudioTrack.isLegacyArtistId(artistId)
+      ? CatalogScanService.artistKey(artistName)
+      : artistId;
+
+  String _recentArtistKey(String name, String id) =>
+      'artist:${_artistStorageKey(name, id)}';
+
+  String? customArtistPhotoFor(String artistName, {String? artistId}) {
+    final id = artistId ?? uniqueArtistNamed(artistName)?.id;
+    if (id == null) return null;
+    final path = _storage.loadCustomArtistPhoto(
+      _artistStorageKey(artistName, id),
+    );
+    if (path == null || path.isEmpty || !File(path).existsSync()) {
+      return null;
+    }
+    return path;
+  }
+
+  String? autoFetchedArtistPhotoFor(String artistName, {String? artistId}) {
+    if (!_canUseNameCatalog(artistName, artistId)) return null;
+    return _cachedArtistPhoto(artistName);
+  }
+
+  String? _cachedArtistPhoto(String artistName) {
+    final cached = _catalogScanService.getCachedArtist(artistName);
+    final path = cached?.imagePath;
+    if (path == null || path.isEmpty || !File(path).existsSync()) {
+      return null;
+    }
+    return path;
+  }
+
+  bool _canUseNameCatalog(String artistName, String? artistId) {
+    final artist = uniqueArtistNamed(artistName);
+    return artist != null &&
+        AudioTrack.isLegacyArtistId(artist.id) &&
+        (artistId == null || artistId == artist.id);
+  }
+
+  String? customArtistGenreFor(String artistName, {String? artistId}) {
+    final id = artistId ?? uniqueArtistNamed(artistName)?.id;
+    if (id == null) return null;
+    final genre = _storage.loadCustomArtistGenre(
+      _artistStorageKey(artistName, id),
+    );
+    if (genre == null || genre.trim().isEmpty) return null;
+    return genre.trim();
+  }
+
+  List<String> _collectArtistGenres(
+    String artistName,
+    List<AudioTrack> tracks, {
+    required String artistId,
+    required bool allowNameLookup,
+  }) {
+    final customGenre = customArtistGenreFor(artistName, artistId: artistId);
+    if (customGenre != null) {
+      final seen = <String>{};
+      final customList = <String>[];
+      for (final part in customGenre.split(RegExp(r'[;/,|]'))) {
+        final cleaned = part.trim();
+        if (cleaned.isEmpty) continue;
+        if (seen.add(cleaned.toLowerCase())) {
+          customList.add(cleaned);
+        }
+      }
+      if (customList.isNotEmpty) return customList;
+    }
+
+    final counts = <String, int>{};
+    final display = <String, String>{};
+
+    void addGenre(String raw, int weight) {
+      final cleaned = raw.trim();
+      if (cleaned.isEmpty) return;
+      final lower = cleaned.toLowerCase();
+      if (lower == 'music' || lower == 'unknown' || lower == 'other') return;
+      counts[lower] = (counts[lower] ?? 0) + weight;
+      display.putIfAbsent(lower, () => cleaned);
+    }
+
+    final seenAlbums = <String>{};
+    for (final t in tracks) {
+      for (final g in t.parsedGenres) {
+        addGenre(g, 2);
+      }
+      if (allowNameLookup && seenAlbums.add(t.album)) {
+        final albumScan = _catalogScanService.getCachedAlbum(
+          t.album,
+          artistName,
+        );
+        if (albumScan?.genre != null) {
+          addGenre(albumScan!.genre!, 3);
+        }
+      }
+    }
+
+    final artistScan = allowNameLookup
+        ? _catalogScanService.getCachedArtist(artistName)
+        : null;
+    if (artistScan != null) {
+      for (final g in artistScan.genres) {
+        addGenre(g, 4);
+      }
+    }
+
+    final sortedKeys = counts.keys.toList()
+      ..sort((a, b) => (counts[b] ?? 0).compareTo(counts[a] ?? 0));
+    return sortedKeys.map((k) => display[k]!).toList();
+  }
+
+  /// Finds albums by other primary artists where [artistName] appears as a
+  /// collaborator or featured artist in track artist or title tags.
+  static List<AlbumGroup> findAppearsOnAlbums(
+    List<AudioTrack> allTracks,
+    List<AlbumGroup> allAlbums,
+    String artistName,
+  ) {
+    final clean = artistName.trim();
+    if (clean.isEmpty || clean == 'Unknown Artist') return const [];
+
+    final pattern = RegExp(
+      r'(?:^|[\s,&;/(\[\-])' + RegExp.escape(clean) + r'(?:$|[\s,&;/\)\]\-])',
+      caseSensitive: false,
+    );
+    final lowerSelf = clean.toLowerCase();
+
+    final albumKeys = <String>{};
+    for (final track in allTracks) {
+      if (track.artist.trim().toLowerCase() == lowerSelf) continue;
+      final matchedCollaborator = track.allArtists.any(
+        (a) => a.toLowerCase() == lowerSelf,
+      );
+      if (matchedCollaborator ||
+          pattern.hasMatch(track.artist) ||
+          pattern.hasMatch(track.title)) {
+        albumKeys.add('${track.album}::${track.artist}');
+      }
+    }
+    if (albumKeys.isEmpty) return const [];
+
+    return allAlbums.where((album) {
+      if (album.artist.trim().toLowerCase() == lowerSelf) return false;
+      return albumKeys.contains('${album.name}::${album.artist}');
+    }).toList();
+  }
+
+  List<FolderGroup> get folders {
+    final cached = _cachedFolders;
+    if (cached != null) return cached;
+
+    final map = <String, List<AudioTrack>>{};
+    for (final track in _tracks) {
+      map.putIfAbsent(track.folderPath, () => []).add(track);
+    }
+    final result = map.entries.map((entry) {
+      final list = List<AudioTrack>.from(
+        entry.value,
+      )..sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+      return FolderGroup(
+        path: entry.key,
+        name: p.basename(entry.key).isEmpty ? entry.key : p.basename(entry.key),
+        tracks: list,
+      );
+    }).toList();
+
+    result.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    _cachedFolders = result;
+    return result;
+  }
+
+  void _bindStreams() {
+    _audioHandler.onBeforeTaskRemoved = () async {
+      _flushActivePlaySession(reset: false);
+      await _persistQueueState();
+    };
+
+    _subs.add(
+      _audioHandler.playingStream.listen((playing) {
+        if (_isPlaying == playing) return;
+        _isPlaying = playing;
+        if (!playing) {
+          _flushActivePlaySession(reset: false);
+          unawaited(_persistQueueState());
+        }
+        notifyListeners();
+      }),
+    );
+
+    _subs.add(
+      _audioHandler.positionStream.listen((pos) {
+        if (_pendingPlaybackQueue != null) return;
+        positionNotifier.value = pos;
+        _handlePositionForHistory(pos);
+        if (_isInitialized &&
+            _isPlaying &&
+            _persistentQueue &&
+            !_restoringQueue) {
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - _lastQueuePosSavedMs >= 5000) {
+            _lastQueuePosSavedMs = nowMs;
+            unawaited(_persistQueueState());
+          }
+        }
+      }),
+    );
+
+    _subs.add(
+      _audioHandler.durationStream.listen((dur) {
+        if (_pendingPlaybackQueue != null) return;
+        if (dur != null) {
+          durationNotifier.value = dur;
+        }
+      }),
+    );
+
+    _subs.add(
+      _audioHandler.currentIndexStream.listen((_) {
+        if (_pendingPlaybackQueue != null || _audioHandler.isMutatingQueue)
+          return;
+        final nextTrack = _audioHandler.currentTrack;
+        final changed = nextTrack?.id != _currentTrack?.id;
+        _currentTrack = nextTrack;
+        if (_currentTrack != null && _currentTrack!.durationMs > 0) {
+          durationNotifier.value = Duration(
+            milliseconds: _currentTrack!.durationMs,
+          );
+        }
+        if (changed && _currentTrack != null) {
+          unawaited(_onTrackActivated(_currentTrack!));
+        }
+        if (changed) {
+          if (_isInitialized && !_restoringQueue && _currentTrack != null) {
+            unawaited(_persistQueueState());
+          }
+          notifyListeners();
+        }
+      }),
+    );
+
+    _subs.add(
+      _audioHandler.playbackState.listen((state) {
+        final nextShuffle = state.shuffleMode == AudioServiceShuffleMode.all;
+        final loading =
+            state.processingState == AudioProcessingState.loading ||
+            state.processingState == AudioProcessingState.buffering;
+        final stopped =
+            state.processingState == AudioProcessingState.idle &&
+            !state.playing &&
+            _isPlaying;
+        if (_repeatMode != state.repeatMode ||
+            _shuffleEnabled != nextShuffle ||
+            _isPlaybackLoading != loading ||
+            stopped) {
+          if (stopped) _isPlaying = false;
+          _isPlaybackLoading = loading;
+          _repeatMode = state.repeatMode;
+          _shuffleEnabled = nextShuffle;
+          notifyListeners();
+        }
+      }),
+    );
+
+    _subs.add(
+      _audioHandler.shuffleModeEnabledStream.listen((enabled) {
+        if (_shuffleEnabled != enabled) {
+          _shuffleEnabled = enabled;
+          notifyListeners();
+        }
+      }),
+    );
+
+    _subs.add(
+      _audioHandler.loopModeStream.listen((mode) {
+        final nextRepeat = switch (mode.name) {
+          'one' => AudioServiceRepeatMode.one,
+          'all' => AudioServiceRepeatMode.all,
+          _ => AudioServiceRepeatMode.none,
+        };
+        if (_repeatMode != nextRepeat) {
+          _repeatMode = nextRepeat;
+          notifyListeners();
+        }
+      }),
+    );
+
+    _subs.add(
+      _audioHandler.sleepRemainingStream.listen((remaining) {
+        if (_sleepRemaining?.inSeconds != remaining?.inSeconds ||
+            (_sleepRemaining == null) != (remaining == null)) {
+          _sleepRemaining = remaining;
+          notifyListeners();
+        }
+      }),
+    );
+  }
+
+  Future<void> initialize() async {
+    _viewState = LibraryViewState.loading;
+    _errorMessage = null;
+    notifyListeners();
+
+    try {
+      _isAmoledDark = _storage.loadIsAmoledDark();
+      _playerBackgroundStyle = _storage.loadPlayerBackgroundStyle();
+      _showPlayerAudioSpecs = _storage.loadShowPlayerAudioSpecs();
+      _colorMiniPlayer = _storage.loadColorMiniPlayer();
+      _persistentQueue = _storage.loadPersistentQueue();
+      _autoFetchLyrics = _storage.loadAutoFetchLyrics();
+      _animatedCanvasEnabled = _storage.loadAnimatedCanvasEnabled();
+      _lyricsOffsetMs = _storage.loadLyricsOffsetMs();
+      _favoriteIds = _storage.loadFavorites();
+      _watchedFolders = _storage.loadWatchedFolders();
+      _sortField = _storage.loadSortField();
+      _sortAscending = _storage.loadSortAscending();
+      for (final section in const ['playlists', 'albums', 'artists']) {
+        _collectionViewModes[section] = _storage.loadCollectionViewMode(
+          section,
+        );
+        _collectionSortReversed[section] = _storage.loadCollectionSortReversed(
+          section,
+        );
+        _collectionSortFields[section] = _storage.loadCollectionSortField(
+          section,
+        );
+      }
+      _recentPlayTimestamps = _storage.loadRecentPlayTimestamps();
+      _recentSearches = _storage.loadRecentSearches();
+      if (_recentSearches.length == StorageService.recentSearchLimit) {
+        await _storage.saveRecentSearches(_recentSearches);
+      }
+      _hiddenAlbumKeys = _storage.loadHiddenAlbums();
+      _shuffledContextKeys = _storage.loadShuffledContexts();
+      _userName = _storage.loadUserName();
+      _userBio = _storage.loadUserBio();
+      final savedAvatar = _storage.loadUserAvatarPath();
+      _userAvatarPath = (savedAvatar != null && File(savedAvatar).existsSync())
+          ? savedAvatar
+          : null;
+      final savedBanner = _storage.loadUserBannerPath();
+      _userBannerPath = (savedBanner != null && File(savedBanner).existsSync())
+          ? savedBanner
+          : null;
+      _onboardingCompleted = _storage.loadOnboardingCompleted();
+      _lastHistoryBackupAt = _storage.loadLastBackupAt();
+      _eqEnabled = _storage.loadEqEnabled();
+      _eqPresetName = _storage.loadEqPresetName();
+      _eqBands = _storage.loadEqBands();
+
+      await _catalogScanService.loadCache();
+      _tracks = await _storage.loadTracks();
+      _invalidateLibraryCache();
+      _playlists = await _storage.loadPlaylists();
+      _playHistory = await _storage.loadPlayHistory();
+
+      await pruneMissingTracks();
+
+      await _audioHandler.configureEqualizer(
+        enabled: _eqEnabled,
+        gainsDb: _eqBands,
+      );
+
+      if (_persistentQueue && _tracks.isNotEmpty) {
+        final restoration = _restorePersistentQueue();
+        _queueRestoration = restoration;
+        try {
+          await restoration;
+        } finally {
+          _queueRestoration = null;
+        }
+      }
+      _isInitialized = true;
+
+      _viewState = _tracks.isEmpty
+          ? LibraryViewState.empty
+          : LibraryViewState.data;
+    } catch (e) {
+      _isInitialized = true;
+      _errorMessage = 'Could not load your local music library.';
+      _viewState = LibraryViewState.error;
+    }
+    notifyListeners();
+    if (_tracks.isEmpty) {
+      unawaited(
+        _storage.saveTagSchemaVersion(StorageService.currentTagSchemaVersion),
+      );
+    } else {
+      if (_storage.loadTagSchemaVersion() <
+          StorageService.currentTagSchemaVersion) {
+        unawaited(_migrateLibraryTrackTags());
+      }
+      unawaited(autoScanCatalog());
+    }
+  }
+
+  /// Re-reads local metadata tags once after parser upgrades (preserving track IDs,
+  /// favorites, playlists, and custom artwork) so existing files get multi-artist
+  /// `performers`, `genre`, and `trackTotal` tags automatically.
+  Future<void> _migrateLibraryTrackTags() async {
+    try {
+      final snapshot = List<AudioTrack>.from(_tracks);
+      final originalById = {for (final track in snapshot) track.id: track};
+      final refreshedByPath = {
+        for (final track in await _scanner.refreshLibraryTags(snapshot))
+          track.filePath: track,
+      };
+      _tracks = _tracks
+          .map(
+            (t) => identical(t, originalById[t.id])
+                ? refreshedByPath[t.filePath] ?? t
+                : t,
+          )
+          .toList();
+      final updatedById = {for (final track in _tracks) track.id: track};
+      if (_currentTrack != null) {
+        _currentTrack = updatedById[_currentTrack!.id] ?? _currentTrack;
+      }
+      _audioHandler.updateTracksMetadata(updatedById);
+      _invalidateLibraryCache();
+      await _migrateArtistOverrides();
+      await _storage.saveTracks(_tracks);
+      await _storage.saveTagSchemaVersion(
+        StorageService.currentTagSchemaVersion,
+      );
+      notifyListeners();
+    } catch (_) {
+      // Keep existing library intact if migration fails transiently.
+    }
+  }
+
+  Future<void> _migrateArtistOverrides() async {
+    final groups = groupTracksByArtistId(_tracks);
+    final idsByName = <String, List<String>>{};
+    for (final entry in groups.entries) {
+      final key = CatalogScanService.artistKey(entry.value.name);
+      idsByName.putIfAbsent(key, () => []).add(entry.key);
+    }
+    for (final entry in idsByName.entries) {
+      if (entry.value.length != 1) continue;
+      final id = entry.value.single;
+      if (AudioTrack.isLegacyArtistId(id)) continue;
+      final photo = _storage.loadCustomArtistPhoto(entry.key);
+      final genre = _storage.loadCustomArtistGenre(entry.key);
+      if (photo != null && _storage.loadCustomArtistPhoto(id) == null) {
+        await _storage.saveCustomArtistPhoto(id, photo);
+      }
+      if (genre != null && _storage.loadCustomArtistGenre(id) == null) {
+        await _storage.saveCustomArtistGenre(id, genre);
+      }
+    }
+    _invalidateLibraryCache();
+  }
+
+  Future<int> scanDeviceMusic() async {
+    _isScanning = true;
+    _errorMessage = null;
+    if (_tracks.isEmpty) {
+      _viewState = LibraryViewState.loading;
+    }
+    notifyListeners();
+
+    try {
+      final granted = await _scanner.ensureAudioPermission();
+      if (!granted) {
+        _isScanning = false;
+        _errorMessage = 'Audio storage permission is required to scan folders.';
+        _viewState = _tracks.isEmpty
+            ? LibraryViewState.error
+            : LibraryViewState.data;
+        notifyListeners();
+        return -1;
+      }
+
+      final defaultDirs = await _scanner.existingDefaultDirectories();
+      final dirs = <String>{..._watchedFolders, ...defaultDirs}.toList();
+
+      if (dirs.isEmpty) {
+        _isScanning = false;
+        _viewState = _tracks.isEmpty
+            ? LibraryViewState.empty
+            : LibraryViewState.data;
+        notifyListeners();
+        return 0;
+      }
+
+      final scanned = await _scanner.scanDirectories(dirs);
+      final addedCount = _mergeTracks(scanned);
+      await _storage.saveTracks(_tracks);
+      await _storage.saveTagSchemaVersion(
+        StorageService.currentTagSchemaVersion,
+      );
+      await pruneMissingTracks();
+
+      _isScanning = false;
+      _viewState = _tracks.isEmpty
+          ? LibraryViewState.empty
+          : LibraryViewState.data;
+      notifyListeners();
+      if (_tracks.isNotEmpty) {
+        unawaited(autoScanCatalog());
+      }
+      return addedCount;
+    } catch (_) {
+      _isScanning = false;
+      _errorMessage = 'Failed while scanning audio directories.';
+      _viewState = _tracks.isEmpty
+          ? LibraryViewState.error
+          : LibraryViewState.data;
+      notifyListeners();
+      return -1;
+    }
+  }
+
+  Future<int> importAudioFiles() async {
+    if (_isImporting) return 0;
+    _isImporting = true;
+    notifyListeners();
+    try {
+      final imported = await _scanner.importFiles();
+      if (imported.isEmpty) return 0;
+      final addedCount = _mergeTracks(imported);
+      await _storage.saveTracks(_tracks);
+      _viewState = _tracks.isEmpty
+          ? LibraryViewState.empty
+          : LibraryViewState.data;
+      notifyListeners();
+      if (_tracks.isNotEmpty) {
+        unawaited(autoScanCatalog());
+      }
+      return addedCount;
+    } catch (_) {
+      return -1;
+    } finally {
+      _isImporting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<int> addAndScanFolder() async {
+    final folder = await _scanner.pickFolder();
+    if (folder == null || folder.isEmpty) return 0;
+
+    if (!_watchedFolders.contains(folder)) {
+      _watchedFolders = [..._watchedFolders, folder];
+      await _storage.saveWatchedFolders(_watchedFolders);
+    }
+
+    _isScanning = true;
+    notifyListeners();
+    try {
+      final scanned = await _scanner.scanDirectories([folder]);
+      final addedCount = _mergeTracks(scanned);
+      await _storage.saveTracks(_tracks);
+      _isScanning = false;
+      _viewState = _tracks.isEmpty
+          ? LibraryViewState.empty
+          : LibraryViewState.data;
+      notifyListeners();
+      if (_tracks.isNotEmpty) {
+        unawaited(autoScanCatalog());
+      }
+      return addedCount;
+    } catch (_) {
+      _isScanning = false;
+      notifyListeners();
+      return -1;
+    }
+  }
+
+  int _mergeTracks(List<AudioTrack> incoming) {
+    final byPath = {for (final t in _tracks) t.filePath: t};
+    var added = 0;
+    for (final track in incoming) {
+      final existing = byPath[track.filePath];
+      if (existing == null) {
+        added++;
+        byPath[track.filePath] = track;
+      } else {
+        byPath[track.filePath] = track.copyWith(
+          id: existing.id,
+          dateAdded: existing.dateAdded,
+          artworkPath: existing.artworkPath ?? track.artworkPath,
+          localArtistId: existing.localArtistId,
+          embeddedArtistIds:
+              track.embeddedArtistIds.isEmpty && track.artist == existing.artist
+              ? existing.embeddedArtistIds
+              : track.embeddedArtistIds,
+        );
+      }
+    }
+    _tracks = byPath.values.toList();
+    _invalidateLibraryCache();
+    return added;
+  }
+
+  Future<void> removeTrack(String trackId) async {
+    _tracks = _tracks.where((t) => t.id != trackId).toList();
+    _invalidateLibraryCache();
+    _favoriteIds.remove(trackId);
+    _playlists = _playlists
+        .map(
+          (pl) => pl.copyWith(
+            trackIds: pl.trackIds.where((id) => id != trackId).toList(),
+          ),
+        )
+        .toList();
+    await _storage.saveTracks(_tracks);
+    await _storage.saveFavorites(_favoriteIds);
+    await _storage.savePlaylists(_playlists);
+    _viewState = _tracks.isEmpty
+        ? LibraryViewState.empty
+        : LibraryViewState.data;
+    notifyListeners();
+  }
+
+  Future<void> clearLibrary() async {
+    _tracks = [];
+    _invalidateLibraryCache();
+    _watchedFolders = [];
+    await _storage.saveTracks(_tracks);
+    await _storage.saveWatchedFolders(_watchedFolders);
+    await _audioHandler.stop();
+    _currentTrack = null;
+    _viewState = LibraryViewState.empty;
+    notifyListeners();
+  }
+
+  void setSearchQuery(String value) {
+    if (_searchQuery == value) return;
+    _searchQuery = value;
+    _invalidateLibraryCache();
+    notifyListeners();
+  }
+
+  Future<void> setSort(LibrarySortField field, {bool? ascending}) async {
+    _sortField = field;
+    _sortAscending = ascending ?? _sortAscending;
+    _cachedFilteredSortedTracks = null;
+    await _storage.saveSortField(_sortField);
+    await _storage.saveSortAscending(_sortAscending);
+    notifyListeners();
+  }
+
+  Future<void> toggleThemeMode() async {
+    _isAmoledDark = !_isAmoledDark;
+    await _storage.saveIsAmoledDark(_isAmoledDark);
+    notifyListeners();
+  }
+
+  Future<void> setAmoledDark(bool value) async {
+    _isAmoledDark = value;
+    await _storage.saveIsAmoledDark(_isAmoledDark);
+    notifyListeners();
+  }
+
+  Future<void> toggleFavorite(String trackId) async {
+    if (_favoriteIds.contains(trackId)) {
+      _favoriteIds.remove(trackId);
+    } else {
+      _favoriteIds.add(trackId);
+    }
+    await _storage.saveFavorites(_favoriteIds);
+    notifyListeners();
+  }
+
+  Future<void> setFavoritesForTracks(
+    Iterable<String> trackIds,
+    bool favorite,
+  ) async {
+    var changed = false;
+    for (final id in trackIds) {
+      if (favorite) {
+        if (_favoriteIds.add(id)) changed = true;
+      } else {
+        if (_favoriteIds.remove(id)) changed = true;
+      }
+    }
+    if (!changed) return;
+    await _storage.saveFavorites(_favoriteIds);
+    notifyListeners();
+  }
+
+  // Playlist CRUD
+  Future<Playlist> createPlaylist(
+    String name, {
+    List<String>? initialTrackIds,
+  }) async {
+    final now = DateTime.now();
+    final playlist = Playlist(
+      id: now.microsecondsSinceEpoch.toString(),
+      name: name.trim(),
+      trackIds: initialTrackIds ?? [],
+      createdAt: now,
+      updatedAt: now,
+    );
+    _playlists = [..._playlists, playlist];
+    _invalidateCollectionSortCaches();
+    await _storage.savePlaylists(_playlists);
+    notifyListeners();
+    return playlist;
+  }
+
+  Future<void> renamePlaylist(String playlistId, String newName) async {
+    _playlists = _playlists.map((pl) {
+      if (pl.id == playlistId) {
+        return pl.copyWith(name: newName.trim(), updatedAt: DateTime.now());
+      }
+      return pl;
+    }).toList();
+    _invalidateCollectionSortCaches();
+    await _storage.savePlaylists(_playlists);
+    notifyListeners();
+  }
+
+  Future<void> updatePlaylistImage(
+    String playlistId,
+    String? artworkPath,
+  ) async {
+    final cleaned = artworkPath?.trim();
+    _playlists = _playlists.map((pl) {
+      if (pl.id == playlistId) {
+        return pl.copyWith(
+          artworkPath: (cleaned == null || cleaned.isEmpty) ? null : cleaned,
+          clearArtwork: cleaned == null || cleaned.isEmpty,
+          updatedAt: DateTime.now(),
+        );
+      }
+      return pl;
+    }).toList();
+    _invalidateCollectionSortCaches();
+    await _storage.savePlaylists(_playlists);
+    notifyListeners();
+  }
+
+  Future<void> deletePlaylist(String playlistId) async {
+    _playlists = _playlists.where((pl) => pl.id != playlistId).toList();
+    _invalidateCollectionSortCaches();
+    await _storage.savePlaylists(_playlists);
+    notifyListeners();
+  }
+
+  Future<void> addTrackToPlaylist(String playlistId, String trackId) async {
+    await addTracksToPlaylist(playlistId, [trackId]);
+  }
+
+  Future<int> addTracksToPlaylist(
+    String playlistId,
+    Iterable<String> trackIds,
+  ) async {
+    var addedCount = 0;
+    _playlists = _playlists.map((pl) {
+      if (pl.id == playlistId) {
+        final existing = pl.trackIds.toSet();
+        final toAdd = <String>[];
+        for (final id in trackIds) {
+          if (existing.add(id)) {
+            toAdd.add(id);
+          }
+        }
+        if (toAdd.isEmpty) return pl;
+        addedCount = toAdd.length;
+        return pl.copyWith(
+          trackIds: [...pl.trackIds, ...toAdd],
+          updatedAt: DateTime.now(),
+        );
+      }
+      return pl;
+    }).toList();
+    if (addedCount > 0) {
+      _invalidateCollectionSortCaches();
+      await _storage.savePlaylists(_playlists);
+      notifyListeners();
+    }
+    return addedCount;
+  }
+
+  Future<void> removeTrackFromPlaylist(
+    String playlistId,
+    String trackId,
+  ) async {
+    await removeTracksFromPlaylist(playlistId, [trackId]);
+  }
+
+  Future<void> removeTracksFromPlaylist(
+    String playlistId,
+    Iterable<String> trackIds,
+  ) async {
+    final removeSet = trackIds.toSet();
+    if (removeSet.isEmpty) return;
+    _playlists = _playlists.map((pl) {
+      if (pl.id == playlistId) {
+        return pl.copyWith(
+          trackIds: pl.trackIds.where((id) => !removeSet.contains(id)).toList(),
+          updatedAt: DateTime.now(),
+        );
+      }
+      return pl;
+    }).toList();
+    _invalidateCollectionSortCaches();
+    await _storage.savePlaylists(_playlists);
+    notifyListeners();
+  }
+
+  List<AudioTrack> tracksForPlaylist(Playlist playlist) {
+    final byId = {for (final t in _tracks) t.id: t};
+    return playlist.trackIds
+        .map((id) => byId[id])
+        .whereType<AudioTrack>()
+        .toList();
+  }
+
+  // Playback controls
+  /// Removes any indexed tracks whose underlying audio files were deleted from
+  /// device storage, keeping favorites, playlists, and the active queue in sync.
+  Future<int> pruneMissingTracks() async {
+    if (_isPruningMissing || _tracks.isEmpty) return 0;
+    _isPruningMissing = true;
+    try {
+      final snapshot = List<AudioTrack>.from(_tracks);
+      final missing = <AudioTrack>[];
+      var anyExisting = false;
+
+      for (var i = 0; i < snapshot.length; i++) {
+        final track = snapshot[i];
+        final exists =
+            track.filePath.isNotEmpty && await File(track.filePath).exists();
+        if (exists) {
+          anyExisting = true;
+        } else {
+          missing.add(track);
+        }
+        if (i % 25 == 24) {
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+
+      if (missing.isEmpty) return 0;
+
+      // Guard against transient unmounted storage or revoked permissions: only
+      // remove a missing track if storage is clearly accessible.
+      final confirmedIds = <String>{};
+      for (final track in missing) {
+        if (anyExisting) {
+          confirmedIds.add(track.id);
+          continue;
+        }
+        if (track.filePath.isEmpty) {
+          confirmedIds.add(track.id);
+          continue;
+        }
+        final parent = File(track.filePath).parent;
+        if (await parent.exists() || await parent.parent.exists()) {
+          confirmedIds.add(track.id);
+        }
+      }
+
+      if (confirmedIds.isEmpty) return 0;
+
+      _tracks = _tracks.where((t) => !confirmedIds.contains(t.id)).toList();
+      _invalidateLibraryCache();
+      await _storage.saveTracks(_tracks);
+
+      final prevFavLen = _favoriteIds.length;
+      _favoriteIds.removeWhere(confirmedIds.contains);
+      if (_favoriteIds.length != prevFavLen) {
+        await _storage.saveFavorites(_favoriteIds);
+      }
+
+      var playlistsChanged = false;
+      _playlists = _playlists.map((pl) {
+        final filtered = pl.trackIds
+            .where((id) => !confirmedIds.contains(id))
+            .toList();
+        if (filtered.length == pl.trackIds.length) return pl;
+        playlistsChanged = true;
+        return pl.copyWith(trackIds: filtered, updatedAt: DateTime.now());
+      }).toList();
+      if (playlistsChanged) {
+        await _storage.savePlaylists(_playlists);
+      }
+
+      final prevSearchLen = _recentSearches.length;
+      _recentSearches.removeWhere(
+        (item) =>
+            item.type == RecentSearchType.track &&
+            confirmedIds.contains(item.id),
+      );
+      if (_recentSearches.length != prevSearchLen) {
+        await _storage.saveRecentSearches(_recentSearches);
+      }
+
+      final queueSnapshot = _audioHandler.currentTracks;
+      if (queueSnapshot.isNotEmpty) {
+        var queueChanged = false;
+        for (var i = queueSnapshot.length - 1; i >= 0; i--) {
+          if (confirmedIds.contains(queueSnapshot[i].id)) {
+            await _audioHandler.removeQueueItemAt(i);
+            queueChanged = true;
+          }
+        }
+        if (queueChanged) {
+          _currentTrack = _audioHandler.currentTrack;
+          unawaited(_persistQueueState());
+        }
+      } else if (_currentTrack != null &&
+          confirmedIds.contains(_currentTrack!.id)) {
+        _currentTrack = null;
+      }
+
+      if (_tracks.isEmpty) {
+        _viewState = LibraryViewState.empty;
+      }
+      notifyListeners();
+      return confirmedIds.length;
+    } catch (_) {
+      return 0;
+    } finally {
+      _isPruningMissing = false;
+    }
+  }
+
+  Future<void> playTracks(
+    List<AudioTrack> tracks, {
+    int initialIndex = 0,
+    bool shuffle = false,
+    bool respectShuffle = true,
+    bool pickRandomStartWhenShuffled = false,
+    PlaybackSource? source,
+  }) async {
+    if (tracks.isEmpty) return;
+    _playbackSource = source;
+
+    // Zero synchronous disk I/O on tap; missing files are handled safely on
+    // dispatch error via pruneMissingTracks().
+    final safeIdx = initialIndex.clamp(0, tracks.length - 1);
+    final tappedId = tracks[safeIdx].id;
+    final existing = tracks.where((t) => t.filePath.isNotEmpty).toList();
+    if (existing.isEmpty) return;
+    final resolved = existing.indexWhere((t) => t.id == tappedId);
+    final clampedInitial = resolved >= 0 ? resolved : 0;
+
+    final contextKey = source?.contextKey;
+    final contextShuffled =
+        contextKey != null && _shuffledContextKeys.contains(contextKey);
+    final shouldShuffle = shuffle || (respectShuffle && contextShuffled);
+    _shuffleEnabled = shouldShuffle;
+    List<AudioTrack> queuedTracks;
+    int startIndex;
+    if (shouldShuffle && existing.length > 1) {
+      final rng = Random();
+      final chosenIndex = pickRandomStartWhenShuffled
+          ? rng.nextInt(existing.length)
+          : clampedInitial;
+      final chosen = existing[chosenIndex];
+      final rest = <AudioTrack>[
+        for (var i = 0; i < existing.length; i++)
+          if (i != chosenIndex) existing[i],
+      ]..shuffle(rng);
+      queuedTracks = [chosen, ...rest];
+      startIndex = 0;
+    } else {
+      queuedTracks = existing;
+      startIndex = clampedInitial;
+    }
+
+    _scheduleTrackSwitch(queuedTracks, startIndex, (index) async {
+      _audioHandler.setShuffleFlagOnly(shouldShuffle);
+      await _audioHandler.playTrackList(
+        queuedTracks,
+        initialIndex: index,
+        unshuffledSource: existing,
+      );
+    });
+  }
+
+  void _scheduleTrackSwitch(
+    List<AudioTrack> queue,
+    int index,
+    Future<void> Function(int) dispatch, {
+    bool activate = true,
+  }) {
+    _audioDispatchTimer?.cancel();
+    if (activate) {
+      _activationDebounceTimer?.cancel();
+      _activationToken++;
+    }
+    final token = ++_audioDispatchToken;
+    _pendingPlaybackQueue = queue;
+    _pendingPlaybackIndex = index;
+    _pendingPlaybackDispatch = dispatch;
+    final target = queue[index];
+    if (_currentTrack?.id != target.id) {
+      _customCanvasPath = null;
+      _customCanvasFallbackUrl = null;
+    }
+    _currentTrack = target;
+    positionNotifier.value = Duration.zero;
+    durationNotifier.value = Duration(milliseconds: target.durationMs);
+    notifyListeners();
+
+    _audioDispatchTimer = Timer(const Duration(milliseconds: 90), () {
+      unawaited(
+        _dispatchTrackSwitch(
+          token,
+          activate
+              ? () => dispatch(index)
+              : () => _audioHandler.seek(Duration.zero),
+          activate: activate,
+        ),
+      );
+    });
+  }
+
+  Future<void> _dispatchTrackSwitch(
+    int token,
+    Future<void> Function() dispatch, {
+    required bool activate,
+  }) async {
+    await _queueRestoration;
+    try {
+      await _audioDispatchInFlight;
+    } catch (_) {
+      // A newer request can proceed after an older switch fails.
+    }
+    if (token != _audioDispatchToken) return;
+
+    final operation = Future<void>.sync(dispatch);
+    _audioDispatchInFlight = operation;
+    var completed = false;
+    try {
+      await operation;
+      completed = true;
+    } catch (_) {
+      if (token == _audioDispatchToken) unawaited(pruneMissingTracks());
+    } finally {
+      if (_audioDispatchInFlight == operation) _audioDispatchInFlight = null;
+      if (token == _audioDispatchToken) {
+        _pendingPlaybackQueue = null;
+        _pendingPlaybackIndex = null;
+        _pendingPlaybackDispatch = null;
+        final live = _audioHandler.currentTrack;
+        if (completed && live != null) {
+          final changed = live.id != _currentTrack?.id;
+          _currentTrack = live;
+          positionNotifier.value = _audioHandler.livePosition;
+          durationNotifier.value =
+              _audioHandler.liveDuration ??
+              Duration(milliseconds: live.durationMs);
+          if (activate || changed) unawaited(_onTrackActivated(live));
+          notifyListeners();
+        }
+      }
+    }
+  }
+
+  /// Plays the selected song first, then ranks local tracks for Smart Mix.
+  Future<void> playSmartRadio(AudioTrack seed, {PlaybackSource? source}) async {
+    final genresById = <String, Set<String>>{};
+    final artistGenresById = <String, List<String>>{};
+    for (final t in _tracks) {
+      final genres = <String>{for (final g in t.parsedGenres) g.toLowerCase()};
+      if (genres.isEmpty && _canUseAlbumNameCatalog(t.album, t.artist)) {
+        final albumGenre = _catalogScanService
+            .getCachedAlbum(t.album, t.artist)
+            ?.genre;
+        if (albumGenre != null && albumGenre.trim().isNotEmpty) {
+          genres.add(albumGenre.trim().toLowerCase());
+        }
+      }
+      if (genres.isEmpty) {
+        final artistGenres = artistGenresById.putIfAbsent(
+          t.primaryArtistId,
+          () {
+            final cached = _catalogScanService
+                .getCachedArtist(t.artist)
+                ?.genres;
+            if (cached == null ||
+                cached.isEmpty ||
+                !_canUseNameCatalog(t.artist, t.primaryArtistId)) {
+              return const [];
+            }
+            return cached
+                .map((genre) => genre.trim().toLowerCase())
+                .where((genre) => genre.isNotEmpty)
+                .toList();
+          },
+        );
+        genres.addAll(artistGenres);
+      }
+      if (genres.isNotEmpty) {
+        genresById[t.id] = genres;
+      }
+    }
+
+    final playCounts = <String, int>{};
+    for (final play in _playHistory.reversed.take(500)) {
+      playCounts.update(play.trackId, (count) => count + 1, ifAbsent: () => 1);
+    }
+    final recentIds = _playHistory.reversed
+        .take(5)
+        .map((play) => play.trackId)
+        .toSet();
+
+    final queue = buildSmartRadioQueue(
+      seed,
+      _tracks,
+      genresByTrackId: genresById,
+      playCounts: playCounts,
+      favoriteIds: _favoriteIds,
+      recentlyPlayedIds: recentIds,
+    );
+    await playTracks(
+      queue,
+      initialIndex: 0,
+      respectShuffle: false,
+      source: source,
+    );
+  }
+
+  static String? _genreFamily(String rawGenre) {
+    final g = rawGenre.trim().toLowerCase();
+    if (g.isEmpty) return null;
+    if (g.contains('r&b') ||
+        g.contains('rnb') ||
+        g.contains('soul') ||
+        g.contains('funk') ||
+        g.contains('motown')) {
+      return 'rnb_soul';
+    }
+    if (g.contains('hip-hop') ||
+        g.contains('hip hop') ||
+        g.contains('rap') ||
+        g.contains('trap') ||
+        g.contains('drill')) {
+      return 'hiphop';
+    }
+    if (g.contains('pop') || g.contains('disco')) {
+      return 'pop';
+    }
+    if (g.contains('rock') ||
+        g.contains('metal') ||
+        g.contains('punk') ||
+        g.contains('alternative') ||
+        g.contains('indie') ||
+        g.contains('grunge')) {
+      return 'rock_alt';
+    }
+    if (g.contains('electronic') ||
+        g.contains('edm') ||
+        g.contains('house') ||
+        g.contains('techno') ||
+        g.contains('dance') ||
+        g.contains('ambient') ||
+        g.contains('lo-fi') ||
+        g.contains('lofi')) {
+      return 'electronic';
+    }
+    if (g.contains('jazz') || g.contains('blues') || g.contains('bossa')) {
+      return 'jazz_blues';
+    }
+    if (g.contains('country') ||
+        g.contains('folk') ||
+        g.contains('acoustic') ||
+        g.contains('americana')) {
+      return 'folk_country';
+    }
+    if (g.contains('classical') ||
+        g.contains('soundtrack') ||
+        g.contains('orchestral') ||
+        g.contains('score')) {
+      return 'classical';
+    }
+    if (g.contains('latin') ||
+        g.contains('reggaeton') ||
+        g.contains('salsa') ||
+        g.contains('afrobeat')) {
+      return 'latin_afro';
+    }
+    return null;
+  }
+
+  static List<AudioTrack> _spaceArtists(
+    List<AudioTrack> tracks, {
+    required String seedArtistId,
+  }) {
+    final byArtist = <String, ListQueue<int>>{};
+    for (final (index, track) in tracks.indexed) {
+      byArtist
+          .putIfAbsent(track.primaryArtistId, ListQueue<int>.new)
+          .add(index);
+    }
+
+    // Track each artist's highest-ranked remaining song.
+    final heads = SplayTreeMap<int, String>.of({
+      for (final entry in byArtist.entries) entry.value.first: entry.key,
+    });
+    final spaced = <AudioTrack>[];
+    var lastArtist = seedArtistId;
+    while (heads.isNotEmpty) {
+      final first = heads.firstKey()!;
+      final pick = heads[first] == lastArtist
+          ? heads.firstKeyAfter(first) ?? first
+          : first;
+      final artist = heads.remove(pick)!;
+      final remaining = byArtist[artist]!..removeFirst();
+      if (remaining.isNotEmpty) heads[remaining.first] = artist;
+      spaced.add(tracks[pick]);
+      lastArtist = artist;
+    }
+    return spaced;
+  }
+
+  /// Ranks a local queue for Smart Mix while keeping the selected seed first.
+  static List<AudioTrack> buildSmartRadioQueue(
+    AudioTrack seed,
+    List<AudioTrack> library, {
+    Map<String, Set<String>> genresByTrackId = const {},
+    Map<String, int> playCounts = const {},
+    Set<String> favoriteIds = const {},
+    Set<String> recentlyPlayedIds = const {},
+    Random? random,
+  }) {
+    final rng = random ?? Random();
+
+    Set<String> genresOf(AudioTrack t) {
+      final explicit = genresByTrackId[t.id];
+      if (explicit != null && explicit.isNotEmpty) return explicit;
+      return {for (final g in t.parsedGenres) g.toLowerCase()};
+    }
+
+    Set<String> familiesOf(Set<String> genres) {
+      final out = <String>{};
+      for (final g in genres) {
+        final f = _genreFamily(g);
+        if (f != null) out.add(f);
+      }
+      return out;
+    }
+
+    final seedGenres = genresOf(seed);
+    final seedFamilies = familiesOf(seedGenres);
+    final seedArtists = {
+      for (final credit in seed.artistCredits)
+        if (credit.name.trim().toLowerCase() != 'unknown artist') credit.id,
+    };
+    final seen = {seed.id};
+
+    final tier1 =
+        <AudioTrack>[]; // Exact genre match (or family + related artist)
+    final tier2 =
+        <AudioTrack>[]; // Same genre family or related/featured artist
+    final tier3 = <AudioTrack>[]; // Remaining library fallback
+
+    for (final t in library) {
+      if (t.filePath.isEmpty || !seen.add(t.id)) continue;
+      final tGenres = genresOf(t);
+      final tFamilies = familiesOf(tGenres);
+
+      final exactGenre =
+          seedGenres.isNotEmpty && tGenres.any(seedGenres.contains);
+      final familyMatch =
+          seedFamilies.isNotEmpty && tFamilies.any(seedFamilies.contains);
+      final artistOverlap = t.artistCredits.any(
+        (credit) => seedArtists.contains(credit.id),
+      );
+
+      if (exactGenre || (familyMatch && artistOverlap)) {
+        tier1.add(t);
+      } else if (familyMatch || artistOverlap) {
+        tier2.add(t);
+      } else {
+        tier3.add(t);
+      }
+    }
+
+    void rankWithinTier(List<AudioTrack> tracks) {
+      final scores = {
+        for (final track in tracks)
+          track.id:
+              min(playCounts[track.id] ?? 0, 4) * 2 +
+              (favoriteIds.contains(track.id) ? 2 : 0) -
+              (recentlyPlayedIds.contains(track.id) ? 3 : 0) +
+              rng.nextDouble(),
+      };
+      tracks.sort((a, b) => scores[b.id]!.compareTo(scores[a.id]!));
+    }
+
+    rankWithinTier(tier1);
+    rankWithinTier(tier2);
+    rankWithinTier(tier3);
+
+    final prioritized = _spaceArtists([
+      ...tier1,
+      ...tier2,
+    ], seedArtistId: seed.primaryArtistId);
+    final fallback = _spaceArtists(
+      tier3,
+      seedArtistId:
+          prioritized.lastOrNull?.primaryArtistId ?? seed.primaryArtistId,
+    );
+
+    return [seed, ...prioritized, ...fallback];
+  }
+
+  Future<void> _onTrackActivated(AudioTrack track) async {
+    // Immediate cheap in-memory updates so artwork colors and canvas stay snappy.
+    _syncCurrentTrackCanvasState(track);
+    _trackLyricsOffsetMs = _storage.loadTrackLyricsOffsetMs(track.id);
+    final cachedPalette = _paletteService.getCachedPalette(track.artworkPath);
+    if (cachedPalette != null) {
+      _currentArtworkColors = cachedPalette;
+    }
+
+    // Debounce heavy disk, network, palette extraction, and lyrics fetches so
+    // rapidly spamming Next/Prev or tapping through songs never lags.
+    _activationDebounceTimer?.cancel();
+    final token = ++_activationToken;
+    _activationDebounceTimer = Timer(
+      const Duration(milliseconds: 220),
+      () => unawaited(_runDeferredTrackActivation(track, token)),
+    );
+  }
+
+  Future<void> _runDeferredTrackActivation(AudioTrack track, int token) async {
+    if (token != _activationToken || _currentTrack?.id != track.id) return;
+    _flushActivePlaySession(reset: true);
+    _startPlaySession(track, 0);
+    unawaited(
+      _recordRecentPlay([
+        if (track.album != 'Unknown Album')
+          'album:${CatalogScanService.albumKey(track.album, track.artist)}',
+        if (track.artist != 'Unknown Artist')
+          _recentArtistKey(track.artist, track.primaryArtistId),
+      ]),
+    );
+    unawaited(_loadArtworkPalette(track));
+    unawaited(ensureArtistPhotosFetched(track.allArtists));
+    if (_animatedCanvasEnabled && track.album != 'Unknown Album') {
+      unawaited(
+        ensureAlbumAnimatedArtwork(
+          track.album,
+          track.artist,
+          sampleTrackTitle: track.title,
+        ),
+      );
+    }
+    unawaited(_persistQueueState());
+    await _loadLyrics(track, allowOnline: _autoFetchLyrics);
+  }
+
+  void _syncCurrentTrackCanvasState([AudioTrack? track]) {
+    final active = track ?? _currentTrack;
+    if (active == null) {
+      _customCanvasPath = null;
+      _customCanvasFallbackUrl = null;
+      return;
+    }
+    _customCanvasPath = _resolveCanvasPath(active);
+    _customCanvasFallbackUrl = _resolveCanvasFallbackUrl(active);
+  }
+
+  /// Prioritizes Apple Music animated artwork scanning for a specific album
+  /// when needed, avoiding duplicate requests for the same album.
+  Future<void> ensureAlbumAnimatedArtwork(
+    String albumName,
+    String artistName, {
+    String? sampleTrackTitle,
+  }) async {
+    if (!_animatedCanvasEnabled ||
+        !_canUseAlbumNameCatalog(albumName, artistName) ||
+        albumName.trim().isEmpty ||
+        albumName.trim().toLowerCase() == 'unknown album') {
+      return;
+    }
+
+    final cached = _catalogScanService.findCachedAlbumForMotion(
+      albumName,
+      artistName,
+      candidateArtists: _tracks
+          .where(
+            (track) =>
+                CatalogScanService.normalizeKey(track.album) ==
+                CatalogScanService.normalizeKey(albumName),
+          )
+          .map((track) => track.artist)
+          .toSet(),
+    );
+    final quality = animatedArtworkQuality;
+    if (!CatalogScanService.needsAnimatedArtworkRefresh(
+      cached,
+      quality: quality,
+    )) {
+      return;
+    }
+
+    final key =
+        '${CatalogScanService.albumKey(albumName, artistName)}::$quality';
+    if (!_priorityMotionInFlight.add(key)) return;
+    try {
+      final motion = await _catalogScanService.scanAppleMusicAnimatedArtwork(
+        album: albumName,
+        artist: artistName,
+        sampleTrackTitle: sampleTrackTitle,
+        forceRefresh: true,
+      );
+      if (_currentTrack != null &&
+          _currentTrack!.album == albumName &&
+          _currentTrack!.artist == artistName) {
+        _syncCurrentTrackCanvasState(_currentTrack);
+        notifyListeners();
+      } else if (motion != null) {
+        notifyListeners();
+      }
+    } finally {
+      _priorityMotionInFlight.remove(key);
+    }
+  }
+
+  String _canvasKey(AudioTrack track) {
+    // Animated artwork belongs to the album, like Apple Music motion covers.
+    if (track.album == 'Unknown Album') return track.id;
+    return _canvasKeyForAlbum(
+      track.album,
+      track.artist,
+      artistId: track.primaryArtistId,
+    );
+  }
+
+  static const List<String> _canvasExtensions = [
+    'mp4',
+    'm4v',
+    'mov',
+    'webm',
+    'gif',
+    'webp',
+  ];
+
+  String? _resolveCanvasPath(AudioTrack track) {
+    final saved = _storage.loadCustomCanvasPath(_canvasKey(track));
+    if (saved != null && saved.isNotEmpty && File(saved).existsSync()) {
+      return saved;
+    }
+
+    // <song>.mp4 / .gif next to the audio file.
+    final baseNoExt = p.join(
+      p.dirname(track.filePath),
+      p.basenameWithoutExtension(track.filePath),
+    );
+    for (final ext in _canvasExtensions) {
+      final sidecar = File('$baseNoExt.$ext');
+      if (sidecar.existsSync()) return sidecar.path;
+    }
+
+    // canvas.mp4 / animated.mp4 / cover.mp4 / motion.mp4 in the album folder.
+    for (final name in const ['canvas', 'animated', 'cover', 'motion']) {
+      for (final ext in _canvasExtensions) {
+        final f = File(p.join(p.dirname(track.filePath), '$name.$ext'));
+        if (f.existsSync()) return f.path;
+      }
+    }
+
+    if (track.album != 'Unknown Album') {
+      final motion = _resolveAppleMotionAsset(track.album, track.artist);
+      if (motion.path != null) return motion.path;
+    }
+    return null;
+  }
+
+  ({String? path, String? fallbackUrl}) _resolveAppleMotionAsset(
+    String albumName,
+    String artistName,
+  ) {
+    if (!_canUseAlbumNameCatalog(albumName, artistName)) {
+      return (path: null, fallbackUrl: null);
+    }
+
+    final cached = _catalogScanService.findCachedAlbumForMotion(
+      albumName,
+      artistName,
+      candidateArtists: _tracks
+          .where(
+            (track) =>
+                CatalogScanService.normalizeKey(track.album) ==
+                CatalogScanService.normalizeKey(albumName),
+          )
+          .map((track) => track.artist)
+          .toSet(),
+    );
+    if (cached == null ||
+        cached.animatedArtworkVersion <
+            CatalogScanService.currentAnimatedArtworkVersion ||
+        cached.animatedArtworkQuality != animatedArtworkQuality) {
+      return (path: null, fallbackUrl: null);
+    }
+
+    final localPath = cached.animatedArtworkPath;
+    final streamUrl = cached.animatedArtworkStreamUrl;
+    final validStream = streamUrl != null && streamUrl.isNotEmpty
+        ? streamUrl
+        : null;
+
+    if (localPath != null && localPath.isNotEmpty) {
+      final file = File(localPath);
+      if (file.existsSync()) {
+        if (localPath.toLowerCase().endsWith('.mp4') &&
+            p.basename(localPath).startsWith('am_')) {
+          final siblingM3u8 = p.setExtension(localPath, '.m3u8');
+          if (File(siblingM3u8).existsSync()) {
+            return (path: siblingM3u8, fallbackUrl: validStream);
+          }
+          // Prefer the valid HLS stream URL over an unwrapped v1 hlsf .mp4
+          // until background refresh finishes generating the companion .m3u8.
+          if (validStream != null) {
+            return (path: validStream, fallbackUrl: localPath);
+          }
+        }
+        return (path: localPath, fallbackUrl: validStream);
+      }
+    }
+    if (validStream != null) {
+      return (path: validStream, fallbackUrl: null);
+    }
+    return (path: null, fallbackUrl: null);
+  }
+
+  String? _resolveCanvasFallbackUrl(AudioTrack track) {
+    final saved = _storage.loadCustomCanvasPath(_canvasKey(track));
+    if (saved != null && saved.isNotEmpty && File(saved).existsSync()) {
+      return null;
+    }
+    if (track.album == 'Unknown Album') return null;
+    return _resolveAppleMotionAsset(track.album, track.artist).fallbackUrl;
+  }
+
+  Future<void> _loadMiniPlayerAlbumTint(AudioTrack track) async {
+    if (!_colorMiniPlayer) return;
+    final request = ++_miniPlayerTintRequest;
+    final title = track.album.trim().toLowerCase();
+    final candidates = _tracks
+        .where((item) => item.album.trim().toLowerCase() == title)
+        .toList();
+    final album = groupTracksIntoAlbums(candidates)
+        .where((group) => group.any((item) => item.id == track.id))
+        .firstOrNull;
+    album?.sort(
+      (a, b) => (a.trackNumber ?? 999).compareTo(b.trackNumber ?? 999),
+    );
+    final artwork =
+        album
+            ?.map((item) => item.artworkPath)
+            .whereType<String>()
+            .firstOrNull ??
+        track.artworkPath;
+    final colors = await _paletteService.extractPalette(artwork);
+    if (_currentTrack?.id != track.id ||
+        !_colorMiniPlayer ||
+        request != _miniPlayerTintRequest)
+      return;
+    _miniPlayerTintTrackId = track.id;
+    _miniPlayerAlbumTint = colors.first;
+    notifyListeners();
+  }
+
+  Future<void> _loadArtworkPalette(AudioTrack track) async {
+    final colors = await _paletteService.extractPalette(track.artworkPath);
+    if (_currentTrack?.id == track.id) {
+      _currentArtworkColors = colors;
+      notifyListeners();
+      unawaited(_loadMiniPlayerAlbumTint(track));
+    }
+  }
+
+  Future<void> _loadLyrics(
+    AudioTrack track, {
+    required bool allowOnline,
+    bool forceRefresh = false,
+  }) async {
+    final request = ++_lyricsRequest;
+    _lyricsTrackId = track.id;
+    _lyricsState = LyricsLoadState.loading;
+    _lyricsError = null;
+    _currentLyrics = null;
+    notifyListeners();
+
+    try {
+      final doc = await _lyricsService.loadLyricsForTrack(
+        track,
+        allowOnline: allowOnline,
+        forceRefresh: forceRefresh,
+      );
+      if (request != _lyricsRequest || _currentTrack?.id != track.id) return;
+      if (doc == null || doc.isEmpty) {
+        _lyricsState = LyricsLoadState.empty;
+        _currentLyrics = null;
+      } else {
+        _lyricsState = LyricsLoadState.data;
+        _currentLyrics = doc;
+      }
+    } catch (_) {
+      if (request != _lyricsRequest || _currentTrack?.id != track.id) return;
+      _lyricsState = LyricsLoadState.error;
+      _lyricsError = 'Could not load lyrics for this track.';
+    }
+    notifyListeners();
+  }
+
+  Future<void> fetchLyricsOnline() async {
+    final track = _currentTrack;
+    if (track == null) return;
+    await _loadLyrics(track, allowOnline: true, forceRefresh: true);
+  }
+
+  Future<String?> _embedLyricsInAudioFile(
+    AudioTrack track,
+    String? lyrics,
+  ) async {
+    try {
+      final file = File(track.filePath);
+      if (!await file.exists()) return 'The original audio file is missing.';
+      if (lyrics == null) {
+        final embedded = await readEmbeddedLyrics(file);
+        if (embedded == null || embedded.trim().isEmpty) return null;
+      }
+      final hasPermission = await _ensureTagWritePermission();
+      if (!hasPermission)
+        return 'Allow All files access to write lyrics to the audio file.';
+      await writeEmbeddedLyrics(
+        file,
+        dateAdded: track.dateAdded,
+        lyrics: lyrics,
+      );
+      unawaited(_notifyMediaScanner(file.path));
+      return null;
+    } catch (error) {
+      return _tagWriteError(error);
+    }
+  }
+
+  Future<bool> importLyricsForCurrentTrack() async {
+    final track = _currentTrack;
+    if (track == null) return false;
+    final doc = await _lyricsService.importLyricsForTrack(track);
+    if (doc == null) return false;
+    final raw = await _lyricsService.loadRawLyricsForEditing(
+      track,
+      currentDoc: doc,
+    );
+    if (raw.trim().isNotEmpty) {
+      unawaited(_embedLyricsInAudioFile(track, raw));
+    }
+    if (_currentTrack?.id == track.id) {
+      ++_lyricsRequest;
+      _lyricsTrackId = track.id;
+      _currentLyrics = doc;
+      _lyricsState = LyricsLoadState.data;
+      _lyricsError = null;
+      notifyListeners();
+    }
+    return true;
+  }
+
+  Future<String> loadRawLyricsForEditing(AudioTrack track) async {
+    return _lyricsService.loadRawLyricsForEditing(
+      track,
+      currentDoc: _lyricsTrackId == track.id ? _currentLyrics : null,
+    );
+  }
+
+  Future<bool> hasCustomLyrics(AudioTrack track) =>
+      _lyricsService.hasCustomLyricsForTrack(track);
+
+  Future<({bool saved, bool wroteFile, String? error})> saveCustomLyrics(
+    AudioTrack track,
+    String rawText,
+  ) async {
+    final text = rawText.trim();
+    if (text.isEmpty) {
+      final error = await clearCustomLyrics(track);
+      return (saved: false, wroteFile: error == null, error: error);
+    }
+    final doc = LyricsService.parseAuto(text, source: 'Custom')!;
+    final error = await _embedLyricsInAudioFile(track, text);
+    try {
+      await _lyricsService.saveCustomLyricsForTrack(track, text);
+    } catch (_) {
+      if (error != null) {
+        return (
+          saved: false,
+          wroteFile: false,
+          error: 'Could not save lyrics. $error',
+        );
+      }
+    }
+    if (_currentTrack?.id == track.id) {
+      ++_lyricsRequest;
+      _lyricsTrackId = track.id;
+      _currentLyrics = doc;
+      _lyricsState = LyricsLoadState.data;
+      _lyricsError = null;
+      notifyListeners();
+    }
+    return (saved: true, wroteFile: error == null, error: error);
+  }
+
+  Future<String?> clearCustomLyrics(AudioTrack track) async {
+    final error = await _embedLyricsInAudioFile(track, null);
+    if (error != null) return error;
+    try {
+      await _lyricsService.clearCustomLyricsForTrack(track);
+    } catch (_) {
+      return 'Could not clear the app’s lyrics copy.';
+    }
+    if (_currentTrack?.id == track.id) {
+      await _loadLyrics(track, allowOnline: _autoFetchLyrics);
+    }
+    return null;
+  }
+
+  String _canvasKeyForAlbum(
+    String albumName,
+    String artistName, {
+    String? artistId,
+  }) =>
+      '$albumName::${artistId == null || AudioTrack.isLegacyArtistId(artistId) ? artistName : artistId}';
+
+  String? canvasPathForAlbum(
+    String albumName,
+    String artistName, {
+    String? artistId,
+  }) {
+    final saved = _storage.loadCustomCanvasPath(
+      _canvasKeyForAlbum(albumName, artistName, artistId: artistId),
+    );
+    if (saved != null && saved.isNotEmpty && File(saved).existsSync()) {
+      return saved;
+    }
+    for (final track in _tracks) {
+      if (track.album == albumName &&
+          track.artist == artistName &&
+          (artistId == null || artistId == track.primaryArtistId)) {
+        final resolved = _resolveCanvasPath(track);
+        if (resolved != null) return resolved;
+      }
+    }
+    return _resolveAppleMotionAsset(albumName, artistName).path;
+  }
+
+  String? canvasFallbackUrlForAlbum(
+    String albumName,
+    String artistName, {
+    String? artistId,
+  }) {
+    final saved = _storage.loadCustomCanvasPath(
+      _canvasKeyForAlbum(albumName, artistName, artistId: artistId),
+    );
+    if (saved != null && saved.isNotEmpty && File(saved).existsSync()) {
+      return null;
+    }
+    return _resolveAppleMotionAsset(albumName, artistName).fallbackUrl;
+  }
+
+  Future<String?> pickCustomCanvasForAlbum(
+    String albumName,
+    String artistName, {
+    String? artistId,
+  }) async {
+    final picked = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: const [
+        'mp4',
+        'm4v',
+        'mov',
+        'webm',
+        'gif',
+        'webp',
+        'png',
+        'jpg',
+        'jpeg',
+      ],
+    );
+    if (picked == null || picked.path == null) return null;
+    final src = File(picked.path!);
+    if (!await src.exists()) return null;
+
+    final dir = await _storage.canvasCacheDir;
+    final ext = p.extension(src.path).toLowerCase();
+    final key = _canvasKeyForAlbum(albumName, artistName, artistId: artistId);
+    final safeKey = key.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_');
+    final dest = File(
+      p.join(
+        dir.path,
+        '${safeKey}_${DateTime.now().millisecondsSinceEpoch}$ext',
+      ),
+    );
+    await src.copy(dest.path);
+    await _storage.saveCustomCanvasPath(key, dest.path);
+
+    if (_currentTrack != null && _canvasKey(_currentTrack!) == key) {
+      _syncCurrentTrackCanvasState(_currentTrack);
+    }
+    notifyListeners();
+    return dest.path;
+  }
+
+  Future<void> clearCustomCanvasForAlbum(
+    String albumName,
+    String artistName, {
+    String? artistId,
+  }) async {
+    final key = _canvasKeyForAlbum(albumName, artistName, artistId: artistId);
+    await _storage.saveCustomCanvasPath(key, null);
+    if (_canUseAlbumNameCatalog(albumName, artistName)) {
+      await _catalogScanService.clearAlbumAnimatedArtwork(
+        albumName,
+        artistName,
+      );
+    }
+    if (_currentTrack != null && _canvasKey(_currentTrack!) == key) {
+      _syncCurrentTrackCanvasState(_currentTrack);
+    }
+    notifyListeners();
+  }
+
+  Future<String?> pickCoverImageFile() async {
+    final picked = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: const ['png', 'jpg', 'jpeg', 'webp'],
+    );
+    if (picked == null || picked.path == null) return null;
+    final src = File(picked.path!);
+    if (!await src.exists()) return null;
+
+    final dir = await _storage.artworkCacheDir;
+    final ext = p.extension(src.path).toLowerCase();
+    final dest = File(
+      p.join(dir.path, 'cover_${DateTime.now().millisecondsSinceEpoch}$ext'),
+    );
+    await src.copy(dest.path);
+    return dest.path;
+  }
+
+  static const MethodChannel _mediaScannerChannel = MethodChannel(
+    'com.kazu.music/media_scanner',
+  );
+
+  Future<void> _notifyMediaScanner(String filePath) async {
+    if (!Platform.isAndroid || filePath.isEmpty) return;
+    try {
+      await _mediaScannerChannel.invokeMethod<void>('scanFile', {
+        'path': filePath,
+      });
+    } catch (_) {}
+  }
+
+  Future<bool> _ensureTagWritePermission() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      if (await Permission.manageExternalStorage.isGranted) return true;
+      final status = await Permission.manageExternalStorage.request();
+      if (status.isGranted) return true;
+      return await Permission.storage.isGranted;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  String _albumMetadataKey(String album, String artist, String? artistId) =>
+      CatalogScanService.albumKey(
+        album,
+        artistId == null || AudioTrack.isLegacyArtistId(artistId)
+            ? artist
+            : artistId,
+      );
+
+  bool _canUseAlbumNameCatalog(String album, String artist) {
+    final key = CatalogScanService.albumKey(album, artist);
+    return (_albumIdsByName[key]?.length ?? 0) < 2;
+  }
+
+  Map<String, Set<String>> get _albumIdsByName {
+    final cached = _cachedAlbumIdsByName;
+    if (cached != null) return cached;
+    final ids = <String, Set<String>>{};
+    for (final track in _tracks) {
+      ids
+          .putIfAbsent(
+            CatalogScanService.albumKey(track.album, track.artist),
+            () => {},
+          )
+          .add(track.primaryArtistId);
+    }
+    return _cachedAlbumIdsByName = ids;
+  }
+
+  String? customAlbumReleaseTypeFor(
+    String albumName,
+    String artistName, {
+    String? artistId,
+  }) {
+    final key = _albumMetadataKey(albumName, artistName, artistId);
+    final saved = _storage.loadCustomAlbumReleaseType(key);
+    if (saved != null && saved.isNotEmpty) return saved;
+    return _tracks
+        .where(
+          (track) =>
+              track.album == albumName &&
+              (artistId == null || track.primaryArtistId == artistId) &&
+              (track.artist == artistName ||
+                  track.displayArtists == artistName),
+        )
+        .map((track) => track.releaseType)
+        .whereType<String>()
+        .firstOrNull;
+  }
+
+  int? customAlbumReleaseYearFor(
+    String albumName,
+    String artistName, {
+    String? artistId,
+  }) {
+    final key = _albumMetadataKey(albumName, artistName, artistId);
+    return _storage.loadCustomAlbumReleaseYear(key);
+  }
+
+  Future<void> setCustomAlbumReleaseType(
+    String albumName,
+    String artistName,
+    String? releaseType,
+  ) async {
+    final key = CatalogScanService.albumKey(albumName, artistName);
+    await _storage.saveCustomAlbumReleaseType(key, releaseType);
+    _invalidateLibraryCache();
+    notifyListeners();
+  }
+
+  Future<({bool wroteFile, String? error})> updateAlbumMetadata({
+    required String oldAlbum,
+    required String oldArtist,
+    required String newAlbum,
+    required String newArtist,
+    required Set<String> targetIds,
+    required String artistId,
+    String? newArtworkPath,
+    bool updateReleaseType = false,
+    String? customReleaseType,
+    bool updateReleaseYear = false,
+    int? customReleaseYear,
+  }) async {
+    final trimmedAlbum = newAlbum.trim().isEmpty ? oldAlbum : newAlbum.trim();
+    final trimmedArtist = newArtist.trim().isEmpty
+        ? oldArtist
+        : newArtist.trim();
+    final albumChanged = trimmedAlbum != oldAlbum;
+    final artistChanged = trimmedArtist != oldArtist;
+    final artworkChanged = newArtworkPath != null && newArtworkPath.isNotEmpty;
+
+    final oldReleaseKey = _albumMetadataKey(oldAlbum, oldArtist, artistId);
+    final newReleaseKey = _albumMetadataKey(
+      trimmedAlbum,
+      trimmedArtist,
+      artistId,
+    );
+    if (!albumChanged &&
+        !artistChanged &&
+        !artworkChanged &&
+        !updateReleaseYear &&
+        !updateReleaseType) {
+      _invalidateLibraryCache();
+      notifyListeners();
+      return (wroteFile: true, error: null);
+    }
+
+    final hasWritePermission = await _ensureTagWritePermission();
+
+    Picture? pictureToEmbed;
+    if (artworkChanged) {
+      try {
+        final bytes = await File(newArtworkPath).readAsBytes();
+        final extension = p.extension(newArtworkPath).toLowerCase();
+        if (extension == '.webp') {
+          final codec = await ui.instantiateImageCodec(bytes);
+          try {
+            final frame = await codec.getNextFrame();
+            try {
+              final png = await frame.image.toByteData(
+                format: ui.ImageByteFormat.png,
+              );
+              if (png == null) throw const FormatException('Invalid cover');
+              pictureToEmbed = Picture(
+                png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
+                'image/png',
+                PictureType.coverFront,
+              );
+            } finally {
+              frame.image.dispose();
+            }
+          } finally {
+            codec.dispose();
+          }
+        } else {
+          final mime = extension == '.png' ? 'image/png' : 'image/jpeg';
+          pictureToEmbed = Picture(bytes, mime, PictureType.coverFront);
+        }
+      } catch (_) {
+        return (
+          wroteFile: false,
+          error: 'Could not read the selected cover art',
+        );
+      }
+    }
+
+    final updatedById = <String, AudioTrack>{};
+    var anyFileWritten = false;
+    var allFilesWritten = true;
+    String? lastError;
+
+    final targets = _tracks
+        .where((track) => targetIds.contains(track.id))
+        .toList();
+    if (!hasWritePermission) {
+      return (
+        wroteFile: false,
+        error: 'Allow "All files access" in Settings, then tap Save again',
+      );
+    }
+    if (targets.isEmpty) {
+      return (wroteFile: false, error: 'No album audio files found');
+    }
+
+    final List<AudioTagResult> results;
+    try {
+      results = await writeEditedAudioTags(
+        [
+          for (final track in targets)
+            (path: track.filePath, dateAdded: track.dateAdded),
+        ],
+        AudioTagChanges(
+          album: albumChanged ? trimmedAlbum : null,
+          artist: artistChanged ? trimmedArtist : null,
+          artwork: pictureToEmbed,
+          year: updateReleaseYear ? (value: customReleaseYear) : null,
+          releaseType: updateReleaseType ? (value: customReleaseType) : null,
+        ),
+      );
+    } catch (error) {
+      return (wroteFile: false, error: _tagWriteError(error));
+    }
+
+    for (final (index, track) in targets.indexed) {
+      final result = results[index];
+      final bytes = result.bytes;
+      if (bytes == null) {
+        allFilesWritten = false;
+        lastError ??= '${p.basename(track.filePath)}: ${result.error}';
+        continue;
+      }
+      anyFileWritten = true;
+      final savedTrack = track.copyWith(
+        album: trimmedAlbum,
+        artist: artistChanged ? trimmedArtist : track.artist,
+        performers: artistChanged ? const [] : track.performers,
+        artworkPath: newArtworkPath ?? track.artworkPath,
+        releaseType: updateReleaseType ? customReleaseType : track.releaseType,
+        clearReleaseType: updateReleaseType && customReleaseType == null,
+        year: updateReleaseYear ? customReleaseYear : track.year,
+        clearYear: updateReleaseYear && customReleaseYear == null,
+        fileSizeBytes: bytes,
+      );
+      updatedById[savedTrack.id] = savedTrack;
+      if (_currentTrack?.id == savedTrack.id) _currentTrack = savedTrack;
+      unawaited(_notifyMediaScanner(track.filePath));
+    }
+
+    if (anyFileWritten && allFilesWritten) {
+      if (updateReleaseType || oldReleaseKey != newReleaseKey) {
+        final priorType = _storage.loadCustomAlbumReleaseType(oldReleaseKey);
+        await _storage.saveCustomAlbumReleaseType(oldReleaseKey, null);
+        await _storage.saveCustomAlbumReleaseType(
+          newReleaseKey,
+          updateReleaseType ? null : priorType,
+        );
+      }
+      if (updateReleaseYear || oldReleaseKey != newReleaseKey) {
+        final priorYear = _storage.loadCustomAlbumReleaseYear(oldReleaseKey);
+        await _storage.saveCustomAlbumReleaseYear(oldReleaseKey, null);
+        await _storage.saveCustomAlbumReleaseYear(
+          newReleaseKey,
+          updateReleaseYear ? null : priorYear,
+        );
+      }
+    }
+    _tracks = _tracks.map((track) => updatedById[track.id] ?? track).toList();
+    _invalidateLibraryCache();
+    _audioHandler.updateTracksMetadata(updatedById);
+    await _storage.saveTracks(_tracks);
+    if (albumChanged || artistChanged) {
+      await _catalogScanService.invalidateAlbum(oldAlbum, oldArtist);
+      await _catalogScanService.invalidateAlbum(trimmedAlbum, trimmedArtist);
+    }
+
+    final oldKey = _canvasKeyForAlbum(oldAlbum, oldArtist, artistId: artistId);
+    final newKey = _canvasKeyForAlbum(
+      trimmedAlbum,
+      trimmedArtist,
+      artistId: artistId,
+    );
+    if (anyFileWritten && allFilesWritten && oldKey != newKey) {
+      final oldCanvas = _storage.loadCustomCanvasPath(oldKey);
+      if (oldCanvas != null && oldCanvas.isNotEmpty) {
+        await _storage.saveCustomCanvasPath(newKey, oldCanvas);
+        await _storage.saveCustomCanvasPath(oldKey, null);
+      }
+    }
+
+    if (_currentTrack != null && _currentTrack!.album == trimmedAlbum) {
+      _syncCurrentTrackCanvasState(_currentTrack);
+      unawaited(_loadArtworkPalette(_currentTrack!));
+    }
+    notifyListeners();
+    if (albumChanged || artistChanged) {
+      unawaited(scanSingleAlbumCatalog(trimmedAlbum, trimmedArtist));
+    }
+    return (
+      wroteFile: anyFileWritten && allFilesWritten,
+      error: lastError == null
+          ? (anyFileWritten ? null : 'No album audio files found')
+          : anyFileWritten
+          ? 'Saved ${updatedById.length} of ${targetIds.length} tracks. $lastError'
+          : lastError,
+    );
+  }
+
+  Future<({bool wroteFile, bool needsPermission, String? error})>
+  updateTrackMetadata({
+    required String trackId,
+    required String title,
+    required String artist,
+    required String album,
+    int? trackNumber,
+    bool clearTrackNumber = false,
+    int? year,
+    bool clearYear = false,
+    String? genre,
+  }) async {
+    final trimmedTitle = title.trim();
+    final trimmedArtist = artist.trim();
+    final trimmedAlbum = album.trim();
+    final trimmedGenre = genre?.trim();
+
+    final hasWritePermission = await _ensureTagWritePermission();
+    if (!hasWritePermission) {
+      return (
+        wroteFile: false,
+        needsPermission: true,
+        error: 'Allow "All files access" in Settings, then tap Save again',
+      );
+    }
+
+    final updatedById = <String, AudioTrack>{};
+    var fileWritten = false;
+    String? writeError;
+
+    for (final track in _tracks) {
+      if (track.id == trackId) {
+        final nextTitle = trimmedTitle.isEmpty ? track.title : trimmedTitle;
+        final artistChanged =
+            trimmedArtist.isNotEmpty && trimmedArtist != track.displayArtists;
+        final nextArtist = artistChanged ? trimmedArtist : track.artist;
+        final nextAlbum = trimmedAlbum.isEmpty ? track.album : trimmedAlbum;
+        final clearingGenre = trimmedGenre != null && trimmedGenre.isEmpty;
+        final nextGenre = trimmedGenre == null
+            ? track.genre
+            : (trimmedGenre.isEmpty ? null : trimmedGenre);
+        final nextTrack = track.copyWith(
+          title: nextTitle,
+          artist: nextArtist,
+          performers: artistChanged ? const [] : track.performers,
+          album: nextAlbum,
+          trackNumber: clearTrackNumber
+              ? null
+              : (trackNumber ?? track.trackNumber),
+          clearTrackNumber: clearTrackNumber,
+          year: clearYear ? null : (year ?? track.year),
+          clearYear: clearYear,
+          genre: nextGenre,
+          clearGenre: clearingGenre,
+        );
+        final titleChanged = nextTitle != track.title;
+        final albumChanged = nextAlbum != track.album;
+        final numberChanged = nextTrack.trackNumber != track.trackNumber;
+        final yearChanged = nextTrack.year != track.year;
+        final genreChanged = nextTrack.genre != track.genre;
+        var savedTrack = track;
+        try {
+          if (!titleChanged &&
+              !artistChanged &&
+              !albumChanged &&
+              !numberChanged &&
+              !yearChanged &&
+              !genreChanged) {
+            fileWritten = true;
+            break;
+          }
+          final result = (await writeEditedAudioTags(
+            [(path: track.filePath, dateAdded: track.dateAdded)],
+            AudioTagChanges(
+              title: titleChanged ? nextTitle : null,
+              album: albumChanged ? nextAlbum : null,
+              artist: artistChanged ? nextArtist : null,
+              trackNumber: numberChanged
+                  ? (value: nextTrack.trackNumber)
+                  : null,
+              year: yearChanged ? (value: nextTrack.year) : null,
+              genre: genreChanged ? (value: nextGenre) : null,
+            ),
+          )).single;
+          final bytes = result.bytes;
+          if (bytes == null) {
+            writeError = result.error;
+            break;
+          }
+          savedTrack = nextTrack.copyWith(fileSizeBytes: bytes);
+          unawaited(_notifyMediaScanner(track.filePath));
+          fileWritten = true;
+        } catch (e) {
+          fileWritten = false;
+          writeError = _tagWriteError(e);
+        }
+        if (savedTrack != track) {
+          updatedById[savedTrack.id] = savedTrack;
+          if (_currentTrack?.id == savedTrack.id) _currentTrack = savedTrack;
+        }
+        break;
+      }
+    }
+
+    _tracks = _tracks.map((track) => updatedById[track.id] ?? track).toList();
+    _invalidateLibraryCache();
+    _audioHandler.updateTracksMetadata(updatedById);
+    await _storage.saveTracks(_tracks);
+    notifyListeners();
+    return (
+      wroteFile: fileWritten,
+      needsPermission: false,
+      error:
+          writeError ??
+          (fileWritten ? null : 'Audio file no longer in library'),
+    );
+  }
+
+  String _tagWriteError(Object error) => switch (error) {
+    FormatException() => error.message,
+    FileSystemException() => error.message,
+    _ => 'Could not write the audio file',
+  };
+
+  Future<String> updateArtistMetadata({
+    required String oldArtist,
+    required String newArtist,
+    required String artistId,
+    String? newGenre,
+    String? newArtworkPath,
+    bool clearCustomPhoto = false,
+  }) async {
+    final trimmedArtist = newArtist.trim().isEmpty
+        ? oldArtist
+        : newArtist.trim();
+    final legacy = AudioTrack.isLegacyArtistId(artistId);
+    final collides =
+        legacy &&
+        trimmedArtist != oldArtist &&
+        _allArtistGroups.any(
+          (artist) =>
+              artist.id != artistId &&
+              AudioTrack.normalizeArtistName(artist.name) ==
+                  AudioTrack.normalizeArtistName(trimmedArtist),
+        );
+    final nextId = !legacy
+        ? artistId
+        : collides
+        ? _newLocalArtistId()
+        : AudioTrack.legacyArtistId(trimmedArtist);
+    final oldKey = _artistStorageKey(oldArtist, artistId);
+    final newKey = _artistStorageKey(trimmedArtist, nextId);
+
+    if (trimmedArtist != oldArtist) {
+      await _ensureTagWritePermission();
+      final updated = <AudioTrack>[];
+      final updatedById = <String, AudioTrack>{};
+      for (final track in _tracks) {
+        if (track.primaryArtistId == artistId) {
+          final ids = Map<String, String>.of(track.embeddedArtistIds);
+          if (ids.remove(track.artist) case final String embeddedId) {
+            ids[trimmedArtist] = embeddedId;
+          }
+          final nextTrack = track.copyWith(
+            artist: trimmedArtist,
+            embeddedArtistIds: ids,
+            localArtistId: AudioTrack.isLegacyArtistId(nextId) ? null : nextId,
+          );
+          updated.add(nextTrack);
+          updatedById[nextTrack.id] = nextTrack;
+          if (_currentTrack?.id == nextTrack.id) {
+            _currentTrack = nextTrack;
+          }
+          try {
+            await writeArtistTag(track.filePath, trimmedArtist);
+            unawaited(_notifyMediaScanner(track.filePath));
+          } catch (_) {
+            // Read-only paths still retain updated app library metadata.
+          }
+        } else {
+          updated.add(track);
+        }
+      }
+      _tracks = updated;
+      _invalidateLibraryCache();
+      _audioHandler.updateTracksMetadata(updatedById);
+      await _storage.saveTracks(_tracks);
+
+      if (oldKey != newKey) {
+        final oldPhoto = _storage.loadCustomArtistPhoto(oldKey);
+        if (oldPhoto != null && oldPhoto.isNotEmpty) {
+          await _storage.saveCustomArtistPhoto(newKey, oldPhoto);
+          await _storage.saveCustomArtistPhoto(oldKey, null);
+        }
+        final oldGenre = _storage.loadCustomArtistGenre(oldKey);
+        if (oldGenre != null && oldGenre.isNotEmpty) {
+          await _storage.saveCustomArtistGenre(newKey, oldGenre);
+          await _storage.saveCustomArtistGenre(oldKey, null);
+        }
+      }
+    }
+
+    if (clearCustomPhoto) {
+      await _storage.saveCustomArtistPhoto(newKey, null);
+    } else if (newArtworkPath != null && newArtworkPath.isNotEmpty) {
+      await _storage.saveCustomArtistPhoto(newKey, newArtworkPath);
+    }
+
+    if (newGenre != null) {
+      final trimmedGenre = newGenre.trim();
+      await _storage.saveCustomArtistGenre(
+        newKey,
+        trimmedGenre.isEmpty ? null : trimmedGenre,
+      );
+    }
+
+    _invalidateLibraryCache();
+    notifyListeners();
+
+    if (trimmedArtist != oldArtist && _canUseNameCatalog(trimmedArtist, null)) {
+      unawaited(
+        _catalogScanService
+            .scanArtistGenre(artist: trimmedArtist, forceRefresh: true)
+            .then((_) {
+              _invalidateLibraryCache();
+              notifyListeners();
+            }),
+      );
+    }
+    return nextId;
+  }
+
+  String _newLocalArtistId() {
+    final random = Random.secure();
+    final bytes = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    );
+    return 'local:${bytes.join()}';
+  }
+
+  Future<String?> assignArtistIdentity({
+    required ArtistGroup source,
+    required Set<String> trackIds,
+    ArtistGroup? destination,
+  }) async {
+    if (destination != null &&
+        (source.id == destination.id ||
+            AudioTrack.normalizeArtistName(source.name) !=
+                AudioTrack.normalizeArtistName(destination.name))) {
+      return null;
+    }
+    final id = destination?.id ?? _newLocalArtistId();
+    final selected = _tracks
+        .where(
+          (track) =>
+              trackIds.contains(track.id) && track.primaryArtistId == source.id,
+        )
+        .toList();
+    final artByTrack = <String, String?>{};
+    for (final track in selected) {
+      artByTrack[track.id] = await _scanner.artworkForArtistAssignment(
+        track,
+        id,
+      );
+    }
+    final updates = <String, AudioTrack>{
+      for (final track in _tracks)
+        if (artByTrack.containsKey(track.id) &&
+            track.primaryArtistId == source.id)
+          track.id: track.copyWith(
+            localArtistId: id,
+            artworkPath: artByTrack[track.id],
+          ),
+    };
+    if (updates.isEmpty) return null;
+    final tracks = _tracks.map((track) => updates[track.id] ?? track).toList();
+    _tracks = tracks;
+    final active = _currentTrack;
+    if (active != null) _currentTrack = updates[active.id] ?? active;
+    _audioHandler.updateTracksMetadata(updates);
+    _invalidateLibraryCache();
+    _syncCurrentTrackCanvasState();
+    await _storage.saveTracks(tracks);
+    notifyListeners();
+    return id;
+  }
+
+  Future<bool> pickCustomCanvasForCurrentTrack() async {
+    final track = _currentTrack;
+    if (track == null) return false;
+    final path = await pickCustomCanvasForAlbum(
+      track.album,
+      track.artist,
+      artistId: track.primaryArtistId,
+    );
+    return path != null;
+  }
+
+  Future<void> clearCustomCanvasForCurrentTrack() async {
+    final track = _currentTrack;
+    if (track == null) return;
+    await clearCustomCanvasForAlbum(
+      track.album,
+      track.artist,
+      artistId: track.primaryArtistId,
+    );
+  }
+
+  Future<void> setAutoFetchLyrics(bool value) async {
+    _autoFetchLyrics = value;
+    await _storage.saveAutoFetchLyrics(value);
+    notifyListeners();
+  }
+
+  Future<void> setColorMiniPlayer(bool enabled) async {
+    _colorMiniPlayer = enabled;
+    notifyListeners();
+    if (_currentTrack case final AudioTrack track when enabled) {
+      unawaited(_loadMiniPlayerAlbumTint(track));
+    }
+    await _storage.saveColorMiniPlayer(enabled);
+  }
+
+  Future<void> setPlayerBackgroundStyle(PlayerBackgroundStyle style) async {
+    _playerBackgroundStyle = style;
+    await _storage.savePlayerBackgroundStyle(style);
+    notifyListeners();
+  }
+
+  /// Automatically verifies album release types (`Single`, `EP`, `Album`) and
+  /// genres for albums and artists in the background, caching results to disk.
+  Future<void> autoScanCatalog({bool forceRefresh = false}) async {
+    if (_isScanningCatalog || _tracks.isEmpty) return;
+
+    _isScanningCatalog = true;
+    notifyListeners();
+
+    try {
+      await _catalogScanService.loadCache();
+
+      final albumSeeds =
+          <String, ({String album, String artist, String sampleTitle})>{};
+      final artistSeeds = <String>{};
+      for (final track in _tracks) {
+        final albumKey = CatalogScanService.albumKey(track.album, track.artist);
+        albumSeeds.putIfAbsent(
+          albumKey,
+          () => (
+            album: track.album,
+            artist: track.artist,
+            sampleTitle: track.title,
+          ),
+        );
+        final credits = track.allArtists;
+        final names = credits.isNotEmpty ? credits : [track.artist];
+        for (final name in names) {
+          final cleaned = name.trim();
+          if (cleaned.isNotEmpty && cleaned.toLowerCase() != 'unknown artist') {
+            artistSeeds.add(cleaned);
+          }
+        }
+      }
+
+      var catalogChanged = false;
+      final sinceCatalogUpdate = Stopwatch()..start();
+
+      void publishCatalogUpdates() {
+        if (!catalogChanged ||
+            sinceCatalogUpdate.elapsed < const Duration(seconds: 2)) {
+          return;
+        }
+        catalogChanged = false;
+        sinceCatalogUpdate.reset();
+        _invalidateCatalogViews();
+        notifyListeners();
+      }
+
+      for (final seed in albumSeeds.values) {
+        if (!_canUseAlbumNameCatalog(seed.album, seed.artist)) continue;
+        var cached = _catalogScanService.getCachedAlbum(
+          seed.album,
+          seed.artist,
+        );
+        if (forceRefresh || cached == null || cached.releaseDate == null) {
+          cached =
+              await _catalogScanService.scanAlbum(
+                album: seed.album,
+                artist: seed.artist,
+                sampleTrackTitle: seed.sampleTitle,
+                forceRefresh: forceRefresh || cached?.releaseDate == null,
+              ) ??
+              cached;
+          if (cached != null) {
+            catalogChanged = true;
+          }
+        }
+
+        final refreshMotion = CatalogScanService.needsAnimatedArtworkRefresh(
+          cached,
+          quality: animatedArtworkQuality,
+        );
+        if (forceRefresh || refreshMotion) {
+          final motionPath = await _catalogScanService
+              .scanAppleMusicAnimatedArtwork(
+                album: seed.album,
+                artist: seed.artist,
+                sampleTrackTitle: seed.sampleTitle,
+                forceRefresh: forceRefresh || (cached != null && refreshMotion),
+              );
+          if (motionPath != null) {
+            catalogChanged = true;
+            if (_currentTrack != null &&
+                _currentTrack!.album == seed.album &&
+                _currentTrack!.artist == seed.artist) {
+              _syncCurrentTrackCanvasState(_currentTrack);
+            }
+          }
+        }
+
+        publishCatalogUpdates();
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
+
+      for (final artistName in artistSeeds) {
+        if (!_canUseNameCatalog(artistName, null)) continue;
+        final cached = _catalogScanService.getCachedArtist(artistName);
+        final hasPhoto =
+            cached?.imagePath != null &&
+            cached!.imagePath!.isNotEmpty &&
+            await File(cached.imagePath!).exists();
+        if (!forceRefresh && cached != null && hasPhoto) {
+          continue;
+        }
+        final res = await _catalogScanService.scanArtistProfile(
+          artist: artistName,
+          forceRefresh: forceRefresh,
+        );
+        if (res != null) {
+          catalogChanged = true;
+          publishCatalogUpdates();
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
+    } finally {
+      _isScanningCatalog = false;
+      _invalidateCatalogViews();
+      notifyListeners();
+    }
+  }
+
+  /// Auto-searches and caches an artist's profile portrait & genre on demand.
+  Future<ArtistGenreResult?> fetchArtistProfilePhoto(
+    String artistName, {
+    bool forceRefresh = true,
+    String? artistId,
+  }) async {
+    if (!_canUseNameCatalog(artistName, artistId)) return null;
+    final result = await _catalogScanService.scanArtistProfile(
+      artist: artistName,
+      forceRefresh: forceRefresh,
+    );
+    _invalidateLibraryCache();
+    notifyListeners();
+    return result;
+  }
+
+  /// Prioritizes fetching profile portraits for a list of artists (e.g. the
+  /// artists on the currently playing track) without requiring the user to
+  /// open each artist page first.
+  Future<void> ensureArtistPhotosFetched(List<String> artistNames) async {
+    for (final raw in artistNames) {
+      final name = raw.trim();
+      if (name.isEmpty || name.toLowerCase() == 'unknown artist') continue;
+      if (!_canUseNameCatalog(name, null)) continue;
+      if (customArtistPhotoFor(name) != null ||
+          autoFetchedArtistPhotoFor(name) != null) {
+        continue;
+      }
+      final key = CatalogScanService.artistKey(name);
+      if (!_artistPhotoInFlight.add(key)) continue;
+      unawaited(
+        _catalogScanService
+            .scanArtistProfile(artist: name, forceRefresh: false)
+            .then((res) {
+              if (res?.imagePath != null) {
+                _invalidateLibraryCache();
+                notifyListeners();
+              }
+            })
+            .whenComplete(() => _artistPhotoInFlight.remove(key)),
+      );
+    }
+  }
+
+  /// Scans Apple Music for an album's animated cover `.mp4` and applies it.
+  Future<String?> scanAlbumAnimatedArtwork(
+    String albumName,
+    String artistName, {
+    String? sampleTrackTitle,
+  }) async {
+    if (!_canUseAlbumNameCatalog(albumName, artistName)) return null;
+
+    final path = await _catalogScanService.scanAppleMusicAnimatedArtwork(
+      album: albumName,
+      artist: artistName,
+      sampleTrackTitle: sampleTrackTitle,
+      forceRefresh: true,
+    );
+    if (_currentTrack != null &&
+        _currentTrack!.album == albumName &&
+        _currentTrack!.artist == artistName) {
+      _syncCurrentTrackCanvasState(_currentTrack);
+    }
+    _invalidateLibraryCache();
+    notifyListeners();
+    return path;
+  }
+
+  /// Scans a single album (and its artist) immediately and updates cached views.
+  Future<AlbumScanResult?> scanSingleAlbumCatalog(
+    String albumName,
+    String artistName, {
+    String? sampleTrackTitle,
+  }) async {
+    if (!_canUseAlbumNameCatalog(albumName, artistName)) return null;
+    final result = await _catalogScanService.scanAlbum(
+      album: albumName,
+      artist: artistName,
+      sampleTrackTitle: sampleTrackTitle,
+      forceRefresh: true,
+    );
+
+    await _catalogScanService.scanAppleMusicAnimatedArtwork(
+      album: albumName,
+      artist: artistName,
+      sampleTrackTitle: sampleTrackTitle,
+      forceRefresh: true,
+    );
+    if (_canUseNameCatalog(artistName, null)) {
+      await _catalogScanService.scanArtistProfile(
+        artist: artistName,
+        forceRefresh: true,
+      );
+    }
+    if (_currentTrack != null &&
+        _currentTrack!.album == albumName &&
+        _currentTrack!.artist == artistName) {
+      _syncCurrentTrackCanvasState(_currentTrack);
+    }
+    _invalidateLibraryCache();
+    notifyListeners();
+    return result;
+  }
+
+  /// Live playback position shifted by the global and per-track lyrics offsets.
+  Duration get lyricsPosition {
+    if (_pendingPlaybackQueue != null) return Duration.zero;
+    final shifted =
+        _audioHandler.livePosition.inMilliseconds +
+        _lyricsOffsetMs +
+        _trackLyricsOffsetMs;
+    return Duration(milliseconds: shifted < 0 ? 0 : shifted);
+  }
+
+  int get trackLyricsOffsetMs => _trackLyricsOffsetMs;
+
+  Future<void> setTrackLyricsOffsetMs(int ms) async {
+    final track = _currentTrack;
+    if (track == null) return;
+    _trackLyricsOffsetMs = ms.clamp(-15000, 15000);
+    await _storage.saveTrackLyricsOffsetMs(track.id, _trackLyricsOffsetMs);
+    notifyListeners();
+  }
+
+  Future<void> setLyricsOffsetMs(int ms) async {
+    _lyricsOffsetMs = ms;
+    await _storage.saveLyricsOffsetMs(ms);
+    notifyListeners();
+  }
+
+  Future<void> setUserName(String name) async {
+    _userName = name.trim();
+    await _storage.saveUserName(_userName);
+    notifyListeners();
+  }
+
+  Future<void> setUserBio(String bio) async {
+    _userBio = bio.trim();
+    await _storage.saveUserBio(_userBio);
+    notifyListeners();
+  }
+
+  Future<String?> pickAndSetUserAvatar() async {
+    final picked = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: const ['png', 'jpg', 'jpeg', 'webp'],
+    );
+    if (picked == null || picked.path == null) return null;
+    final src = File(picked.path!);
+    if (!await src.exists()) return null;
+
+    final dir = await _storage.artworkCacheDir;
+    final ext = p.extension(src.path).toLowerCase();
+    final dest = File(
+      p.join(
+        dir.path,
+        'profile_avatar_${DateTime.now().millisecondsSinceEpoch}$ext',
+      ),
+    );
+    await src.copy(dest.path);
+
+    final old = _userAvatarPath;
+    _userAvatarPath = dest.path;
+    await _storage.saveUserAvatarPath(dest.path);
+    notifyListeners();
+
+    if (old != null && old != dest.path) {
+      try {
+        final f = File(old);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+    return dest.path;
+  }
+
+  Future<void> clearUserAvatar() async {
+    final old = _userAvatarPath;
+    _userAvatarPath = null;
+    await _storage.saveUserAvatarPath(null);
+    notifyListeners();
+    if (old != null) {
+      try {
+        final f = File(old);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<String?> pickAndSetUserBanner() async {
+    final picked = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: const ['png', 'jpg', 'jpeg', 'webp'],
+    );
+    if (picked == null || picked.path == null) return null;
+    final src = File(picked.path!);
+    if (!await src.exists()) return null;
+
+    final dir = await _storage.artworkCacheDir;
+    final ext = p.extension(src.path).toLowerCase();
+    final dest = File(
+      p.join(
+        dir.path,
+        'profile_banner_${DateTime.now().millisecondsSinceEpoch}$ext',
+      ),
+    );
+    await src.copy(dest.path);
+
+    final old = _userBannerPath;
+    _userBannerPath = dest.path;
+    await _storage.saveUserBannerPath(dest.path);
+    notifyListeners();
+
+    if (old != null && old != dest.path) {
+      try {
+        final f = File(old);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+    return dest.path;
+  }
+
+  Future<void> clearUserBanner() async {
+    final old = _userBannerPath;
+    _userBannerPath = null;
+    await _storage.saveUserBannerPath(null);
+    notifyListeners();
+    if (old != null) {
+      try {
+        final f = File(old);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> completeOnboarding({String? name}) async {
+    if (name != null) {
+      _userName = name.trim();
+      await _storage.saveUserName(_userName);
+    }
+    _onboardingCompleted = true;
+    await _storage.saveOnboardingCompleted(true);
+    notifyListeners();
+  }
+
+  Future<void> setAnimatedCanvasEnabled(bool value) async {
+    _animatedCanvasEnabled = value;
+    await _storage.saveAnimatedCanvasEnabled(value);
+    if (value) _refreshCurrentAnimatedArtwork();
+    notifyListeners();
+  }
+
+  Future<void> setAnimatedArtworkQuality(int quality) async {
+    if (!StorageService.animatedArtworkQualities.contains(quality) ||
+        quality == animatedArtworkQuality) {
+      return;
+    }
+    await _storage.saveAnimatedArtworkQuality(quality);
+    _refreshCurrentAnimatedArtwork();
+    notifyListeners();
+  }
+
+  void _refreshCurrentAnimatedArtwork() {
+    _syncCurrentTrackCanvasState();
+    final track = _currentTrack;
+    if (track == null || !_animatedCanvasEnabled) return;
+    unawaited(
+      ensureAlbumAnimatedArtwork(
+        track.album,
+        track.artist,
+        sampleTrackTitle: track.title,
+      ),
+    );
+  }
+
+  Future<void> addRecentSearch(RecentSearchItem item) async {
+    if (item.title.trim().isEmpty) return;
+    final key = item.dedupeKey;
+    _recentSearches.removeWhere((e) => e.dedupeKey == key);
+    _recentSearches.insert(0, item);
+    if (_recentSearches.length > StorageService.recentSearchLimit) {
+      _recentSearches.removeRange(
+        StorageService.recentSearchLimit,
+        _recentSearches.length,
+      );
+    }
+    await _storage.saveRecentSearches(_recentSearches);
+    notifyListeners();
+  }
+
+  Future<void> removeRecentSearch(RecentSearchItem item) async {
+    final key = item.dedupeKey;
+    _recentSearches.removeWhere((e) => e.dedupeKey == key);
+    await _storage.saveRecentSearches(_recentSearches);
+    notifyListeners();
+  }
+
+  Future<void> clearRecentSearches() async {
+    if (_recentSearches.isEmpty) return;
+    _recentSearches = [];
+    await _storage.saveRecentSearches(_recentSearches);
+    notifyListeners();
+  }
+
+  Future<void> setShowPlayerAudioSpecs(bool value) async {
+    _showPlayerAudioSpecs = value;
+    await _storage.saveShowPlayerAudioSpecs(value);
+    notifyListeners();
+  }
+
+  Future<void> setPersistentQueue(bool value) async {
+    _persistentQueue = value;
+    await _storage.savePersistentQueue(value);
+    if (value) {
+      await _persistQueueState();
+    } else {
+      await _storage.clearSavedQueueState();
+    }
+    notifyListeners();
+  }
+
+  Future<void> _persistQueueState() async {
+    if (!_isInitialized || !_persistentQueue || _restoringQueue) return;
+    final tracks = _audioHandler.currentTracks;
+    if (tracks.isEmpty) {
+      await _storage.clearSavedQueueState();
+      return;
+    }
+    final currentId = _currentTrack?.id;
+    var idx = currentId == null
+        ? 0
+        : tracks.indexWhere((t) => t.id == currentId);
+    if (idx < 0) idx = 0;
+    await _storage.saveQueueState(
+      trackIds: tracks.map((t) => t.id).toList(),
+      index: idx,
+      positionMs: positionNotifier.value.inMilliseconds,
+      sourceLabel: _playbackSource?.label,
+      sourceTitle: _playbackSource?.title,
+      sourceContextKey: _playbackSource?.contextKey,
+    );
+  }
+
+  Future<void> _restorePersistentQueue() async {
+    // If the background audio service is already holding a live queue, sync to it.
+    if (_audioHandler.currentTracks.isNotEmpty) {
+      final live =
+          _audioHandler.currentTrack ?? _audioHandler.currentTracks.first;
+      _currentTrack = live;
+      positionNotifier.value = _audioHandler.livePosition;
+      if (live.durationMs > 0) {
+        durationNotifier.value = Duration(milliseconds: live.durationMs);
+      }
+      unawaited(_onTrackActivated(live));
+      return;
+    }
+
+    final saved = _storage.loadSavedQueueState();
+    if (saved == null || saved.trackIds.isEmpty) return;
+    final byId = {for (final t in _tracks) t.id: t};
+    final restored = <AudioTrack>[];
+    var restoredIndex = 0;
+    for (var i = 0; i < saved.trackIds.length; i++) {
+      final track = byId[saved.trackIds[i]];
+      if (track == null) continue;
+      if (i == saved.index) {
+        restoredIndex = restored.length;
+      }
+      restored.add(track);
+    }
+    if (restored.isEmpty) return;
+    restoredIndex = restoredIndex.clamp(0, restored.length - 1);
+    final activeTrack = restored[restoredIndex];
+    final clampedPosMs = activeTrack.durationMs > 0
+        ? (saved.positionMs >= activeTrack.durationMs
+              ? 0
+              : saved.positionMs.clamp(0, activeTrack.durationMs))
+        : max(0, saved.positionMs);
+    final initialPos = Duration(milliseconds: clampedPosMs);
+    final dispatchToken = _audioDispatchToken;
+
+    _restoringQueue = true;
+    try {
+      _currentTrack = activeTrack;
+      if (saved.sourceLabel != null) {
+        _playbackSource = PlaybackSource(
+          label: saved.sourceLabel!,
+          title: saved.sourceTitle,
+          contextKey: saved.sourceContextKey,
+        );
+        if (saved.sourceContextKey != null) {
+          _shuffleEnabled = _shuffledContextKeys.contains(
+            saved.sourceContextKey,
+          );
+          _audioHandler.setShuffleFlagOnly(_shuffleEnabled);
+        }
+      }
+      positionNotifier.value = initialPos;
+      if (activeTrack.durationMs > 0) {
+        durationNotifier.value = Duration(milliseconds: activeTrack.durationMs);
+      }
+      notifyListeners();
+
+      await _audioHandler.playTrackList(
+        restored,
+        initialIndex: restoredIndex,
+        initialPosition: initialPos,
+        autoPlay: false,
+      );
+      if (dispatchToken == _audioDispatchToken) {
+        _currentTrack = _audioHandler.currentTrack ?? activeTrack;
+        unawaited(_onTrackActivated(_currentTrack!));
+      }
+    } catch (_) {
+      // Keep restored track visible even if audio source preloading fails.
+    } finally {
+      _restoringQueue = false;
+    }
+  }
+
+  Future<void> playQueueIndex(int index) async {
+    final queue = _pendingPlaybackQueue ?? _audioHandler.currentTracks;
+    if (index < 0 || index >= queue.length) return;
+    _scheduleTrackSwitch(
+      queue,
+      index,
+      _pendingPlaybackDispatch ?? _audioHandler.playTrackAt,
+    );
+  }
+
+  Future<void> addToQueue(AudioTrack track) async {
+    await _audioHandler.addTrackToQueue(track);
+    unawaited(_persistQueueState());
+  }
+
+  Future<void> addTracksToQueue(List<AudioTrack> tracks) async {
+    for (final track in tracks) {
+      await _audioHandler.addTrackToQueue(track);
+    }
+    unawaited(_persistQueueState());
+  }
+
+  Future<void> playNext(AudioTrack track) async {
+    await _audioHandler.insertNextInQueue(track);
+    unawaited(_persistQueueState());
+  }
+
+  Future<void> playTracksNext(List<AudioTrack> tracks) async {
+    for (var i = tracks.length - 1; i >= 0; i--) {
+      await _audioHandler.insertNextInQueue(tracks[i]);
+    }
+    unawaited(_persistQueueState());
+  }
+
+  Future<void> reorderQueue(int oldIndex, int newIndex) async {
+    await _audioHandler.reorderQueue(oldIndex, newIndex);
+    unawaited(_persistQueueState());
+    notifyListeners();
+  }
+
+  Future<void> removeFromQueue(int index) async {
+    await _audioHandler.removeQueueItemAt(index);
+    _currentTrack = _audioHandler.currentTrack;
+    unawaited(_persistQueueState());
+    notifyListeners();
+  }
+
+  Future<void> togglePlayPause() async {
+    final restoration = _queueRestoration;
+    if (restoration != null) {
+      if (_playPendingAfterRestore) return;
+      _playPendingAfterRestore = true;
+      final dispatchToken = _audioDispatchToken;
+      try {
+        await restoration;
+      } finally {
+        _playPendingAfterRestore = false;
+      }
+      if (dispatchToken != _audioDispatchToken ||
+          _audioHandler.isPlaybackRunning)
+        return;
+    }
+    if (_pendingPlaybackQueue != null) return;
+    if (_audioHandler.isPlaybackRunning) {
+      try {
+        await _audioHandler.pause();
+      } on TimeoutException {
+        // The handler still records the pause intent if the decoder stalls.
+      }
+      return;
+    }
+    if (!_audioHandler.hasLoadedAudio && !_audioHandler.isMutatingQueue) {
+      final track = _currentTrack;
+      if (track == null) return;
+      final queue = _audioHandler.currentTracks;
+      final index = queue.indexWhere((item) => item.id == track.id);
+      try {
+        await _audioHandler.playTrackList(
+          index < 0 ? [track] : queue,
+          initialIndex: index < 0 ? 0 : index,
+          initialPosition: positionNotifier.value,
+        );
+      } catch (_) {
+        unawaited(pruneMissingTracks());
+      }
+      return;
+    }
+    try {
+      await _audioHandler.play();
+    } catch (_) {
+      unawaited(pruneMissingTracks());
+    }
+  }
+
+  Future<void> seekTo(Duration position) async {
+    await _audioHandler.seek(position);
+    unawaited(_persistQueueState());
+  }
+
+  Future<void> skipNext() async {
+    final queue = _pendingPlaybackQueue ?? _audioHandler.currentTracks;
+    if (queue.isEmpty) {
+      await _audioHandler.skipToNext();
+      return;
+    }
+    final index =
+        _pendingPlaybackIndex ??
+        queue.indexWhere((track) => track.id == _currentTrack?.id);
+    final next = (max(0, index) + 1) % queue.length;
+    _scheduleTrackSwitch(
+      queue,
+      next,
+      _pendingPlaybackDispatch ?? _audioHandler.playTrackAt,
+    );
+  }
+
+  Future<void> skipPrevious() async {
+    final queue = _pendingPlaybackQueue ?? _audioHandler.currentTracks;
+    if (queue.isEmpty) {
+      await _audioHandler.skipToPrevious();
+      return;
+    }
+    final index = max(
+      0,
+      _pendingPlaybackIndex ??
+          queue.indexWhere((track) => track.id == _currentTrack?.id),
+    );
+    final restart = positionNotifier.value > const Duration(seconds: 3);
+    final previous = restart ? index : max(0, index - 1);
+    _scheduleTrackSwitch(
+      queue,
+      previous,
+      _pendingPlaybackDispatch ?? _audioHandler.playTrackAt,
+      activate: !restart,
+    );
+  }
+
+  Future<void> toggleContextShuffle(String contextKey) async {
+    final nextEnabled = !_shuffledContextKeys.contains(contextKey);
+    if (nextEnabled) {
+      _shuffledContextKeys.add(contextKey);
+    } else {
+      _shuffledContextKeys.remove(contextKey);
+    }
+    unawaited(_storage.saveShuffledContexts(_shuffledContextKeys));
+
+    if (_playbackSource?.contextKey == contextKey) {
+      _shuffleEnabled = nextEnabled;
+      notifyListeners();
+      await _audioHandler.setShuffleMode(
+        nextEnabled
+            ? AudioServiceShuffleMode.all
+            : AudioServiceShuffleMode.none,
+      );
+      unawaited(_persistQueueState());
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleShuffle() async {
+    final nextEnabled = !_shuffleEnabled;
+    _shuffleEnabled = nextEnabled;
+    final activeContextKey = _playbackSource?.contextKey;
+    if (activeContextKey != null) {
+      if (nextEnabled) {
+        _shuffledContextKeys.add(activeContextKey);
+      } else {
+        _shuffledContextKeys.remove(activeContextKey);
+      }
+      unawaited(_storage.saveShuffledContexts(_shuffledContextKeys));
+    }
+    notifyListeners();
+    await _audioHandler.setShuffleMode(
+      nextEnabled ? AudioServiceShuffleMode.all : AudioServiceShuffleMode.none,
+    );
+    unawaited(_persistQueueState());
+    notifyListeners();
+  }
+
+  Future<void> cycleRepeatMode() async {
+    final next = switch (_repeatMode) {
+      AudioServiceRepeatMode.none => AudioServiceRepeatMode.all,
+      AudioServiceRepeatMode.all => AudioServiceRepeatMode.one,
+      _ => AudioServiceRepeatMode.none,
+    };
+    _repeatMode = next;
+    notifyListeners();
+    await _audioHandler.setRepeatMode(next);
+  }
+
+  // Equalizer
+  Future<void> setEqEnabled(bool enabled) async {
+    _eqEnabled = enabled;
+    await _storage.saveEqEnabled(enabled);
+    await _audioHandler.configureEqualizer(
+      enabled: _eqEnabled,
+      gainsDb: _eqBands,
+    );
+    notifyListeners();
+  }
+
+  Future<void> applyEqPreset(EqPreset preset) async {
+    _eqPresetName = preset.name;
+    _eqBands = List<double>.from(preset.gainsDb);
+    await _storage.saveEqPresetName(_eqPresetName);
+    await _storage.saveEqBands(_eqBands);
+    await _audioHandler.configureEqualizer(
+      enabled: _eqEnabled,
+      gainsDb: _eqBands,
+    );
+    notifyListeners();
+  }
+
+  Future<void> setEqBand(int index, double gainDb) async {
+    if (index < 0 || index >= _eqBands.length) return;
+    final next = List<double>.from(_eqBands);
+    next[index] = gainDb;
+    _eqBands = next;
+    _eqPresetName = 'Custom';
+    await _storage.saveEqPresetName(_eqPresetName);
+    await _storage.saveEqBands(_eqBands);
+    await _audioHandler.configureEqualizer(
+      enabled: _eqEnabled,
+      gainsDb: _eqBands,
+    );
+    notifyListeners();
+  }
+
+  // Sleep Timer
+  void setSleepTimerMinutes(int minutes) {
+    _audioHandler.setSleepTimerMinutes(minutes);
+    notifyListeners();
+  }
+
+  void setSleepEndOfTrack() {
+    _audioHandler.setSleepEndOfTrack();
+    notifyListeners();
+  }
+
+  void cancelSleepTimer() {
+    _audioHandler.cancelSleepTimer();
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _audioDispatchToken++;
+    _audioDispatchTimer?.cancel();
+    _activationDebounceTimer?.cancel();
+    for (final sub in _subs) {
+      sub.cancel();
+    }
+    positionNotifier.dispose();
+    durationNotifier.dispose();
+    super.dispose();
+  }
+}
