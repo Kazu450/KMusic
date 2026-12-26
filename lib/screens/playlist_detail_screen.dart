@@ -15,6 +15,7 @@ import '../widgets/clean_toast.dart';
 import '../widgets/empty_state_view.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/multi_select_bar.dart';
+import '../widgets/swipe_track_action.dart';
 import '../widgets/track_actions_sheet.dart';
 
 class PlaylistDetailScreen extends StatefulWidget {
@@ -515,7 +516,11 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                         final active = track.id == currentId;
                         final selected = _selectedIds.contains(track.id);
                         final highlighted = _isSelecting ? selected : active;
-                        return InkWell(
+                        return SwipeTrackAction(
+                          swipeKey: ValueKey('playlist_track_${track.id}_$idx'),
+                          track: track,
+                          enabled: !_isSelecting,
+                          child: InkWell(
                           onTap: () {
                             if (_isSelecting) {
                               _toggleSelection(track.id);
@@ -638,7 +643,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                               ],
                             ),
                           ),
-                        );
+                        ),
+                      );
                       },
                     ),
                   ),

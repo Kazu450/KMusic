@@ -12,6 +12,7 @@ import androidx.core.view.WindowCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
 import java.io.File
 
 class MainActivity : AudioServiceActivity() {
@@ -30,16 +31,19 @@ class MainActivity : AudioServiceActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
         MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            "com.kazu.music/media_scanner"
+            messenger,
+            "com.kazu.music/media_scanner",
+            StandardMethodCodec.INSTANCE,
+            messenger.makeBackgroundTaskQueue()
         ).setMethodCallHandler { call, result ->
-            if (call.method == "scanFile") {
-                val path = call.argument<String>("path")
-                if (path != null && path.isNotEmpty()) {
+            if (call.method == "scanFiles") {
+                val paths = call.argument<List<String>>("paths").orEmpty()
+                if (paths.isNotEmpty()) {
                     MediaScannerConnection.scanFile(
                         applicationContext,
-                        arrayOf(path),
+                        paths.toTypedArray(),
                         null,
                         null
                     )

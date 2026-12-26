@@ -93,6 +93,12 @@ void main() {
     expect(await recentPaths(), originalOrder);
     expect(await readEditableTagDefaults(file.path), originalTags);
     expect(readMetadata(file, getImage: true).pictures, isEmpty);
+    final restoredBytes = await file.readAsBytes();
+    final originalAudio = _mpegFrames();
+    expect(
+      restoredBytes.sublist(restoredBytes.length - originalAudio.length),
+      originalAudio,
+    );
     expect((await file.lastModified()).isAtSameMomentAs(dateAdded), isTrue);
   });
 
@@ -177,6 +183,15 @@ void main() {
       ...vorbis,
       ...audio,
     ]);
+    final metadataFixture = await file.copy('${folder.path}/metadata.flac');
+    final result = await writeEditedAudioTags([
+      (path: metadataFixture.path, dateAdded: DateTime.utc(2020)),
+    ], const AudioTagChanges(title: 'New FLAC title'));
+    expect(result.single.error, isNull);
+    expect(readMetadata(metadataFixture).title, 'New FLAC title');
+    final edited = await metadataFixture.readAsBytes();
+    expect(edited.sublist(edited.length - audio.length), audio);
+
     const lyrics = '[00:03.00]New line café';
     final added = DateTime.utc(2020, 1, 1);
     await file.setLastModified(added);

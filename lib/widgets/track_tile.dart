@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/audio_track.dart';
 import '../theme/app_tokens.dart';
 import 'artwork_box.dart';
+import 'swipe_track_action.dart';
 
 /// Compact Spotify-inspired track row with monochrome typography, unboxed
 /// audio metadata, and an emerald left indicator bar when active.
@@ -17,6 +18,8 @@ class TrackTile extends StatelessWidget {
     this.isPlaying = false,
     this.selectionMode = false,
     this.isSelected = false,
+    this.enableSwipeActions = true,
+    this.swipeKey,
   });
 
   final AudioTrack track;
@@ -27,13 +30,15 @@ class TrackTile extends StatelessWidget {
   final bool isPlaying;
   final bool selectionMode;
   final bool isSelected;
+  final bool enableSwipeActions;
+  final Key? swipeKey;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
     final highlighted = selectionMode ? isSelected : isActive;
 
-    return InkWell(
+    final tile = InkWell(
       onTap: onTap,
       onLongPress: onLongPress,
       borderRadius: BorderRadius.circular(KazuPalette.radiusCompact),
@@ -132,6 +137,16 @@ class TrackTile extends StatelessWidget {
           ],
         ),
       ),
+    );
+
+    if (!enableSwipeActions || selectionMode) {
+      return tile;
+    }
+
+    return SwipeTrackAction(
+      swipeKey: swipeKey ?? ValueKey('track_tile_${track.id}'),
+      track: track,
+      child: tile,
     );
   }
 }

@@ -8,6 +8,8 @@ import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:audio_metadata_reader/src/metadata/base.dart' show ParserTag;
 import 'package:path/path.dart' as p;
 
+import '../models/release_type.dart';
+
 typedef AudioTagTarget = ({String path, DateTime dateAdded});
 typedef AudioTagResult = ({int? bytes, String? error});
 
@@ -271,11 +273,11 @@ Future<int> writeAudioTags(
       update(tags);
       switch (tags) {
         case Mp3Metadata():
-          Id3v4Writer().writeContents(source, staged, tags);
+          await writeStreamingId3(source, staged, tags);
         case Mp4Metadata():
           Mp4Writer().writeContents(source, staged, tags);
         case VorbisMetadata() when _isFlac(source):
-          FlacWriter().writeContents(source, staged, tags);
+          await _writeStreamingFlac(source, staged, tags);
         case RiffMetadata():
           RiffWriter().writeContents(source, staged, tags);
         case ApeMetadata():
@@ -290,6 +292,93 @@ Future<int> writeAudioTags(
         verify(readMetadata(staged, getImage: verifyArtwork)) &&
         verifyExtra?.call(staged) != false,
   );
+}
+
+// The package writers serialize tags correctly but read the whole input.
+// Give them only the tag region, then stream the untouched audio after it.
+Future<void> writeStreamingId3(
+  File source,
+  File destination,
+  Mp3Metadata tags,
+) async {
+  final input = await source.open();
+  var audioOffset = 0;
+  try {
+    final length = await input.length();
+    while (length - audioOffset >= 10) {
+      await input.setPosition(audioOffset);
+      final header = await input.read(10);
+      if (header.length != 10 ||
+          header[0] != 0x49 ||
+          header[1] != 0x44 ||
+          header[2] != 0x33 ||
+          header.skip(6).any((byte) => byte >= 128)) {
+        break;
+      }
+      final size =
+          (header[6] << 21) | (header[7] << 14) | (header[8] << 7) | header[9];
+      final footer = header[3] == 4 && (header[5] & 0x10) != 0 ? 10 : 0;
+      final end = audioOffset + 10 + size + footer;
+      if (end > length) break;
+      audioOffset = end;
+    }
+  } finally {
+    await input.close();
+  }
+  final empty = File('${destination.path}.metadata-source');
+  try {
+    await empty.create();
+    Id3v4Writer().writeContents(empty, destination, tags);
+    await _appendAudio(source, destination, audioOffset);
+  } finally {
+    if (await empty.exists()) await empty.delete();
+  }
+}
+
+Future<void> _writeStreamingFlac(
+  File source,
+  File destination,
+  VorbisMetadata tags,
+) async {
+  final input = await source.open();
+  var audioOffset = 4;
+  try {
+    final length = await input.length();
+    while (true) {
+      await input.setPosition(audioOffset);
+      final header = await input.read(4);
+      if (header.length != 4)
+        throw const FormatException('Invalid FLAC metadata');
+      audioOffset += 4 + ((header[1] << 16) | (header[2] << 8) | header[3]);
+      if (audioOffset > length)
+        throw const FormatException('Invalid FLAC block size');
+      if ((header[0] & 0x80) != 0) break;
+    }
+  } finally {
+    await input.close();
+  }
+  final prefix = File('${destination.path}.metadata-source');
+  try {
+    final sink = prefix.openWrite();
+    try {
+      await sink.addStream(source.openRead(0, audioOffset));
+    } finally {
+      await sink.close();
+    }
+    FlacWriter().writeContents(prefix, destination, tags);
+    await _appendAudio(source, destination, audioOffset);
+  } finally {
+    if (await prefix.exists()) await prefix.delete();
+  }
+}
+
+Future<void> _appendAudio(File source, File destination, int start) async {
+  final sink = destination.openWrite(mode: FileMode.append);
+  try {
+    await sink.addStream(source.openRead(start));
+  } finally {
+    await sink.close();
+  }
 }
 
 bool _isFlac(File source) {
@@ -353,7 +442,6 @@ Future<int> rewriteVerifiedAudioFile(
 
 const _releaseTypePrefix = 'KMusic release type: ';
 const _legacyReleaseTypePrefix = 'Kazu Music release type: ';
-const _releaseTypes = {'Album', 'EP', 'Single'};
 
 int? editableTagYear(AudioMetadata tags) {
   final year = tags.year?.year;
@@ -381,7 +469,7 @@ String? embeddedReleaseType(ParserTag tags) {
     RiffMetadata() => tags.unknowns['IKRT'],
     _ => null,
   };
-  return _releaseTypes.contains(value) ? value : null;
+  return releaseTypeOptions.contains(value) ? value : null;
 }
 
 void setEmbeddedReleaseType(ParserTag tags, String? value) {

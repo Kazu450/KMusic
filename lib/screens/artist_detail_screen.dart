@@ -15,6 +15,7 @@ import '../widgets/edit_metadata_sheet.dart';
 import '../widgets/loading_status.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/multi_select_bar.dart';
+import '../widgets/swipe_track_action.dart';
 import '../widgets/track_actions_sheet.dart';
 import 'album_detail_screen.dart';
 
@@ -637,16 +638,22 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                   final active = track.id == currentTrackId;
                   final selected = _selectedIds.contains(track.id);
                   final highlighted = _isSelecting ? selected : active;
-                  return InkWell(
+                  return SwipeTrackAction(
+                    swipeKey: ValueKey('artist_track_${track.id}_$idx'),
+                    track: track,
+                    enabled: !_isSelecting,
+                    child: InkWell(
                     onTap: () {
                       if (_isSelecting) {
                         _toggleSelection(track.id);
                       } else {
-                        controller.playSmartRadio(
-                          track,
+                        controller.playTracks(
+                          tracks,
+                          initialIndex: idx,
                           source: PlaybackSource(
                             label: 'PLAYING FROM ARTIST',
                             title: liveArtist.name,
+                            contextKey: artistContextKey,
                           ),
                         );
                       }
@@ -781,7 +788,8 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                         ],
                       ),
                     ),
-                  );
+                  ),
+                );
                 },
               ),
             ),
@@ -803,7 +811,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                   ),
                 ),
               ),
-            ..._buildReleaseSection(
+            ...buildAlbumReleaseSection(
               context,
               p,
               title: 'Albums',
@@ -813,7 +821,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                 album.effectiveGenre ?? album.trackCountLabel,
               ].join(' · '),
             ),
-            ..._buildReleaseSection(
+            ...buildAlbumReleaseSection(
               context,
               p,
               title: 'EPs',
@@ -823,7 +831,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                 album.effectiveGenre ?? album.trackCountLabel,
               ].join(' · '),
             ),
-            ..._buildReleaseSection(
+            ...buildAlbumReleaseSection(
               context,
               p,
               title: 'Singles',
@@ -833,7 +841,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                 album.effectiveGenre ?? album.trackCountLabel,
               ].join(' · '),
             ),
-            ..._buildReleaseSection(
+            ...buildAlbumReleaseSection(
               context,
               p,
               title: 'Other Releases',
@@ -843,7 +851,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                 album.releaseType,
               ].join(' · '),
             ),
-            ..._buildReleaseSection(
+            ...buildAlbumReleaseSection(
               context,
               p,
               title: 'Appears On',
@@ -860,86 +868,6 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
         ),
       ),
     );
-  }
-
-  List<Widget> _buildReleaseSection(
-    BuildContext context,
-    KazuPalette p, {
-    required String title,
-    required List<AlbumGroup> items,
-    required String Function(AlbumGroup) subtitleBuilder,
-  }) {
-    if (items.isEmpty) return const [];
-    return [
-      SliverToBoxAdapter(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
-          child: Text(
-            title,
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w700,
-              color: p.textPrimary,
-            ),
-          ),
-        ),
-      ),
-      SliverToBoxAdapter(
-        child: SizedBox(
-          height: 192,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            itemCount: items.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 12),
-            itemBuilder: (_, idx) {
-              final album = items[idx];
-              return InkWell(
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) => AlbumDetailScreen(album: album),
-                  ),
-                ),
-                borderRadius: BorderRadius.circular(KazuPalette.radiusControl),
-                child: SizedBox(
-                  width: 136,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      ArtworkBox(
-                        artworkPath: album.artworkPath,
-                        size: 136,
-                        radius: KazuPalette.radiusControl,
-                        iconSize: 32,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        album.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: p.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        subtitleBuilder(album),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11, color: p.textMuted),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
-        ),
-      ),
-    ];
   }
 }
 

@@ -161,7 +161,123 @@ class LibraryScreenState extends State<LibraryScreen> {
         ? !controller.sortAscending
         : true;
     await controller.setSort(picked, ascending: asc);
+    if (mounted && picked == LibrarySortField.custom) {
+      await _editCustomOrder(controller, 'songs');
+    }
   }
+
+  Future<void> _editCustomOrder(
+    MusicController controller,
+    String section,
+  ) async {
+    final entries = switch (section) {
+      'songs' => controller.filteredSortedTracks.map(
+        (item) =>
+            (id: item.id, title: item.title, subtitle: item.displayArtists),
+      ),
+      'playlists' => controller.sortedPlaylists.map(
+        (item) => (id: item.id, title: item.name, subtitle: ''),
+      ),
+      'albums' => controller.visibleSortedAlbums.map(
+        (item) => (
+          id: item.identityKey,
+          title: item.name,
+          subtitle: item.displayArtist,
+        ),
+      ),
+      'artists' => controller.sortedArtists.map(
+        (item) => (id: item.id, title: item.name, subtitle: ''),
+      ),
+      _ => const <({String id, String title, String subtitle})>[],
+    };
+    final items = entries.toList();
+    if (items.isEmpty) return;
+
+    final order = await showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: context.palette.surface,
+      builder: (context) => FractionallySizedBox(
+        heightFactor: 0.85,
+        child: BottomSheetSafeArea(
+          child: StatefulBuilder(
+            builder: (context, setSheetState) => Column(
+              children: [
+                ListTile(
+                  title: const Text('Custom order'),
+                  subtitle: const Text(
+                    'Drag the handles to rearrange this list.',
+                  ),
+                  trailing: TextButton(
+                    onPressed: () => Navigator.pop(
+                      context,
+                      items.map((item) => item.id).toList(),
+                    ),
+                    child: const Text('Save'),
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: ReorderableListView.builder(
+                    buildDefaultDragHandles: false,
+                    itemCount: items.length,
+                    itemBuilder: (context, index) {
+                      final item = items[index];
+                      return ListTile(
+                        key: ValueKey(item.id),
+                        title: Text(
+                          item.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: item.subtitle.isEmpty
+                            ? null
+                            : Text(
+                                item.subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                        trailing: ReorderableDragStartListener(
+                          index: index,
+                          child: const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: Icon(Icons.drag_handle_rounded),
+                          ),
+                        ),
+                      );
+                    },
+                    onReorderItem: (from, to) => setSheetState(() {
+                      items.insert(to, items.removeAt(from));
+                    }),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (order != null) await controller.saveCustomLibraryOrder(section, order);
+  }
+
+  Future<void> _selectCollectionSort(
+    MusicController controller,
+    String section,
+    CollectionSortField field,
+  ) async {
+    await controller.setCollectionSortField(section, field);
+    if (mounted && field == CollectionSortField.custom) {
+      await _editCustomOrder(controller, section);
+    }
+  }
+
+  Widget _reorderButton(MusicController controller, String section) =>
+      IconButton(
+        onPressed: () => _editCustomOrder(controller, section),
+        tooltip: 'Rearrange $section',
+        icon: const Icon(Icons.drag_handle_rounded, size: 20),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -379,13 +495,16 @@ class LibraryScreenState extends State<LibraryScreen> {
                         ),
                       ),
                     ),
-                    _SortDirectionButton(
-                      ascending: controller.sortAscending,
-                      onPressed: () => controller.setSort(
-                        controller.sortField,
-                        ascending: !controller.sortAscending,
+                    if (controller.sortField == LibrarySortField.custom)
+                      _reorderButton(controller, 'songs')
+                    else
+                      _SortDirectionButton(
+                        ascending: controller.sortAscending,
+                        onPressed: () => controller.setSort(
+                          controller.sortField,
+                          ascending: !controller.sortAscending,
+                        ),
                       ),
-                    ),
                     const SizedBox(width: 4),
                     Expanded(
                       child: ElevatedButton(
@@ -513,6 +632,7 @@ class LibraryScreenState extends State<LibraryScreen> {
     CollectionSortField.recentlyAdded,
     CollectionSortField.alphabetical,
     CollectionSortField.mostTracks,
+    CollectionSortField.custom,
   ];
 
   static const _albumSortOptions = [
@@ -521,6 +641,7 @@ class LibraryScreenState extends State<LibraryScreen> {
     CollectionSortField.alphabetical,
     CollectionSortField.artist,
     CollectionSortField.mostTracks,
+    CollectionSortField.custom,
   ];
 
   static const _artistSortOptions = [
@@ -528,6 +649,7 @@ class LibraryScreenState extends State<LibraryScreen> {
     CollectionSortField.recentlyAdded,
     CollectionSortField.alphabetical,
     CollectionSortField.mostTracks,
+    CollectionSortField.custom,
   ];
 
   String? _firstArtworkPath(List<AudioTrack> tracks) {
@@ -609,13 +731,15 @@ class LibraryScreenState extends State<LibraryScreen> {
           sortOptions: _playlistSortOptions,
           viewMode: viewMode,
           sheetTitle: 'Sort Playlists By',
-          sortDirectionButton: _SortDirectionButton(
-            ascending: controller.collectionSortAscending('playlists'),
-            onPressed: () =>
-                controller.toggleCollectionSortDirection('playlists'),
-          ),
-          onSelectSort: (f) =>
-              controller.setCollectionSortField('playlists', f),
+          sortDirectionButton: sortField == CollectionSortField.custom
+              ? _reorderButton(controller, 'playlists')
+              : _SortDirectionButton(
+                  ascending: controller.collectionSortAscending('playlists'),
+                  onPressed: () =>
+                      controller.toggleCollectionSortDirection('playlists'),
+                ),
+          onSelectSort: (field) =>
+              _selectCollectionSort(controller, 'playlists', field),
           onToggleViewMode: () =>
               controller.toggleCollectionViewMode('playlists'),
         ),
@@ -891,11 +1015,15 @@ class LibraryScreenState extends State<LibraryScreen> {
           sortOptions: _albumSortOptions,
           viewMode: viewMode,
           sheetTitle: 'Sort Albums By',
-          sortDirectionButton: _SortDirectionButton(
-            ascending: controller.collectionSortAscending('albums'),
-            onPressed: () => controller.toggleCollectionSortDirection('albums'),
-          ),
-          onSelectSort: (f) => controller.setCollectionSortField('albums', f),
+          sortDirectionButton: sortField == CollectionSortField.custom
+              ? _reorderButton(controller, 'albums')
+              : _SortDirectionButton(
+                  ascending: controller.collectionSortAscending('albums'),
+                  onPressed: () =>
+                      controller.toggleCollectionSortDirection('albums'),
+                ),
+          onSelectSort: (field) =>
+              _selectCollectionSort(controller, 'albums', field),
           onToggleViewMode: () => controller.toggleCollectionViewMode('albums'),
           trailing: hiddenCount > 0
               ? IconButton(
@@ -1047,12 +1175,15 @@ class LibraryScreenState extends State<LibraryScreen> {
           sortOptions: _artistSortOptions,
           viewMode: viewMode,
           sheetTitle: 'Sort Artists By',
-          sortDirectionButton: _SortDirectionButton(
-            ascending: controller.collectionSortAscending('artists'),
-            onPressed: () =>
-                controller.toggleCollectionSortDirection('artists'),
-          ),
-          onSelectSort: (f) => controller.setCollectionSortField('artists', f),
+          sortDirectionButton: sortField == CollectionSortField.custom
+              ? _reorderButton(controller, 'artists')
+              : _SortDirectionButton(
+                  ascending: controller.collectionSortAscending('artists'),
+                  onPressed: () =>
+                      controller.toggleCollectionSortDirection('artists'),
+                ),
+          onSelectSort: (field) =>
+              _selectCollectionSort(controller, 'artists', field),
           onToggleViewMode: () =>
               controller.toggleCollectionViewMode('artists'),
         ),

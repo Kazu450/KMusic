@@ -44,180 +44,228 @@ Future<void> showTrackActionsSheet(
       return BottomSheetSafeArea(
         child: SingleChildScrollView(
           child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    track.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: p.textPrimary,
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      track.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    track.displayArtists,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: p.textMuted,
+                    const SizedBox(height: 2),
+                    Text(
+                      track.displayArtists,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: p.textMuted),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            Divider(height: 1, color: p.border),
-            _ActionRow(
-              icon: Icons.playlist_play_rounded,
-              label: 'Play next',
-              onTap: () async {
-                Navigator.pop(ctx);
-                await controller.playNext(track);
-                if (context.mounted) {
-                  showCleanToast(context, 'Added next in queue');
-                }
-              },
-            ),
-            _ActionRow(
-              icon: Icons.queue_music_rounded,
-              label: 'Add to queue',
-              onTap: () async {
-                Navigator.pop(ctx);
-                await controller.addToQueue(track);
-                if (context.mounted) {
-                  showCleanToast(context, 'Added to queue');
-                }
-              },
-            ),
-            _ActionRow(
-              icon: fav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-              label: fav ? 'Remove from favorites' : 'Add to favorites',
-              onTap: () async {
-                Navigator.pop(ctx);
-                await controller.toggleFavorite(track.id);
-                if (context.mounted) {
-                  showCleanToast(
-                    context,
-                    fav ? 'Removed from favorites' : 'Added to favorites',
-                  );
-                }
-              },
-            ),
-            _ActionRow(
-              icon: Icons.playlist_add_rounded,
-              label: 'Add to playlist',
-              onTap: () async {
-                Navigator.pop(ctx);
-                await pickPlaylistForTrack(context, track);
-              },
-            ),
-            if (playlistId != null)
+              Divider(height: 1, color: p.border),
               _ActionRow(
-                icon: Icons.remove_circle_outline_rounded,
-                label: 'Remove from this playlist',
+                icon: Icons.playlist_play_rounded,
+                label: 'Play next',
                 onTap: () async {
                   Navigator.pop(ctx);
-                  await controller.removeTrackFromPlaylist(playlistId, track.id);
+                  await controller.playNext(track);
                   if (context.mounted) {
-                    showCleanToast(context, 'Removed from playlist');
+                    showCleanToast(context, 'Added next in queue');
                   }
                 },
               ),
-            _ActionRow(
-              icon: Icons.album_outlined,
-              label: 'Go to album',
-              onTap: () {
-                Navigator.pop(ctx);
-                final album = controller.albums
-                        .where((a) => a.tracks.any((t) => t.id == track.id))
-                        .firstOrNull ??
-                    AlbumGroup(
-                      name: track.album,
-                      artist: track.artist,
-                      tracks: [track],
-                      artworkPath: track.artworkPath,
-                    );
-                Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) => AlbumDetailScreen(album: album),
-                  ),
-                );
-              },
-            ),
-            _ActionRow(
-              icon: Icons.person_outline_rounded,
-              label: 'Go to artist',
-              onTap: () {
-                Navigator.pop(ctx);
-                unawaited(openTrackArtist(context, track));
-              },
-            ),
-            _ActionRow(
-              icon: Icons.edit_outlined,
-              label: 'Edit track metadata',
-              onTap: () {
-                Navigator.pop(ctx);
-                showEditTrackMetadataSheet(context, track);
-              },
-            ),
-            _ActionRow(
-              icon: Icons.lyrics_outlined,
-              label: 'Edit lyrics',
-              onTap: () {
-                Navigator.pop(ctx);
-                showEditLyricsSheet(context, track: track);
-              },
-            ),
-            if (showSleepTimer)
               _ActionRow(
-                icon: Icons.timer_outlined,
-                label: controller.sleepMode != SleepTimerMode.off
-                    ? 'Sleep timer (On)'
-                    : 'Sleep timer',
-                onTap: () {
+                icon: Icons.queue_music_rounded,
+                label: 'Add to queue',
+                onTap: () async {
                   Navigator.pop(ctx);
-                  showSleepTimerSheet(context);
+                  await controller.addToQueue(track);
+                  if (context.mounted) {
+                    showCleanToast(context, 'Added to queue');
+                  }
                 },
               ),
-            _ActionRow(
-              icon: Icons.info_outline_rounded,
-              label: 'Audio specifications',
-              onTap: () {
-                Navigator.pop(ctx);
-                showTrackInfoSheet(context, track);
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
+              _ActionRow(
+                icon: fav
+                    ? Icons.favorite_rounded
+                    : Icons.favorite_border_rounded,
+                label: fav ? 'Remove from favorites' : 'Add to favorites',
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await controller.toggleFavorite(track.id);
+                  if (context.mounted) {
+                    showCleanToast(
+                      context,
+                      fav ? 'Removed from favorites' : 'Added to favorites',
+                    );
+                  }
+                },
+              ),
+              _ActionRow(
+                icon: Icons.playlist_add_rounded,
+                label: 'Add to playlist',
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await pickPlaylistForTrack(context, track);
+                },
+              ),
+              if (playlistId != null)
+                _ActionRow(
+                  icon: Icons.remove_circle_outline_rounded,
+                  label: 'Remove from this playlist',
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    await controller.removeTrackFromPlaylist(
+                      playlistId,
+                      track.id,
+                    );
+                    if (context.mounted) {
+                      showCleanToast(context, 'Removed from playlist');
+                    }
+                  },
+                ),
+              _ActionRow(
+                icon: Icons.album_outlined,
+                label: 'Go to album',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  final album =
+                      controller.albums
+                          .where((a) => a.tracks.any((t) => t.id == track.id))
+                          .firstOrNull ??
+                      AlbumGroup(
+                        name: track.album,
+                        artist: track.artist,
+                        tracks: [track],
+                        artworkPath: track.artworkPath,
+                      );
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => AlbumDetailScreen(album: album),
+                    ),
+                  );
+                },
+              ),
+              _ActionRow(
+                icon: Icons.person_outline_rounded,
+                label: 'Go to artist',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  unawaited(openTrackArtist(context, track));
+                },
+              ),
+              _ActionRow(
+                icon: Icons.edit_outlined,
+                label: 'Edit track metadata',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  showEditTrackMetadataSheet(context, track);
+                },
+              ),
+              _ActionRow(
+                icon: Icons.lyrics_outlined,
+                label: 'Edit lyrics',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  showEditLyricsSheet(context, track: track);
+                },
+              ),
+              if (showSleepTimer)
+                _ActionRow(
+                  icon: Icons.timer_outlined,
+                  label: controller.sleepMode != SleepTimerMode.off
+                      ? 'Sleep timer (On)'
+                      : 'Sleep timer',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    showSleepTimerSheet(context);
+                  },
+                ),
+              _ActionRow(
+                icon: Icons.info_outline_rounded,
+                label: 'Audio specifications',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  showTrackInfoSheet(context, track);
+                },
+              ),
+              Divider(height: 1, color: p.border),
+              _ActionRow(
+                icon: Icons.delete_outline_rounded,
+                label: 'Delete from device',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  unawaited(
+                    _confirmDeleteFromDevice(context, controller, track),
+                  );
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
         ),
-      ),
       );
     },
   );
 }
 
-Future<void> openTrackArtist(
+Future<void> _confirmDeleteFromDevice(
   BuildContext context,
+  MusicController controller,
   AudioTrack track,
 ) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Delete from device?'),
+      content: Text(
+        'Permanently delete "${track.title}" from this device? '
+        'It will also be removed from your KMusic library and playlists.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('Delete file'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true || !context.mounted) return;
+  final result = await controller.deleteTrackFromDevice(track);
+  if (!context.mounted) return;
+  showCleanToast(
+    context,
+    result.error ??
+        (result.deleted ? 'Deleted from device' : 'Could not delete the file'),
+  );
+}
+
+Future<void> openTrackArtist(BuildContext context, AudioTrack track) async {
   final controller = context.read<MusicController>();
   final candidates = track.artistCredits.toList();
   String? selectedId = candidates.firstOrNull?.id;
 
   if (candidates.length > 1) {
-    unawaited(controller.ensureArtistPhotosFetched(
-      candidates.map((credit) => credit.name).toList(),
-    ));
+    unawaited(
+      controller.ensureArtistPhotosFetched(
+        candidates.map((credit) => credit.name).toList(),
+      ),
+    );
     final p = context.palette;
     final picked = await showModalBottomSheet<String>(
       context: context,
@@ -257,8 +305,9 @@ Future<void> openTrackArtist(
                           photoPath != null && photoPath.isNotEmpty;
                       return InkWell(
                         onTap: () => Navigator.pop(ctx, credit.id),
-                        borderRadius:
-                            BorderRadius.circular(KazuPalette.radiusCompact),
+                        borderRadius: BorderRadius.circular(
+                          KazuPalette.radiusCompact,
+                        ),
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 4,
@@ -325,9 +374,7 @@ Future<void> openTrackArtist(
   if (artist == null) return;
   Navigator.push(
     context,
-    MaterialPageRoute<void>(
-      builder: (_) => ArtistDetailScreen(artist: artist),
-    ),
+    MaterialPageRoute<void>(builder: (_) => ArtistDetailScreen(artist: artist)),
   );
 }
 

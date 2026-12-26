@@ -15,8 +15,8 @@ Future<int> writeEmbeddedLyrics(
   required DateTime dateAdded,
   required String? lyrics,
 }) => runAudioFileEdit(
-      () => _writeEmbeddedLyrics(file, dateAdded: dateAdded, lyrics: lyrics),
-    );
+  () => _writeEmbeddedLyrics(file, dateAdded: dateAdded, lyrics: lyrics),
+);
 
 Future<int> _writeEmbeddedLyrics(
   File file, {
@@ -70,7 +70,7 @@ Future<void> _rewriteId3Lyrics(
   if (hasOnlyId3v1) {
     // Keep legacy artist and title readable once ID3v2 takes precedence.
     final upgraded = File('${destination.path}.id3v4');
-    Id3v4Writer().writeContents(file, upgraded, metadata);
+    await writeStreamingId3(file, upgraded, metadata);
     await _rewriteId3Lyrics(upgraded, destination, lyrics, metadata);
     return;
   }

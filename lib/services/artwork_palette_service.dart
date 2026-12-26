@@ -12,37 +12,100 @@ class ArtworkPaletteService {
     Color(0xFF0E0E11),
   ];
 
-  /// Samples the full cover for Soft Waves. A hue can qualify even if it
-  /// occupies only a small part of the image.
+  /// Samples the full cover for Ambient Blur, ranking colors strictly by
+  /// pixel area so the dominant color is whichever color covers the most of
+  /// the artwork.
   static List<Color> softWaveColors(List<int> rgba) {
-    final buckets = <int, _ColorBucket>{};
+    final chromaticBuckets = <int, _ColorBucket>{};
+    final allBuckets = <int, _ColorBucket>{};
+    var chromaticPixels = 0;
+    var usablePixels = 0;
+
     for (var offset = 0; offset + 3 < rgba.length; offset += 4) {
       if (rgba[offset + 3] < 128) continue;
       final r = rgba[offset];
       final g = rgba[offset + 1];
       final b = rgba[offset + 2];
+      final luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      if (luma < 8 || luma > 248) continue;
+      usablePixels++;
+
       final hsl = HSLColor.fromColor(Color.fromARGB(255, r, g, b));
-      final chromatic = hsl.saturation >= 0.18 &&
-          hsl.lightness > 0.06 && hsl.lightness < 0.94;
+      final chromatic =
+          hsl.saturation >= 0.16 && hsl.lightness > 0.06 && hsl.lightness < 0.94;
       final key = chromatic
           ? ((hsl.hue + 15) / 30).floor() % 12
           : 12 + (hsl.lightness * 3).floor().clamp(0, 2);
-      final bucket = buckets.putIfAbsent(key, () => _ColorBucket());
-      bucket.rSum += r;
-      bucket.gSum += g;
-      bucket.bSum += b;
-      bucket.weightSum++;
+
+      final allBucket = allBuckets.putIfAbsent(key, () => _ColorBucket());
+      allBucket.rSum += r;
+      allBucket.gSum += g;
+      allBucket.bSum += b;
+      allBucket.weightSum++;
+
+      if (chromatic) {
+        chromaticPixels++;
+        final cBucket = chromaticBuckets.putIfAbsent(key, () => _ColorBucket());
+        cBucket.rSum += r;
+        cBucket.gSum += g;
+        cBucket.bSum += b;
+        cBucket.weightSum++;
+      }
     }
 
-    final groups = buckets.entries.where((entry) => entry.value.weightSum >= 2)
-        .toList()
-      ..sort((a, b) => b.value.weightSum.compareTo(a.value.weightSum));
-    return groups.map((group) {
-      final color = group.value.toColor();
-      if (group.key >= 12) return color;
-      final hsl = HSLColor.fromColor(color);
-      return hsl.withLightness(hsl.lightness.clamp(0.30, 0.52)).toColor();
-    }).toList(growable: false);
+    final useChromatic =
+        usablePixels > 0 &&
+        (chromaticPixels / usablePixels) >= 0.15 &&
+        chromaticBuckets.isNotEmpty;
+    final source = useChromatic ? chromaticBuckets : allBuckets;
+    final groups =
+        source.entries.where((entry) => entry.value.weightSum >= 2).toList()
+          ..sort((a, b) => b.value.weightSum.compareTo(a.value.weightSum));
+
+    return groups
+        .map((group) {
+          final color = group.value.toColor();
+          if (group.key >= 12) return color;
+          final hsl = HSLColor.fromColor(color);
+          return hsl.withLightness(hsl.lightness.clamp(0.24, 0.46)).toColor();
+        })
+        .toList(growable: false);
+  }
+
+  /// Averages the bottom 25% of the artwork so full-bleed tall covers melt
+  /// seamlessly into the exact tone at the lower edge of the image.
+  static Color? bottomEdgeColor(List<int> rgba, int width, int height) {
+    if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+      return null;
+    }
+    final startRow = (height * 0.72).floor().clamp(0, height - 1);
+    var rSum = 0;
+    var gSum = 0;
+    var bSum = 0;
+    var count = 0;
+    for (var y = startRow; y < height; y++) {
+      final rowOffset = y * width * 4;
+      for (var x = 0; x < width; x++) {
+        final i = rowOffset + x * 4;
+        if (rgba[i + 3] < 128) continue;
+        rSum += rgba[i];
+        gSum += rgba[i + 1];
+        bSum += rgba[i + 2];
+        count++;
+      }
+    }
+    if (count == 0) return null;
+    final raw = Color.fromARGB(
+      255,
+      (rSum / count).round().clamp(0, 255),
+      (gSum / count).round().clamp(0, 255),
+      (bSum / count).round().clamp(0, 255),
+    );
+    final hsl = HSLColor.fromColor(raw);
+    return hsl
+        .withLightness(hsl.lightness.clamp(0.14, 0.38))
+        .withSaturation((hsl.saturation * 0.92).clamp(0.0, 0.78))
+        .toColor();
   }
 
   List<Color>? getCachedPalette(String? artworkPath) {
@@ -85,9 +148,6 @@ class ArtworkPaletteService {
       var chromaticPixels = 0;
       var usablePixels = 0;
 
-      final marginX = (imgWidth * 0.12).round();
-      final marginY = (imgHeight * 0.12).round();
-
       for (var px = 0; px < imgWidth * imgHeight; px++) {
         final i = px * 4;
         if (i + 3 >= data.length) break;
@@ -101,35 +161,29 @@ class ArtworkPaletteService {
         final minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
         final luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         // Skip pure black/white clipping extremes.
-        if (luma < 12 || luma > 245) continue;
+        if (luma < 8 || luma > 248) continue;
 
         usablePixels++;
-        final x = px % imgWidth;
-        final y = px ~/ imgWidth;
-        final inInner = x >= marginX &&
-            x < imgWidth - marginX &&
-            y >= marginY &&
-            y < imgHeight - marginY;
-        final posWeight = inInner ? 1.15 : 0.85;
-
         final saturation = maxC == 0 ? 0.0 : (maxC - minC) / maxC;
         final qr = r >> 4;
         final qg = g >> 4;
         final qb = b >> 4;
         final key = (qr << 8) | (qg << 4) | qb;
 
-        final baseWeight = posWeight * (1.0 + saturation * 0.75);
+        // Weight strictly by area (pixel count) with only a light tie-breaker
+        // so the color occupying the largest region of the cover wins.
+        final baseWeight = 1.0 + saturation * 0.08;
         final allBucket = allBuckets.putIfAbsent(key, () => _ColorBucket());
         allBucket.rSum += r * baseWeight;
         allBucket.gSum += g * baseWeight;
         allBucket.bSum += b * baseWeight;
         allBucket.weightSum += baseWeight;
 
-        // Track genuinely colored pixels separately so subtle colored covers
-        // win over neutral borders, while truly B&W covers stay neutral.
-        if (saturation >= 0.14 && luma >= 18 && luma <= 240) {
+        // Track genuinely colored pixels separately so colored covers win over
+        // neutral borders, while truly B&W covers stay monochrome.
+        if (saturation >= 0.14 && luma >= 14 && luma <= 242) {
           chromaticPixels++;
-          final cWeight = posWeight * (1.0 + saturation * 1.1);
+          final cWeight = 1.0 + saturation * 0.12;
           final cBucket =
               chromaticBuckets.putIfAbsent(key, () => _ColorBucket());
           cBucket.rSum += r * cWeight;

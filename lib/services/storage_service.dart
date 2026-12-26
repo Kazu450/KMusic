@@ -198,6 +198,25 @@ class StorageService {
     return dir;
   }
 
+  /// Total disk usage in bytes of downloaded animated artwork (`am_*`) files.
+  Future<int> animatedArtworkCacheBytes() async {
+    try {
+      final dir = Directory(p.join(_appDocDir.path, 'canvas_cache'));
+      if (!await dir.exists()) return 0;
+      var total = 0;
+      await for (final entity in dir.list()) {
+        if (entity is File && p.basename(entity.path).startsWith('am_')) {
+          try {
+            total += await entity.length();
+          } catch (_) {}
+        }
+      }
+      return total;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   Future<Directory> get artistCacheDir async {
     final dir = Directory(p.join(_appDocDir.path, 'artist_cache'));
     if (!await dir.exists()) {
@@ -269,6 +288,12 @@ class StorageService {
   Future<void> saveWatchedFolders(List<String> folders) =>
       _prefs.setStringList(_keyFolders, folders);
 
+  List<String> loadCustomLibraryOrder(String section) =>
+      _prefs.getStringList('kazu_library_custom_order_$section') ?? const [];
+
+  Future<void> saveCustomLibraryOrder(String section, List<String> ids) =>
+      _prefs.setStringList('kazu_library_custom_order_$section', ids);
+
   LibrarySortField loadSortField() {
     final raw = _prefs.getString(_keySortField);
     return LibrarySortField.values.firstWhere(
@@ -322,6 +347,11 @@ class StorageService {
       _prefs.getBool(_keyAnimatedCanvas) ?? true;
   Future<void> saveAnimatedCanvasEnabled(bool enabled) =>
       _prefs.setBool(_keyAnimatedCanvas, enabled);
+
+  bool loadTallArtwork() => _prefs.getBool('kmusic_tall_artwork') ?? false;
+
+  Future<void> saveTallArtwork(bool enabled) =>
+      _prefs.setBool('kmusic_tall_artwork', enabled);
 
   int loadAnimatedArtworkQuality() {
     final quality = _prefs.getInt(_keyAnimatedArtworkQuality);

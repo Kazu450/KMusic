@@ -26,13 +26,45 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test(
+    'device scan uses only saved folders when folders are selected',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final directory = await Directory.systemTemp.createTemp(
+        'kmusic-scan-scope',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        directory,
+      );
+      final selected = ['${directory.path}/chosen'];
+      await storage.saveWatchedFolders(selected);
+      final scanner = _RecordingFolderScanner(storage);
+      final controller = _LocalMusicController(
+        storage,
+        _RestoringAudioHandler(),
+        scanner: scanner,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      expect(await controller.scanDeviceMusic(), 0);
+      expect(scanner.scanned, selected);
+      expect(scanner.defaultLookups, 0);
+    },
+  );
+
   test('audio specs default to on and an explicit opt-out persists', () async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final storage = StorageService(prefs, Directory.systemTemp);
     expect(storage.loadShowPlayerAudioSpecs(), isTrue);
     await storage.saveShowPlayerAudioSpecs(false);
-    expect(StorageService(prefs, Directory.systemTemp).loadShowPlayerAudioSpecs(), isFalse);
+    expect(
+      StorageService(prefs, Directory.systemTemp).loadShowPlayerAudioSpecs(),
+      isFalse,
+    );
   });
 
   test('album color for the mini player defaults on and persists', () async {
@@ -41,7 +73,10 @@ void main() {
     final storage = StorageService(prefs, Directory.systemTemp);
     expect(storage.loadColorMiniPlayer(), isTrue);
     await storage.saveColorMiniPlayer(false);
-    expect(StorageService(prefs, Directory.systemTemp).loadColorMiniPlayer(), isFalse);
+    expect(
+      StorageService(prefs, Directory.systemTemp).loadColorMiniPlayer(),
+      isFalse,
+    );
   });
 
   for (final failFirstPlay in [false, true]) {
@@ -120,7 +155,9 @@ void main() {
           sessionChannel,
           (call) async => call.method == 'setActive' ? true : null,
         );
-        addTearDown(() => messenger.setMockMethodCallHandler(sessionChannel, null));
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(sessionChannel, null),
+        );
 
         final player = _LifecyclePlayer()
           ..stallAfterPreload = stalledVolume
@@ -131,17 +168,17 @@ void main() {
         );
         addTearDown(handler.disposeHandler);
         AudioTrack track(String id) => AudioTrack(
-              id: id,
-              filePath: '/music/$id.mp3',
-              title: id,
-              artist: 'Artist',
-              album: 'Album',
-              durationMs: 180000,
-              format: 'MP3',
-              fileSizeBytes: 1024,
-              folderPath: '/music',
-              dateAdded: DateTime.utc(2021),
-            );
+          id: id,
+          filePath: '/music/$id.mp3',
+          title: id,
+          artist: 'Artist',
+          album: 'Album',
+          durationMs: 180000,
+          format: 'MP3',
+          fileSizeBytes: 1024,
+          folderPath: '/music',
+          dateAdded: DateTime.utc(2021),
+        );
         const savedPosition = Duration(seconds: 12);
         await expectLater(
           handler.playTrackList(
@@ -152,7 +189,10 @@ void main() {
           ),
           throwsA(isA<TimeoutException>()),
         );
-        expect(handler.playbackState.value.processingState, AudioProcessingState.idle);
+        expect(
+          handler.playbackState.value.processingState,
+          AudioProcessingState.idle,
+        );
         expect(handler.isMutatingQueue, isFalse);
         expect(handler.currentTrack?.id, 'second');
 
@@ -208,23 +248,62 @@ void main() {
     return (controller: controller, handler: handler);
   }
 
-  testWidgets('Rewind month and year pickers show the selected history',
-      (tester) async {
+  test('device deletion removes only the confirmed file', () async {
+    final (:controller, :handler) = await setupQueue();
+    final initialization = controller.initialize();
+    await handler.loadStarted.future.timeout(const Duration(seconds: 5));
+    handler.finishLoad.complete();
+    await initialization;
+    final older = controller.allTracks.firstWhere(
+      (track) => track.id == 'older',
+    );
+    final active = controller.allTracks.firstWhere(
+      (track) => track.id == 'active',
+    );
+    await controller.toggleFavorite(older.id);
+    await controller.createPlaylist(
+      'Test',
+      initialTrackIds: [older.id, active.id],
+    );
+
+    final stale = await controller.deleteTrackFromDevice(
+      older.copyWith(filePath: active.filePath),
+    );
+    expect(stale.deleted, isFalse);
+    expect(File(older.filePath).existsSync(), isTrue);
+    expect(File(active.filePath).existsSync(), isTrue);
+
+    final result = await controller.deleteTrackFromDevice(older);
+    expect(result.error, isNull);
+    expect(result.deleted, isTrue);
+    expect(File(older.filePath).existsSync(), isFalse);
+    expect(File(active.filePath).existsSync(), isTrue);
+    expect(controller.allTracks.map((track) => track.id), [active.id]);
+    expect(controller.isFavorite(older.id), isFalse);
+    expect(controller.playlists.single.trackIds, [active.id]);
+    expect(handler.currentTracks.map((track) => track.id), [active.id]);
+  });
+
+  testWidgets('Rewind month and year pickers show the selected history', (
+    tester,
+  ) async {
     final currentYear = DateTime.now().year;
     final previousYear = currentYear - 1;
     final controller = (await tester.runAsync(() async {
-      final (:controller, :handler) = await setupQueue(history: [
-        PlayEvent(
-          trackId: 'active',
-          title: 'January song',
-          artist: 'Test Artist',
-          album: 'Test Album',
-          genre: 'Jazz',
-          durationMs: 180000,
-          listenedMs: 90000,
-          playedAt: DateTime(previousYear, 1, 8),
-        ),
-      ]);
+      final (:controller, :handler) = await setupQueue(
+        history: [
+          PlayEvent(
+            trackId: 'active',
+            title: 'January song',
+            artist: 'Test Artist',
+            album: 'Test Album',
+            genre: 'Jazz',
+            durationMs: 180000,
+            listenedMs: 90000,
+            playedAt: DateTime(previousYear, 1, 8),
+          ),
+        ],
+      );
       final initialization = controller.initialize();
       await handler.loadStarted.future.timeout(const Duration(seconds: 3));
       handler.finishLoad.complete();
@@ -232,13 +311,15 @@ void main() {
       return controller;
     }))!;
 
-    await tester.pumpWidget(ChangeNotifierProvider<MusicController>.value(
-      value: controller,
-      child: MaterialApp(
-        theme: buildKazuTheme(KazuPalette.amoledDark),
-        home: const ReplayScreen(),
+    await tester.pumpWidget(
+      ChangeNotifierProvider<MusicController>.value(
+        value: controller,
+        child: MaterialApp(
+          theme: buildKazuTheme(KazuPalette.amoledDark),
+          home: const ReplayScreen(),
+        ),
       ),
-    ));
+    );
     await tester.tap(find.text('$currentYear'));
     await tester.pumpAndSettle();
     expect(find.text('Choose year'), findsOneWidget);
@@ -248,9 +329,12 @@ void main() {
     await tester.tap(find.text(ReplayStats.monthName(DateTime.now().month)));
     await tester.pumpAndSettle();
     expect(find.text('Choose month'), findsOneWidget);
-    await tester.tap(find.descendant(
-      of: find.byType(BottomSheet), matching: find.text('January'),
-    ));
+    await tester.tap(
+      find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.text('January'),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.text('January $previousYear Rewind'), findsOneWidget);
 
@@ -261,43 +345,55 @@ void main() {
     expect(find.byTooltip('Backup & restore'), findsOneWidget);
   });
 
-  testWidgets('listening history shows saved plays newest first',
-      (tester) async {
+  testWidgets('listening history shows saved plays newest first', (
+    tester,
+  ) async {
     PlayEvent play(String id, String title, int day) => PlayEvent(
-          trackId: id,
-          title: title,
-          artist: 'Test Artist',
-          album: 'Test Album',
-          durationMs: 60000,
-          listenedMs: 30000,
-          playedAt: DateTime(2026, 12, day, 12),
-        );
+      trackId: id,
+      title: title,
+      artist: 'Test Artist',
+      album: 'Test Album',
+      durationMs: 60000,
+      listenedMs: 30000,
+      playedAt: DateTime(2026, 12, day, 12),
+    );
 
     final controller = (await tester.runAsync(() async {
-      final (:controller, :handler) = await setupQueue(history: [
-        play('missing', 'Removed song', 19),
-        play('active', 'Latest song', 20),
-      ]);
+      final (:controller, :handler) = await setupQueue(
+        history: [
+          play('missing', 'Removed song', 19),
+          play('active', 'Latest song', 20),
+        ],
+      );
       final initialization = controller.initialize();
       await handler.loadStarted.future.timeout(const Duration(seconds: 3));
       handler.finishLoad.complete();
       await initialization;
       return controller;
     }))!;
-    await tester.pumpWidget(ChangeNotifierProvider<MusicController>.value(
-      value: controller,
-      child: const MaterialApp(home: ListeningHistoryScreen()),
-    ));
+    await tester.pumpWidget(
+      ChangeNotifierProvider<MusicController>.value(
+        value: controller,
+        child: const MaterialApp(home: ListeningHistoryScreen()),
+      ),
+    );
     final latest = find.text('Latest song');
     final removed = find.text('Removed song');
-    expect(tester.getTopLeft(latest).dy, lessThan(tester.getTopLeft(removed).dy));
-    final removedTile = find.ancestor(of: removed, matching: find.byType(ListTile));
+    expect(
+      tester.getTopLeft(latest).dy,
+      lessThan(tester.getTopLeft(removed).dy),
+    );
+    final removedTile = find.ancestor(
+      of: removed,
+      matching: find.byType(ListTile),
+    );
     expect(tester.widget<ListTile>(removedTile).onTap, isNull);
     expect(find.text('Test Artist · Unavailable'), findsOneWidget);
   });
 
-  testWidgets('rapid track taps keep the latest choice during a slow switch',
-      (tester) async {
+  testWidgets('rapid track taps keep the latest choice during a slow switch', (
+    tester,
+  ) async {
     final setup = await tester.runAsync(() async {
       final setup = await setupQueue();
       final initialization = setup.controller.initialize();
@@ -330,127 +426,168 @@ void main() {
     await tester.pump(const Duration(milliseconds: 250));
   });
 
-  testWidgets('system Back handles selection and local navigation before leaving',
-      (tester) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(420, 850);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-    final controller = (await tester.runAsync(() async {
-      final (:controller, :handler) = await setupQueue();
-      final initialization = controller.initialize();
-      await handler.loadStarted.future.timeout(const Duration(seconds: 3));
-      handler.finishLoad.complete();
-      await initialization;
-      return controller;
-    }))!;
-    await tester.pumpWidget(ChangeNotifierProvider<MusicController>.value(
-      value: controller,
-      child: MaterialApp(
-        theme: buildKazuTheme(KazuPalette.amoledDark),
-        home: const HomeShell(),
-      ),
-    ));
+  testWidgets(
+    'system Back handles selection and local navigation before leaving',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(420, 850);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final controller = (await tester.runAsync(() async {
+        final (:controller, :handler) = await setupQueue();
+        final initialization = controller.initialize();
+        await handler.loadStarted.future.timeout(const Duration(seconds: 3));
+        handler.finishLoad.complete();
+        await initialization;
+        return controller;
+      }))!;
+      await tester.pumpWidget(
+        ChangeNotifierProvider<MusicController>.value(
+          value: controller,
+          child: MaterialApp(
+            theme: buildKazuTheme(KazuPalette.amoledDark),
+            home: const HomeShell(),
+          ),
+        ),
+      );
 
-    expect(find.text('KMusic'), findsOneWidget);
+      expect(find.text('KMusic'), findsOneWidget);
 
-    Future<void> systemBack() async {
-      await tester.binding.handlePopRoute();
+      Future<void> systemBack() async {
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+      }
+
+      Finder song(String title) => find.descendant(
+        of: find.byType(TrackTile),
+        matching: find.text(title),
+      );
+
+      await tester.tap(find.text('Library'));
       await tester.pumpAndSettle();
-    }
+      await tester.tap(find.byTooltip('Sort descending'));
+      await tester.pumpAndSettle();
+      expect(controller.sortAscending, isFalse);
+      expect(find.byTooltip('Sort ascending'), findsOneWidget);
+      await tester.tap(find.text('Title'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Custom'));
+      await tester.pumpAndSettle();
+      final reorderable = tester.widget<ReorderableListView>(
+        find.byType(ReorderableListView),
+      );
+      reorderable.onReorderItem!(0, 1);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(controller.filteredSortedTracks.map((track) => track.id), [
+        'active',
+        'older',
+      ]);
+      final prefs = await SharedPreferences.getInstance();
+      final savedOrder = StorageService(
+        prefs,
+        Directory.systemTemp,
+      ).loadCustomLibraryOrder('songs');
+      expect(savedOrder, ['active', 'older']);
+      await tester.longPress(song('older'));
+      await tester.pumpAndSettle();
+      await tester.tap(song('active'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 selected'), findsOneWidget);
+      await systemBack();
+      expect(find.text('2 selected'), findsNothing);
+      expect(find.text('Your Library'), findsOneWidget);
 
-    Finder song(String title) =>
-        find.descendant(of: find.byType(TrackTile), matching: find.text(title));
+      // Edit a different track from the currently selected playback item.
+      final olderTile = find.ancestor(
+        of: song('older'),
+        matching: find.byType(TrackTile),
+      );
+      await tester.tap(
+        find.descendant(
+          of: olderTile,
+          matching: find.byTooltip('Track options'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Edit lyrics'));
+      await tester.pumpAndSettle();
+      expect(find.text('Edit Lyrics'), findsOneWidget);
+      expect(find.text('older · Unknown Artist'), findsOneWidget);
+      expect(controller.currentTrack?.id, 'active');
+      expect(controller.isPlaying, isFalse);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Library'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Sort descending'));
-    await tester.pumpAndSettle();
-    expect(controller.sortAscending, isFalse);
-    expect(find.byTooltip('Sort ascending'), findsOneWidget);
-    await tester.longPress(song('older'));
-    await tester.pumpAndSettle();
-    await tester.tap(song('active'));
-    await tester.pumpAndSettle();
-    expect(find.text('2 selected'), findsOneWidget);
-    await systemBack();
-    expect(find.text('2 selected'), findsNothing);
-    expect(find.text('Your Library'), findsOneWidget);
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      unawaited(
+        navigator.push<void>(
+          MaterialPageRoute(
+            builder: (_) => CollectionDetailScreen(
+              title: 'Test folder',
+              subtitle: '2 tracks',
+              tracks: controller.allTracks,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.longPress(song('older'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 selected'), findsOneWidget);
+      await systemBack();
+      expect(find.byType(CollectionDetailScreen), findsOneWidget);
+      await systemBack();
+      expect(find.text('Your Library'), findsOneWidget);
 
-    // Edit a different track from the currently selected playback item.
-    final olderTile = find.ancestor(of: song('older'), matching: find.byType(TrackTile));
-    await tester.tap(find.descendant(of: olderTile, matching: find.byTooltip('Track options')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Edit lyrics'));
-    await tester.pumpAndSettle();
-    expect(find.text('Edit Lyrics'), findsOneWidget);
-    expect(find.text('older · Unknown Artist'), findsOneWidget);
-    expect(controller.currentTrack?.id, 'active');
-    expect(controller.isPlaying, isFalse);
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('Albums'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Sort ascending'));
+      await tester.pumpAndSettle();
+      expect(controller.collectionSortAscending('albums'), isTrue);
+      expect(find.byTooltip('Sort descending'), findsOneWidget);
+      await systemBack();
+      expect(song('older'), findsOneWidget);
+      await systemBack();
+      expect(find.text('Your Library'), findsNothing);
 
-    final navigator = tester.state<NavigatorState>(find.byType(Navigator));
-    unawaited(navigator.push<void>(MaterialPageRoute(
-      builder: (_) => CollectionDetailScreen(
-        title: 'Test folder',
-        subtitle: '2 tracks',
-        tracks: controller.allTracks,
-      ),
-    )));
-    await tester.pumpAndSettle();
-    await tester.longPress(song('older'));
-    await tester.pumpAndSettle();
-    expect(find.text('1 selected'), findsOneWidget);
-    await systemBack();
-    expect(find.byType(CollectionDetailScreen), findsOneWidget);
-    await systemBack();
-    expect(find.text('Your Library'), findsOneWidget);
+      await tester.tap(find.text('Search'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'older');
+      await tester.pumpAndSettle();
+      expect(song('older'), findsOneWidget);
+      expect(song('active'), findsNothing);
+      await tester.enterText(find.byType(TextField), 'active');
+      await tester.pumpAndSettle();
+      expect(song('active'), findsOneWidget);
+      expect(song('older'), findsNothing);
+      await systemBack();
+      expect(find.byTooltip('Back to browse'), findsNothing);
+      expect(find.byType(TextField), findsOneWidget);
+      await systemBack();
+      expect(find.byType(TextField), findsNothing);
 
-    await tester.tap(find.text('Albums'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Sort ascending'));
-    await tester.pumpAndSettle();
-    expect(controller.collectionSortAscending('albums'), isTrue);
-    expect(find.byTooltip('Sort descending'), findsOneWidget);
-    await systemBack();
-    expect(song('older'), findsOneWidget);
-    await systemBack();
-    expect(find.text('Your Library'), findsNothing);
-
-    await tester.tap(find.text('Search'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'older');
-    await tester.pumpAndSettle();
-    expect(song('older'), findsOneWidget);
-    expect(song('active'), findsNothing);
-    await tester.enterText(find.byType(TextField), 'active');
-    await tester.pumpAndSettle();
-    expect(song('active'), findsOneWidget);
-    expect(song('older'), findsNothing);
-    await systemBack();
-    expect(find.byTooltip('Back to browse'), findsNothing);
-    expect(find.byType(TextField), findsOneWidget);
-    await systemBack();
-    expect(find.byType(TextField), findsNothing);
-
-    await controller.setShowPlayerAudioSpecs(true);
-    unawaited(navigator.push<void>(NowPlayingScreen.route()));
-    await tester.pumpAndSettle();
-    final audioSpecs = find.text(controller.currentTrack!.formattedSpecLine);
-    expect(audioSpecs, findsOneWidget);
-    expect(tester.getTopLeft(audioSpecs).dy,
-        greaterThan(tester.getBottomRight(find.byType(Slider)).dy));
-    await tester.tap(find.text('Lyrics'));
-    await tester.pumpAndSettle();
-    expect(find.text('LYRICS'), findsOneWidget);
-    expect(audioSpecs, findsNothing);
-    await systemBack();
-    expect(find.text('LYRICS'), findsNothing);
-    expect(find.byTooltip('Close player'), findsOneWidget);
-    await systemBack();
-    expect(find.byTooltip('Close player'), findsNothing);
-  });
+      await controller.setShowPlayerAudioSpecs(true);
+      unawaited(navigator.push<void>(NowPlayingScreen.route()));
+      await tester.pumpAndSettle();
+      final audioSpecs = find.text(controller.currentTrack!.formattedSpecLine);
+      expect(audioSpecs, findsOneWidget);
+      expect(
+        tester.getTopLeft(audioSpecs).dy,
+        greaterThan(tester.getBottomRight(find.byType(Slider)).dy),
+      );
+      await tester.tap(find.text('Lyrics'));
+      await tester.pumpAndSettle();
+      expect(find.text('LYRICS'), findsOneWidget);
+      expect(audioSpecs, findsNothing);
+      await systemBack();
+      expect(find.text('LYRICS'), findsNothing);
+      expect(find.byTooltip('Close player'), findsOneWidget);
+      await systemBack();
+      expect(find.byTooltip('Close player'), findsNothing);
+    },
+  );
 
   test('Play waits for startup restore and resumes the saved queue', () async {
     final (:controller, :handler) = await setupQueue();
@@ -472,34 +609,39 @@ void main() {
     expect(handler.initialPosition, const Duration(seconds: 12));
   });
 
-  test('manual artist split keeps same-name tracks and metadata separate', () async {
-    final (:controller, :handler) = await setupQueue();
-    final initialization = controller.initialize();
-    await handler.loadStarted.future.timeout(const Duration(seconds: 3));
-    handler.finishLoad.complete();
-    await initialization;
+  test(
+    'manual artist split keeps same-name tracks and metadata separate',
+    () async {
+      final (:controller, :handler) = await setupQueue();
+      final initialization = controller.initialize();
+      await handler.loadStarted.future.timeout(const Duration(seconds: 3));
+      handler.finishLoad.complete();
+      await initialization;
 
-    final source = controller.artists.single;
-    final newId = await controller.assignArtistIdentity(
-      source: source,
-      trackIds: {'active'},
-    );
-    expect(newId, isNotNull);
-    expect(controller.artists.map((artist) => artist.name),
-        [source.name, source.name]);
-    expect(controller.uniqueArtistNamed(source.name), isNull);
-    expect(controller.artistById(source.id)!.tracks.single.id, 'older');
-    final separated = controller.artistById(newId!)!;
-    expect(separated.tracks.single.id, 'active');
-    await controller.updateArtistMetadata(
-      artistId: separated.id,
-      oldArtist: separated.name,
-      newArtist: separated.name,
-      newGenre: 'Jazz',
-    );
-    expect(controller.artistById(separated.id)!.genres, ['Jazz']);
-    expect(controller.artistById(source.id)!.genres, isEmpty);
-  });
+      final source = controller.artists.single;
+      final newId = await controller.assignArtistIdentity(
+        source: source,
+        trackIds: {'active'},
+      );
+      expect(newId, isNotNull);
+      expect(controller.artists.map((artist) => artist.name), [
+        source.name,
+        source.name,
+      ]);
+      expect(controller.uniqueArtistNamed(source.name), isNull);
+      expect(controller.artistById(source.id)!.tracks.single.id, 'older');
+      final separated = controller.artistById(newId!)!;
+      expect(separated.tracks.single.id, 'active');
+      await controller.updateArtistMetadata(
+        artistId: separated.id,
+        oldArtist: separated.name,
+        newArtist: separated.name,
+        newGenre: 'Jazz',
+      );
+      expect(controller.artistById(separated.id)!.genres, ['Jazz']);
+      expect(controller.artistById(source.id)!.genres, isEmpty);
+    },
+  );
 
   test('Play retries a failed pre-load with the full saved queue', () async {
     final (:controller, :handler) = await setupQueue();
@@ -560,11 +702,11 @@ class _LifecyclePlayer extends Fake implements AudioPlayer {
 
   @override
   Stream<ProcessingState> get processingStateStream => Stream.multi((events) {
-        events.add(processingState);
-        if (!bufferAfterPreload || processingState != ProcessingState.buffering) {
-          events.close();
-        }
-      });
+    events.add(processingState);
+    if (!bufferAfterPreload || processingState != ProcessingState.buffering) {
+      events.close();
+    }
+  });
 
   @override
   Stream<Duration> get positionStream => Stream.value(position);
@@ -620,13 +762,38 @@ class _LifecyclePlayer extends Fake implements AudioPlayer {
   Future<void> dispose() async {}
 }
 
+class _RecordingFolderScanner extends LibraryScanner {
+  _RecordingFolderScanner(super.storage);
+
+  int defaultLookups = 0;
+  List<String>? scanned;
+
+  @override
+  Future<bool> ensureAudioPermission() async => true;
+
+  @override
+  Future<List<String>> existingDefaultDirectories() async {
+    defaultLookups++;
+    return ['default-music'];
+  }
+
+  @override
+  Future<List<AudioTrack>> scanDirectories(List<String> directoryPaths) async {
+    scanned = List.of(directoryPaths);
+    return [];
+  }
+}
+
 class _LocalMusicController extends MusicController {
-  _LocalMusicController(StorageService storage, KazuAudioHandler handler)
-    : super(
-        storage: storage,
-        scanner: LibraryScanner(storage),
-        audioHandler: handler,
-      );
+  _LocalMusicController(
+    StorageService storage,
+    KazuAudioHandler handler, {
+    LibraryScanner? scanner,
+  }) : super(
+         storage: storage,
+         scanner: scanner ?? LibraryScanner(storage),
+         audioHandler: handler,
+       );
 
   @override
   Future<void> autoScanCatalog({bool forceRefresh = false}) async {}
@@ -708,8 +875,17 @@ class _RestoringAudioHandler extends BaseAudioHandler
   }) async {}
 
   @override
+  Future<void> removeQueueItemAt(int index) async {
+    final removed = currentTracks[index];
+    currentTracks = [...currentTracks]..removeAt(index);
+    if (currentTrack == removed) currentTrack = currentTracks.firstOrNull;
+  }
+
+  @override
   void updateTracksMetadata(Map<String, AudioTrack> updatedById) {
-    currentTracks = currentTracks.map((track) => updatedById[track.id] ?? track).toList();
+    currentTracks = currentTracks
+        .map((track) => updatedById[track.id] ?? track)
+        .toList();
     currentTrack = updatedById[currentTrack?.id] ?? currentTrack;
   }
 

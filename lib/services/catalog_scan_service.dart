@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
+import '../models/release_type.dart';
 import 'storage_service.dart';
 
 class AlbumScanResult {
@@ -11,6 +12,7 @@ class AlbumScanResult {
     required this.releaseType,
     required this.source,
     required this.scannedAt,
+    this.releaseTypeScanVersion = 0,
     this.genre,
     this.trackCount,
     this.releaseDate,
@@ -20,9 +22,12 @@ class AlbumScanResult {
     this.animatedArtworkChecked = false,
     this.animatedArtworkVersion = 0,
     this.animatedArtworkQuality = StorageService.defaultAnimatedArtworkQuality,
+    this.animatedArtworkTall = false,
+    this.animatedArtworkDisabled = false,
   });
 
   final String releaseType;
+  final int releaseTypeScanVersion;
   final String? genre;
   final int? trackCount;
   final DateTime? releaseDate;
@@ -34,9 +39,12 @@ class AlbumScanResult {
   final bool animatedArtworkChecked;
   final int animatedArtworkVersion;
   final int animatedArtworkQuality;
+  final bool animatedArtworkTall;
+  final bool animatedArtworkDisabled;
 
   AlbumScanResult copyWith({
     String? releaseType,
+    int? releaseTypeScanVersion,
     String? genre,
     int? trackCount,
     DateTime? releaseDate,
@@ -50,9 +58,13 @@ class AlbumScanResult {
     bool? animatedArtworkChecked,
     int? animatedArtworkVersion,
     int? animatedArtworkQuality,
+    bool? animatedArtworkTall,
+    bool? animatedArtworkDisabled,
   }) {
     return AlbumScanResult(
       releaseType: releaseType ?? this.releaseType,
+      releaseTypeScanVersion:
+          releaseTypeScanVersion ?? this.releaseTypeScanVersion,
       genre: genre ?? this.genre,
       trackCount: trackCount ?? this.trackCount,
       releaseDate: releaseDate ?? this.releaseDate,
@@ -71,12 +83,16 @@ class AlbumScanResult {
           animatedArtworkVersion ?? this.animatedArtworkVersion,
       animatedArtworkQuality:
           animatedArtworkQuality ?? this.animatedArtworkQuality,
+      animatedArtworkTall: animatedArtworkTall ?? this.animatedArtworkTall,
+      animatedArtworkDisabled:
+          animatedArtworkDisabled ?? this.animatedArtworkDisabled,
     );
   }
 
   Map<String, dynamic> toJson() {
     return {
       'releaseType': releaseType,
+      'releaseTypeScanVersion': releaseTypeScanVersion,
       'genre': genre,
       'trackCount': trackCount,
       'releaseDate': releaseDate?.toIso8601String(),
@@ -88,27 +104,35 @@ class AlbumScanResult {
       'animatedArtworkChecked': animatedArtworkChecked,
       'animatedArtworkVersion': animatedArtworkVersion,
       'animatedArtworkQuality': animatedArtworkQuality,
+      'animatedArtworkTall': animatedArtworkTall,
+      'animatedArtworkDisabled': animatedArtworkDisabled,
     };
   }
 
   factory AlbumScanResult.fromJson(Map<String, dynamic> json) {
     return AlbumScanResult(
       releaseType: json['releaseType'] as String? ?? 'Album',
+      releaseTypeScanVersion: json['releaseTypeScanVersion'] as int? ?? 0,
       genre: json['genre'] as String?,
       trackCount: json['trackCount'] as int?,
       releaseDate: json['releaseDate'] != null
           ? DateTime.tryParse(json['releaseDate'].toString())
           : null,
       source: json['source'] as String? ?? 'cache',
-      scannedAt: DateTime.tryParse(json['scannedAt'] as String? ?? '') ??
+      scannedAt:
+          DateTime.tryParse(json['scannedAt'] as String? ?? '') ??
           DateTime.now(),
       collectionViewUrl: json['collectionViewUrl'] as String?,
       animatedArtworkPath: json['animatedArtworkPath'] as String?,
       animatedArtworkStreamUrl: json['animatedArtworkStreamUrl'] as String?,
       animatedArtworkChecked: json['animatedArtworkChecked'] as bool? ?? false,
       animatedArtworkVersion: json['animatedArtworkVersion'] as int? ?? 0,
-      animatedArtworkQuality: json['animatedArtworkQuality'] as int? ??
+      animatedArtworkQuality:
+          json['animatedArtworkQuality'] as int? ??
           StorageService.defaultAnimatedArtworkQuality,
+      animatedArtworkTall: json['animatedArtworkTall'] as bool? ?? false,
+      animatedArtworkDisabled:
+          json['animatedArtworkDisabled'] as bool? ?? false,
     );
   }
 }
@@ -143,7 +167,8 @@ class ArtistGenreResult {
     return ArtistGenreResult(
       genres: raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(),
       source: json['source'] as String? ?? 'cache',
-      scannedAt: DateTime.tryParse(json['scannedAt'] as String? ?? '') ??
+      scannedAt:
+          DateTime.tryParse(json['scannedAt'] as String? ?? '') ??
           DateTime.now(),
       imagePath: json['imagePath'] as String?,
       imageSource: json['imageSource'] as String?,
@@ -156,7 +181,7 @@ class ArtistGenreResult {
 /// fallback with persistent disk caching.
 class CatalogScanService {
   CatalogScanService(this._storage, {http.Client? client})
-      : _client = client ?? http.Client();
+    : _client = client ?? http.Client();
 
   final StorageService _storage;
   final http.Client _client;
@@ -165,12 +190,60 @@ class CatalogScanService {
   final Map<String, ArtistGenreResult> _artistCache = {};
   bool _cacheLoaded = false;
 
-  static const int currentAnimatedArtworkVersion = 5;
+  static const int currentReleaseTypeScanVersion = 1;
+  static const int currentAnimatedArtworkVersion = 7;
 
   static final RegExp _deluxeEditionPattern = RegExp(
     r'\b(?:deluxe|super[\s-]+deluxe|expanded|special[\s-]+edition|collector(?:\x27s)?[\s-]+edition|complete[\s-]+edition|platinum[\s-]+edition|anniversary[\s-]+edition|bonus[\s-]+track(?:s)?)\b',
     caseSensitive: false,
   );
+
+  static final List<RegExp> _variantPatterns = [
+    RegExp(r"taylor(?:'|\u2019)?s\s+version", caseSensitive: false),
+    RegExp(r'\blive\b', caseSensitive: false),
+    RegExp(r'\bacoustic\b', caseSensitive: false),
+    RegExp(r'\binstrumental\b', caseSensitive: false),
+    RegExp(r'\bkaraoke\b', caseSensitive: false),
+    RegExp(r'\bremix(?:es|ed)?\b', caseSensitive: false),
+    RegExp(r'\bsoundtrack\b|\bost\b', caseSensitive: false),
+  ];
+
+  /// Returns `true` when one title/URL denotes a distinct recording variant
+  /// (e.g. Taylor's Version, Live, Acoustic, Instrumental, Remix) and the
+  /// other does not.
+  static bool hasVariantMismatch(String a, String b) {
+    final normA = a.replaceAll('-', ' ').replaceAll('_', ' ');
+    final normB = b.replaceAll('-', ' ').replaceAll('_', ' ');
+    for (final pattern in _variantPatterns) {
+      if (pattern.hasMatch(normA) != pattern.hasMatch(normB)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Strict artist matching: compares normalized full names and split collab
+  /// tokens so two different artists sharing an album name never collide.
+  static bool artistsMatchStrict(String candidateArtist, String targetArtist) {
+    final normTarget = _normalizeTitle(targetArtist);
+    if (normTarget.isEmpty || normTarget == 'unknown artist') return true;
+    final normCandidate = _normalizeTitle(candidateArtist);
+    if (normCandidate.isEmpty) return false;
+    if (normCandidate == normTarget) return true;
+    if (normCandidate == 'various artists' && normTarget == 'various artists') {
+      return true;
+    }
+    final targetTokens = allArtistSearchCandidates(
+      targetArtist,
+    ).map(_normalizeTitle).where((t) => t.isNotEmpty).toSet();
+    final candidateTokens = allArtistSearchCandidates(
+      candidateArtist,
+    ).map(_normalizeTitle).where((t) => t.isNotEmpty).toSet();
+    if (targetTokens.intersection(candidateTokens).isNotEmpty) {
+      return true;
+    }
+    return false;
+  }
 
   /// Returns `true` when an album title or URL slug identifies a Deluxe /
   /// Expanded / Special / Anniversary / Bonus-track edition.
@@ -228,10 +301,13 @@ class CatalogScanService {
   static bool needsAnimatedArtworkRefresh(
     AlbumScanResult? cached, {
     int quality = StorageService.defaultAnimatedArtworkQuality,
+    bool tall = false,
   }) {
     if (cached == null) return true;
+    if (cached.animatedArtworkDisabled) return false;
     if (!cached.animatedArtworkChecked) return true;
     if (cached.animatedArtworkQuality != quality) return true;
+    if (cached.animatedArtworkTall != tall) return true;
     if (cached.animatedArtworkVersion < currentAnimatedArtworkVersion) {
       return true;
     }
@@ -268,7 +344,8 @@ class CatalogScanService {
             Map<String, dynamic>.from(entry.value as Map),
           );
           // Retry misses cached by the rolled-back artwork scanner.
-          final wasSkipped = result.animatedArtworkVersion > currentAnimatedArtworkVersion &&
+          final wasSkipped =
+              result.animatedArtworkVersion > currentAnimatedArtworkVersion &&
               (result.animatedArtworkPath?.isNotEmpty != true) &&
               (result.animatedArtworkStreamUrl?.isNotEmpty != true);
           _albumCache[entry.key.toString()] = wasSkipped
@@ -310,9 +387,14 @@ class CatalogScanService {
     Iterable<String> candidateArtists = const [],
   }) {
     final direct = getCachedAlbum(album, artist);
+    if (direct != null && direct.animatedArtworkDisabled) {
+      return direct;
+    }
     final quality = _storage.loadAnimatedArtworkQuality();
+    final tall = _storage.loadTallArtwork();
     if (direct != null &&
         direct.animatedArtworkQuality == quality &&
+        direct.animatedArtworkTall == tall &&
         direct.animatedArtworkVersion >= currentAnimatedArtworkVersion &&
         ((direct.animatedArtworkPath != null &&
                 direct.animatedArtworkPath!.isNotEmpty) ||
@@ -328,23 +410,25 @@ class CatalogScanService {
       ...allArtistSearchCandidates(artist).map(normalizeKey),
       for (final candidate in candidateArtists)
         ...allArtistSearchCandidates(candidate).map(normalizeKey),
-    };
+    }..removeWhere((e) => e.isEmpty || e == 'unknown artist');
 
     for (final entry in _albumCache.entries) {
       if (!entry.key.startsWith(prefix)) continue;
       final res = entry.value;
       if (res.animatedArtworkQuality != quality) continue;
+      if (res.animatedArtworkTall != tall) continue;
       if (res.animatedArtworkVersion < currentAnimatedArtworkVersion) continue;
-      final hasMotion = (res.animatedArtworkPath != null &&
+      final hasMotion =
+          (res.animatedArtworkPath != null &&
               res.animatedArtworkPath!.isNotEmpty) ||
           (res.animatedArtworkStreamUrl != null &&
               res.animatedArtworkStreamUrl!.isNotEmpty);
       if (!hasMotion) continue;
       final cachedArtist = entry.key.substring(prefix.length);
-      if (artistSet.any((candidate) =>
-          cachedArtist == candidate ||
-          cachedArtist.contains(candidate) ||
-          candidate.contains(cachedArtist))) {
+      final cachedTokens = allArtistSearchCandidates(
+        cachedArtist,
+      ).map(normalizeKey).where((e) => e.isNotEmpty).toSet();
+      if (cachedTokens.intersection(artistSet).isNotEmpty) {
         return res;
       }
     }
@@ -380,8 +464,9 @@ class CatalogScanService {
       return _albumCache[key];
     }
 
-    final queryArtist =
-        cleanArtist.toLowerCase() == 'unknown artist' ? '' : cleanArtist;
+    final queryArtist = cleanArtist.toLowerCase() == 'unknown artist'
+        ? ''
+        : cleanArtist;
     final itunes = await _lookupItunesCatalog(
       cleanAlbum: cleanAlbum,
       queryArtist: queryArtist,
@@ -389,6 +474,7 @@ class CatalogScanService {
       sampleTrackTitle: sampleTrackTitle,
     );
     var result = itunes.result;
+    var checkedReleaseType = false;
 
     // 2. Cross-check / Fallback: MusicBrainz Release-Group API.
     // iTunes frequently returns a reissue, remaster, or digital licensing date
@@ -417,12 +503,16 @@ class CatalogScanService {
             album: cleanAlbum,
             artist: queryArtist,
           );
+          checkedReleaseType = true;
           if (result == null) {
             result = mb;
-          } else if (mb?.releaseDate != null) {
-            final mbDate = mb!.releaseDate!;
+          } else if (mb != null) {
+            if (specialReleaseTypes.containsValue(mb.releaseType)) {
+              result = result.copyWith(releaseType: mb.releaseType);
+            }
+            final mbDate = mb.releaseDate;
             final itDate = result.releaseDate;
-            if (itDate == null || mbDate.isBefore(itDate)) {
+            if (mbDate != null && (itDate == null || mbDate.isBefore(itDate))) {
               result = result.copyWith(releaseDate: mbDate);
             }
           }
@@ -435,6 +525,14 @@ class CatalogScanService {
     if (result != null) {
       final prev = _albumCache[key];
       final merged = result.copyWith(
+        releaseType:
+            !checkedReleaseType &&
+                specialReleaseTypes.containsValue(prev?.releaseType)
+            ? prev!.releaseType
+            : result.releaseType,
+        releaseTypeScanVersion: checkedReleaseType
+            ? currentReleaseTypeScanVersion
+            : prev?.releaseTypeScanVersion,
         releaseDate: result.releaseDate ?? prev?.releaseDate,
         collectionViewUrl: result.collectionViewUrl ?? prev?.collectionViewUrl,
         animatedArtworkPath: prev?.animatedArtworkPath,
@@ -456,15 +554,16 @@ class CatalogScanService {
   }
 
   Future<
-      ({
-        AlbumScanResult? result,
-        List<String> collectionUrls,
-        bool contacted,
-      })> _lookupItunesCatalog({
+    ({AlbumScanResult? result, List<String> collectionUrls, bool contacted})
+  >
+  _lookupItunesCatalog({
     required String cleanAlbum,
     required String queryArtist,
     required String cleanArtist,
     String? sampleTrackTitle,
+    int? releaseYear,
+    String? releaseType,
+    int? trackCount,
   }) async {
     final artistCandidates = allArtistSearchCandidates(
       queryArtist.isNotEmpty ? queryArtist : cleanArtist,
@@ -497,9 +596,10 @@ class CatalogScanService {
     for (final artistTerm in artistCandidates.take(3)) {
       for (final albumTerm in albumTerms) {
         try {
-          final term = [artistTerm, albumTerm]
-              .where((s) => s.isNotEmpty)
-              .join(' ');
+          final term = [
+            artistTerm,
+            albumTerm,
+          ].where((s) => s.isNotEmpty).join(' ');
           final uri = Uri.https('itunes.apple.com', '/search', {
             'term': term,
             'entity': 'album',
@@ -514,6 +614,9 @@ class CatalogScanService {
               res.body,
               album: cleanAlbum,
               artist: artistTerm,
+              releaseYear: releaseYear,
+              releaseType: releaseType,
+              trackCount: trackCount,
             );
             for (final u in candidateUrls) {
               addUrl(u);
@@ -533,9 +636,10 @@ class CatalogScanService {
     if (trackTitle.isNotEmpty && (bestResult == null || urlList.isEmpty)) {
       for (final artistTerm in artistCandidates.take(3)) {
         try {
-          final term = [artistTerm, trackTitle]
-              .where((s) => s.isNotEmpty)
-              .join(' ');
+          final term = [
+            artistTerm,
+            trackTitle,
+          ].where((s) => s.isNotEmpty).join(' ');
           final uri = Uri.https('itunes.apple.com', '/search', {
             'term': term,
             'entity': 'song',
@@ -562,23 +666,18 @@ class CatalogScanService {
       }
     }
 
-    if (bestResult != null) {
+    if (bestResult != null && urlList.isEmpty) {
       addUrl(bestResult.collectionViewUrl);
     }
 
-    return (
-      result: bestResult,
-      collectionUrls: urlList,
-      contacted: contacted,
-    );
+    return (result: bestResult, collectionUrls: urlList, contacted: contacted);
   }
 
   Future<void> clearAlbumAnimatedArtwork(String album, String artist) async {
     await loadCache();
     final key = albumKey(album, artist);
     final existing = _albumCache[key];
-    if (existing == null) return;
-    final oldPath = existing.animatedArtworkPath;
+    final oldPath = existing?.animatedArtworkPath;
     if (oldPath != null && oldPath.isNotEmpty) {
       try {
         final f = File(oldPath);
@@ -594,12 +693,37 @@ class CatalogScanService {
         }
       } catch (_) {}
     }
-    _albumCache[key] = existing.copyWith(
+    // Remove all cached square/tall quality bundles for this album on disk
+    // so switching layouts or quality cannot revive removed artwork.
+    try {
+      final dir = await _storage.canvasCacheDir;
+      final prefix = 'am_${_hashKey(key)}_';
+      if (await dir.exists()) {
+        await for (final entity in dir.list()) {
+          if (entity is File && p.basename(entity.path).startsWith(prefix)) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+
+    final base =
+        existing ??
+        AlbumScanResult(
+          releaseType: 'Album',
+          source: 'user',
+          scannedAt: DateTime.now(),
+        );
+    _albumCache[key] = base.copyWith(
       clearAnimatedArtworkPath: true,
       clearAnimatedArtworkStreamUrl: true,
       animatedArtworkChecked: true,
+      animatedArtworkDisabled: true,
       animatedArtworkVersion: currentAnimatedArtworkVersion,
       animatedArtworkQuality: _storage.loadAnimatedArtworkQuality(),
+      animatedArtworkTall: _storage.loadTallArtwork(),
     );
     await _saveCache();
   }
@@ -610,7 +734,11 @@ class CatalogScanService {
     required String album,
     required String artist,
     String? sampleTrackTitle,
+    int? releaseYear,
+    String? releaseType,
+    int? trackCount,
     bool forceRefresh = false,
+    bool allowDisabled = false,
   }) async {
     await loadCache();
 
@@ -622,20 +750,53 @@ class CatalogScanService {
 
     final key = albumKey(cleanAlbum, cleanArtist);
     final quality = _storage.loadAnimatedArtworkQuality();
+    final preferTall = _storage.loadTallArtwork();
     final cached = _albumCache[key];
+    if (cached != null && cached.animatedArtworkDisabled && !allowDisabled) {
+      return null;
+    }
     final existingPath = cached?.animatedArtworkPath;
-    final hasValidLocal = existingPath != null &&
+    final hasValidLocal =
+        existingPath != null &&
         existingPath.isNotEmpty &&
         File(existingPath).existsSync() &&
-        !needsAnimatedArtworkRefresh(cached, quality: quality);
+        !needsAnimatedArtworkRefresh(
+          cached,
+          quality: quality,
+          tall: preferTall,
+        );
 
     if (!forceRefresh) {
       if (hasValidLocal) return existingPath;
       if (cached != null &&
           cached.animatedArtworkChecked &&
           cached.animatedArtworkQuality == quality &&
+          cached.animatedArtworkTall == preferTall &&
           cached.animatedArtworkVersion >= currentAnimatedArtworkVersion) {
         return cached.animatedArtworkStreamUrl;
+      }
+    }
+
+    // Fast path: if the user previously downloaded this exact (quality, tall)
+    // bundle on disk, reuse it immediately when toggling Square <-> Tall.
+    if (cached != null &&
+        cached.animatedArtworkVersion >= currentAnimatedArtworkVersion) {
+      final dir = await _storage.canvasCacheDir;
+      final suffix = preferTall ? '_tall' : '';
+      final stem = 'am_${_hashKey(key)}_$quality$suffix';
+      final localM3u8 = File(p.join(dir.path, '$stem.m3u8'));
+      final localMp4 = File(p.join(dir.path, '$stem.mp4'));
+      if (localM3u8.existsSync() && localMp4.existsSync()) {
+        _albumCache[key] = cached.copyWith(
+          animatedArtworkPath: localM3u8.path,
+          animatedArtworkChecked: true,
+          animatedArtworkDisabled: false,
+          animatedArtworkVersion: currentAnimatedArtworkVersion,
+          animatedArtworkQuality: quality,
+          animatedArtworkTall: preferTall,
+        );
+        await _saveCache();
+        return localM3u8.path;
       }
     }
 
@@ -644,8 +805,15 @@ class CatalogScanService {
       queryArtist: cleanArtist,
       cleanArtist: cleanArtist,
       sampleTrackTitle: sampleTrackTitle,
+      releaseYear: releaseYear,
+      releaseType: releaseType,
+      trackCount: trackCount,
     );
-    final cachedUrl = cached?.collectionViewUrl;
+    final cachedUrl =
+        (cached != null &&
+            cached.animatedArtworkVersion >= currentAnimatedArtworkVersion)
+        ? cached.collectionViewUrl
+        : null;
     final candidateUrls = <String>{
       if (cachedUrl != null && cachedUrl.isNotEmpty) cachedUrl,
       ...itunes.collectionUrls,
@@ -665,10 +833,18 @@ class CatalogScanService {
         if (pageRes.statusCode != 200) continue;
         pageFetched = true;
 
-        final masterUrls = extractAppleMusicMotionPlaylistUrls(pageRes.body);
+        final masterUrls = extractAppleMusicMotionPlaylistUrls(
+          pageRes.body,
+          preferTall: preferTall,
+        );
         if (masterUrls.isEmpty) continue;
 
-        for (final masterUrl in masterUrls.take(4)) {
+        String? fallbackStreamUrl;
+        String? fallbackVariantBody;
+        Uri? fallbackVariantUri;
+        String? fallbackPageUrl;
+
+        for (final masterUrl in masterUrls.take(6)) {
           final masterUri = Uri.tryParse(masterUrl);
           if (masterUri == null) continue;
           final masterRes = await _client
@@ -676,13 +852,14 @@ class CatalogScanService {
               .timeout(_timeout);
           if (masterRes.statusCode != 200) continue;
 
-          final rankedVariants = rankMotionVariantUrls(
+          final rankedVariants = rankMotionVariantEntries(
             masterRes.body,
             baseUri: masterUri,
             quality: quality,
+            preferTall: preferTall,
           );
-          for (final variantUrl in rankedVariants.take(4)) {
-            final variantUri = Uri.tryParse(variantUrl);
+          for (final entry in rankedVariants.take(4)) {
+            final variantUri = Uri.tryParse(entry.url);
             if (variantUri == null) continue;
 
             final variantRes = await _client
@@ -696,7 +873,18 @@ class CatalogScanService {
               continue;
             }
 
-            streamVariantUrl = variantUrl;
+            // When tall cover is requested, keep checking remaining master
+            // playlists until we find a genuine portrait (3:4) stream, saving
+            // the first valid square stream only as a fallback.
+            if (preferTall && !entry.isPortrait) {
+              fallbackStreamUrl ??= entry.url;
+              fallbackVariantBody ??= variantRes.body;
+              fallbackVariantUri ??= variantUri;
+              fallbackPageUrl ??= pageUrl;
+              break;
+            }
+
+            streamVariantUrl = entry.url;
             matchedCollectionUrl = pageUrl;
 
             final mp4Uri = extractMp4AssetFromVariantM3u8(
@@ -710,6 +898,7 @@ class CatalogScanService {
                 cleanAlbum,
                 cleanArtist,
                 quality,
+                preferTall: preferTall,
               );
               if (downloaded != null) {
                 savedMotionPath = downloaded;
@@ -719,6 +908,30 @@ class CatalogScanService {
           }
           if (streamVariantUrl != null) break;
         }
+        if (streamVariantUrl == null &&
+            fallbackStreamUrl != null &&
+            fallbackVariantBody != null &&
+            fallbackVariantUri != null) {
+          streamVariantUrl = fallbackStreamUrl;
+          matchedCollectionUrl = fallbackPageUrl;
+          final mp4Uri = extractMp4AssetFromVariantM3u8(
+            fallbackVariantBody,
+            fallbackVariantUri,
+          );
+          if (mp4Uri != null) {
+            final downloaded = await _downloadAnimatedMotionBundle(
+              mp4Uri,
+              fallbackVariantBody,
+              cleanAlbum,
+              cleanArtist,
+              quality,
+              preferTall: preferTall,
+            );
+            if (downloaded != null) {
+              savedMotionPath = downloaded;
+            }
+          }
+        }
         if (streamVariantUrl != null) break;
       } catch (_) {
         // Continue checking other editions if one page fails or times out.
@@ -727,9 +940,13 @@ class CatalogScanService {
 
     final checkedSuccessfully =
         pageFetched || (itunes.contacted && candidateUrls.isEmpty);
-    if (_storage.loadAnimatedArtworkQuality() != quality) return null;
+    if (_storage.loadAnimatedArtworkQuality() != quality ||
+        _storage.loadTallArtwork() != preferTall) {
+      return null;
+    }
     final resolvedMotion = savedMotionPath ?? streamVariantUrl;
-    final base = _albumCache[key] ??
+    final base =
+        _albumCache[key] ??
         cached ??
         itunes.result ??
         AlbumScanResult(
@@ -744,9 +961,12 @@ class CatalogScanService {
       animatedArtworkStreamUrl: streamVariantUrl,
       clearAnimatedArtworkStreamUrl: streamVariantUrl == null,
       animatedArtworkChecked: checkedSuccessfully,
-      animatedArtworkVersion:
-          checkedSuccessfully ? currentAnimatedArtworkVersion : base.animatedArtworkVersion,
+      animatedArtworkDisabled: false,
+      animatedArtworkVersion: checkedSuccessfully
+          ? currentAnimatedArtworkVersion
+          : base.animatedArtworkVersion,
       animatedArtworkQuality: quality,
+      animatedArtworkTall: preferTall,
     );
     await _saveCache();
     return resolvedMotion;
@@ -760,8 +980,9 @@ class CatalogScanService {
     String variantM3u8,
     String album,
     String artist,
-    int quality,
-  ) async {
+    int quality, {
+    bool preferTall = false,
+  }) async {
     try {
       final res = await _client
           .get(mp4Uri, headers: const {'User-Agent': _browserAgent})
@@ -773,7 +994,8 @@ class CatalogScanService {
         return null;
       }
       final dir = await _storage.canvasCacheDir;
-      final stem = 'am_${_hashKey(albumKey(album, artist))}_$quality';
+      final suffix = preferTall ? '_tall' : '';
+      final stem = 'am_${_hashKey(albumKey(album, artist))}_$quality$suffix';
       final mp4Name = '$stem.mp4';
       final mp4File = File(p.join(dir.path, mp4Name));
       await mp4File.writeAsBytes(bytes, flush: true);
@@ -784,10 +1006,96 @@ class CatalogScanService {
       );
       final m3u8File = File(p.join(dir.path, '$stem.m3u8'));
       await m3u8File.writeAsString(rewrittenM3u8, flush: true);
+
+      // Keep only one cached video bundle per album (remove older quality /
+      // opposite orientation duplicates for this album).
+      final albumPrefix = 'am_${_hashKey(albumKey(album, artist))}_';
+      try {
+        await for (final entity in dir.list()) {
+          if (entity is File) {
+            final name = p.basename(entity.path);
+            if (name.startsWith(albumPrefix) &&
+                name != mp4Name &&
+                name != '$stem.m3u8') {
+              try {
+                await entity.delete();
+              } catch (_) {}
+            }
+          }
+        }
+      } catch (_) {}
+
       return m3u8File.path;
     } catch (_) {
       return null;
     }
+  }
+
+  /// Removes cached `am_*` video bundles that do not match the currently
+  /// active [quality] and [tall] layout so switching layouts/quality does not
+  /// accumulate hundreds of megabytes of duplicate videos.
+  Future<int> pruneUnusedAnimatedArtworkBundles({
+    required int quality,
+    required bool tall,
+  }) async {
+    var freedBytes = 0;
+    try {
+      final dir = await _storage.canvasCacheDir;
+      if (!await dir.exists()) return 0;
+      final expectedSuffix = '_$quality${tall ? '_tall' : ''}';
+      await for (final entity in dir.list()) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path);
+        if (!name.startsWith('am_')) continue;
+        final stem = p.withoutExtension(name);
+        if (stem.endsWith(expectedSuffix)) continue;
+        try {
+          freedBytes += await entity.length();
+          await entity.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return freedBytes;
+  }
+
+  /// Deletes all downloaded animated artwork videos (`am_*`) while preserving
+  /// custom user-picked canvases and per-album `animatedArtworkDisabled` flags.
+  Future<int> clearAllAnimatedArtworkCache() async {
+    await loadCache();
+    var freedBytes = 0;
+    try {
+      final dir = await _storage.canvasCacheDir;
+      if (await dir.exists()) {
+        await for (final entity in dir.list()) {
+          if (entity is! File) continue;
+          final name = p.basename(entity.path);
+          if (!name.startsWith('am_')) continue;
+          try {
+            freedBytes += await entity.length();
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    var changed = false;
+    for (final entry in _albumCache.entries.toList()) {
+      final value = entry.value;
+      if (value.animatedArtworkPath != null ||
+          value.animatedArtworkStreamUrl != null ||
+          (!value.animatedArtworkDisabled && value.animatedArtworkChecked)) {
+        _albumCache[entry.key] = value.copyWith(
+          clearAnimatedArtworkPath: true,
+          clearAnimatedArtworkStreamUrl: true,
+          animatedArtworkChecked: value.animatedArtworkDisabled,
+        );
+        changed = true;
+      }
+    }
+    if (changed) {
+      await _saveCache();
+    }
+    return freedBytes;
   }
 
   Future<ArtistGenreResult?> scanArtistGenre({
@@ -797,8 +1105,7 @@ class CatalogScanService {
     await loadCache();
 
     final cleanArtist = artist.trim();
-    if (cleanArtist.isEmpty ||
-        cleanArtist.toLowerCase() == 'unknown artist') {
+    if (cleanArtist.isEmpty || cleanArtist.toLowerCase() == 'unknown artist') {
       return null;
     }
 
@@ -840,14 +1147,14 @@ class CatalogScanService {
     await loadCache();
 
     final cleanArtist = artist.trim();
-    if (cleanArtist.isEmpty ||
-        cleanArtist.toLowerCase() == 'unknown artist') {
+    if (cleanArtist.isEmpty || cleanArtist.toLowerCase() == 'unknown artist') {
       return null;
     }
 
     final key = artistKey(cleanArtist);
     final existing = _artistCache[key];
-    final hasValidExistingImage = existing?.imagePath != null &&
+    final hasValidExistingImage =
+        existing?.imagePath != null &&
         existing!.imagePath!.isNotEmpty &&
         File(existing.imagePath!).existsSync();
     if (!forceRefresh && existing != null && hasValidExistingImage) {
@@ -879,8 +1186,9 @@ class CatalogScanService {
     } catch (_) {}
 
     String? savedImagePath = hasValidExistingImage ? existing.imagePath : null;
-    String? savedImageSource =
-        hasValidExistingImage ? existing.imageSource : null;
+    String? savedImageSource = hasValidExistingImage
+        ? existing.imageSource
+        : null;
 
     if (forceRefresh || savedImagePath == null) {
       final candidates = <({String url, String source})>[];
@@ -1008,7 +1316,10 @@ class CatalogScanService {
     return merged;
   }
 
-  Future<String?> _downloadArtistPortrait(String imageUrl, String artist) async {
+  Future<String?> _downloadArtistPortrait(
+    String imageUrl,
+    String artist,
+  ) async {
     try {
       final uri = Uri.tryParse(imageUrl);
       if (uri == null || !uri.hasScheme) return null;
@@ -1020,7 +1331,9 @@ class CatalogScanService {
       }
       final dir = await _storage.artistCacheDir;
       final ext = imageUrl.toLowerCase().contains('.png') ? 'png' : 'jpg';
-      final file = File(p.join(dir.path, '${_hashKey(artistKey(artist))}.$ext'));
+      final file = File(
+        p.join(dir.path, '${_hashKey(artistKey(artist))}.$ext'),
+      );
       await file.writeAsBytes(res.bodyBytes, flush: true);
       return file.path;
     } catch (_) {
@@ -1064,6 +1377,9 @@ class CatalogScanService {
     String body, {
     required String album,
     required String artist,
+    int? releaseYear,
+    String? releaseType,
+    int? trackCount,
   }) {
     final decoded = jsonDecode(body);
     if (decoded is! Map) return const [];
@@ -1073,12 +1389,19 @@ class CatalogScanService {
     final targetAlbum = _stripEditionMarkers(album);
     final targetArtist = _normalizeTitle(artist);
     final targetLower = album.trim().toLowerCase();
-    final targetWantsSingle = targetLower.endsWith(' - single') ||
+    final normReleaseType = releaseType?.trim().toLowerCase();
+    final targetWantsSingle =
+        normReleaseType == 'single' ||
+        targetLower.endsWith(' - single') ||
         targetLower.contains('(single)') ||
         targetLower.contains('[single]');
-    final targetWantsEp = targetLower.endsWith(' - ep') ||
+    final targetWantsEp =
+        normReleaseType == 'ep' ||
+        targetLower.endsWith(' - ep') ||
         targetLower.contains('(ep)') ||
         targetLower.contains('[ep]');
+    final targetWantsAlbum =
+        normReleaseType == 'album' && !targetWantsSingle && !targetWantsEp;
 
     final targetIsDeluxe = isDeluxeEdition(album);
     final scored = <({String url, int score, int trackCount})>[];
@@ -1092,28 +1415,66 @@ class CatalogScanService {
       final url = (map['collectionViewUrl'] as String? ?? '').trim();
       if (colName.isEmpty || url.isEmpty) continue;
 
-      // Strict edition matching: if the local album is NOT Deluxe, never pick
-      // a Deluxe edition's animated artwork (and vice versa).
+      // Strict artist matching: never grab another artist's album that happens
+      // to share the same title.
+      if (targetArtist.isNotEmpty &&
+          targetArtist != 'unknown artist' &&
+          !artistsMatchStrict(artName, artist)) {
+        continue;
+      }
+
+      // Strict edition & variant matching: Deluxe vs non-Deluxe and recording
+      // variants (Taylor's Version, Live, Acoustic, Instrumental, Remix).
       final colIsDeluxe = isDeluxeEdition(colName) || isDeluxeEdition(url);
       if (colIsDeluxe != targetIsDeluxe) continue;
+      if (hasVariantMismatch(colName, album) ||
+          hasVariantMismatch(url, album)) {
+        continue;
+      }
 
       final normCol = _stripEditionMarkers(colName);
       final normArt = _normalizeTitle(artName);
       final colLower = colName.trim().toLowerCase();
-      final colIsSingle = colLower.endsWith(' - single') ||
+      final count = (map['trackCount'] as num?)?.toInt() ?? 0;
+      final colReleaseType = classifyReleaseType(
+        collectionName: colName,
+        trackCount: count > 0 ? count : null,
+      );
+      final colIsSingle =
+          colReleaseType == 'Single' ||
+          colLower.endsWith(' - single') ||
           colLower.contains('(single)') ||
           colLower.contains('[single]');
-      final colIsEp = colLower.endsWith(' - ep') ||
+      final colIsEp =
+          colReleaseType == 'EP' ||
+          colLower.endsWith(' - ep') ||
           colLower.contains('(ep)') ||
           colLower.contains('[ep]');
+
+      // Strict release-type matching when the local album's type is known.
+      if (targetWantsSingle && !colIsSingle) continue;
+      if (targetWantsAlbum && colIsSingle) continue;
+      if (targetWantsEp && colIsSingle) continue;
+
+      // Release year check: reject releases from a completely different era
+      // (3+ years apart, e.g., original 2014 vs 2023 re-recording).
+      final colDate = DateTime.tryParse(map['releaseDate'] as String? ?? '');
+      final colYear = colDate?.year;
+      if (releaseYear != null &&
+          releaseYear > 1900 &&
+          colYear != null &&
+          (colYear - releaseYear).abs() >= 3) {
+        continue;
+      }
+
       final explicitness = (map['collectionExplicitness'] as String? ?? '')
           .toLowerCase();
-      final count = (map['trackCount'] as num?)?.toInt() ?? 0;
 
       var score = 0;
       if (normCol == targetAlbum) {
         score += 60;
-      } else if (normCol.contains(targetAlbum) || targetAlbum.contains(normCol)) {
+      } else if (normCol.contains(targetAlbum) ||
+          targetAlbum.contains(normCol)) {
         score += 30;
       } else {
         continue;
@@ -1122,11 +1483,19 @@ class CatalogScanService {
       if (targetArtist.isNotEmpty) {
         if (normArt == targetArtist) {
           score += 40;
-        } else if (normArt.contains(targetArtist) ||
-            targetArtist.contains(normArt)) {
-          score += 20;
-        } else if (normArt != 'various artists') {
-          score -= 20;
+        } else {
+          score += 24;
+        }
+      }
+
+      if (releaseYear != null && colYear != null) {
+        final diff = (colYear - releaseYear).abs();
+        if (diff == 0) {
+          score += 30;
+        } else if (diff == 1) {
+          score += 18;
+        } else if (diff == 2) {
+          score += 6;
         }
       }
 
@@ -1135,9 +1504,18 @@ class CatalogScanService {
           score += count >= 7 ? 15 : 8;
         }
       } else if (targetWantsEp && colIsEp) {
-        score += 12;
+        score += 20;
       } else if (targetWantsSingle && colIsSingle) {
-        score += 12;
+        score += 20;
+      }
+
+      if (trackCount != null && trackCount > 0 && count > 0) {
+        final diff = (count - trackCount).abs();
+        if (diff == 0) {
+          score += 15;
+        } else if (diff <= 2) {
+          score += 8;
+        }
       }
 
       // Strongly prefer matching Deluxe vs non-Deluxe edition so standard
@@ -1149,7 +1527,7 @@ class CatalogScanService {
       // Prefer Explicit over Clean within the matching edition tier.
       if (explicitness == 'explicit') score += 3;
 
-      if (score >= 40) {
+      if (score >= 60) {
         final idKey = _appleCollectionId(url) ?? url.toLowerCase();
         if (seenIds.add(idKey)) {
           scored.add((url: url, score: score, trackCount: count));
@@ -1178,10 +1556,12 @@ class CatalogScanService {
     final targetAlbum = _stripEditionMarkers(album);
     final targetArtist = _normalizeTitle(artist);
     final targetLower = album.trim().toLowerCase();
-    final targetWantsSingle = targetLower.endsWith(' - single') ||
+    final targetWantsSingle =
+        targetLower.endsWith(' - single') ||
         targetLower.contains('(single)') ||
         targetLower.contains('[single]');
-    final targetWantsEp = targetLower.endsWith(' - ep') ||
+    final targetWantsEp =
+        targetLower.endsWith(' - ep') ||
         targetLower.contains('(ep)') ||
         targetLower.contains('[ep]');
 
@@ -1201,10 +1581,12 @@ class CatalogScanService {
       final normCol = _stripEditionMarkers(colName);
       final normArt = _normalizeTitle(artName);
       final colLower = colName.trim().toLowerCase();
-      final colIsSingle = colLower.endsWith(' - single') ||
+      final colIsSingle =
+          colLower.endsWith(' - single') ||
           colLower.contains('(single)') ||
           colLower.contains('[single]');
-      final colIsEp = colLower.endsWith(' - ep') ||
+      final colIsEp =
+          colLower.endsWith(' - ep') ||
           colLower.contains('(ep)') ||
           colLower.contains('[ep]');
       final colUrl = (map['collectionViewUrl'] as String? ?? '').trim();
@@ -1214,7 +1596,8 @@ class CatalogScanService {
       var score = 0;
       if (normCol == targetAlbum) {
         score += 60;
-      } else if (normCol.contains(targetAlbum) || targetAlbum.contains(normCol)) {
+      } else if (normCol.contains(targetAlbum) ||
+          targetAlbum.contains(normCol)) {
         score += 30;
       } else {
         continue;
@@ -1253,7 +1636,8 @@ class CatalogScanService {
         // Track exact-title matching editions by the same artist so we can
         // pick the original (earliest) release date rather than a later
         // Deluxe / Remastered reissue date.
-        final artistMatches = targetArtist.isEmpty ||
+        final artistMatches =
+            targetArtist.isEmpty ||
             normArt == targetArtist ||
             normArt.contains(targetArtist) ||
             targetArtist.contains(normArt);
@@ -1302,8 +1686,8 @@ class CatalogScanService {
         isDeluxeEdition(rawName) || isDeluxeEdition(bestUrl);
     final safeCollectionUrl =
         bestUrl.isNotEmpty && bestNameIsDeluxe == targetIsDeluxe
-            ? bestUrl
-            : null;
+        ? bestUrl
+        : null;
 
     return AlbumScanResult(
       releaseType: releaseType,
@@ -1350,7 +1734,8 @@ class CatalogScanService {
       final normArt = _normalizeTitle(artName);
       final colIsDeluxe = isDeluxeEdition(colName) || isDeluxeEdition(colUrl);
       final colLower = colName.trim().toLowerCase();
-      final colIsSingleOrEp = colLower.endsWith(' - single') ||
+      final colIsSingleOrEp =
+          colLower.endsWith(' - single') ||
           colLower.contains('(single)') ||
           colLower.contains('[single]') ||
           colLower.endsWith(' - ep') ||
@@ -1361,7 +1746,8 @@ class CatalogScanService {
       var score = 0;
       if (normTrack == targetTrack) {
         score += 50;
-      } else if (normTrack.contains(targetTrack) || targetTrack.contains(normTrack)) {
+      } else if (normTrack.contains(targetTrack) ||
+          targetTrack.contains(normTrack)) {
         score += 25;
       } else {
         continue;
@@ -1436,10 +1822,12 @@ class CatalogScanService {
     final targetAlbum = _stripEditionMarkers(album);
     final targetArtist = _normalizeTitle(artist);
     final targetLower = album.trim().toLowerCase();
-    final targetWantsSingle = targetLower.endsWith(' - single') ||
+    final targetWantsSingle =
+        targetLower.endsWith(' - single') ||
         targetLower.contains('(single)') ||
         targetLower.contains('[single]');
-    final targetWantsEp = targetLower.endsWith(' - ep') ||
+    final targetWantsEp =
+        targetLower.endsWith(' - ep') ||
         targetLower.contains('(ep)') ||
         targetLower.contains('[ep]');
 
@@ -1457,7 +1845,8 @@ class CatalogScanService {
       var score = 0;
       if (normTitle == targetAlbum) {
         score += 60;
-      } else if (normTitle.contains(targetAlbum) || targetAlbum.contains(normTitle)) {
+      } else if (normTitle.contains(targetAlbum) ||
+          targetAlbum.contains(normTitle)) {
         score += 30;
       } else {
         continue;
@@ -1495,8 +1884,9 @@ class CatalogScanService {
 
       final secondary = map['secondary-types'];
       if (secondary is List && secondary.isNotEmpty) {
-        final lowerSec =
-            secondary.map((e) => e.toString().toLowerCase()).toSet();
+        final lowerSec = secondary
+            .map((e) => e.toString().toLowerCase())
+            .toSet();
         if (lowerSec.contains('remix') ||
             lowerSec.contains('live') ||
             lowerSec.contains('compilation')) {
@@ -1523,22 +1913,31 @@ class CatalogScanService {
 
     final primaryType = (best['primary-type'] as String? ?? '').trim();
     final lowerType = primaryType.toLowerCase();
-    final String releaseType;
-    if (lowerType == 'single') {
-      releaseType = 'Single';
-    } else if (lowerType == 'ep') {
-      releaseType = 'EP';
-    } else {
-      releaseType = 'Album';
-    }
-
+    final secondary = best['secondary-types'];
+    final secondaryTypes = secondary is List
+        ? secondary
+              .whereType<String>()
+              .map((type) => type.toLowerCase())
+              .toSet()
+        : const <String>{};
+    final releaseType =
+        specialReleaseTypes.entries
+            .where((entry) => secondaryTypes.contains(entry.key))
+            .firstOrNull
+            ?.value ??
+        specialReleaseTypes[lowerType] ??
+        switch (lowerType) {
+          'single' => 'Single',
+          'ep' => 'EP',
+          _ => 'Album',
+        };
     String? topGenre;
     final rawTags = best['tags'];
     if (rawTags is List && rawTags.isNotEmpty) {
       final tags = rawTags.whereType<Map>().toList()
         ..sort(
-          (a, b) => ((b['count'] as num?) ?? 0)
-              .compareTo((a['count'] as num?) ?? 0),
+          (a, b) =>
+              ((b['count'] as num?) ?? 0).compareTo((a['count'] as num?) ?? 0),
         );
       for (final tag in tags) {
         final cleaned = _cleanGenre(
@@ -1747,14 +2146,19 @@ class CatalogScanService {
     return 'Album';
   }
 
-  static List<String> extractAppleMusicMotionPlaylistUrls(String html) {
+  static List<String> extractAppleMusicMotionPlaylistUrls(
+    String html, {
+    bool preferTall = false,
+  }) {
     final normalized = html
         .replaceAll(r'\/', '/')
         .replaceAll(r'\u002F', '/')
         .replaceAll(r'\u002f', '/');
     final decoded = normalized.replaceAllMapped(
-      RegExp(r'https%3A%2F%2Fmvod\.itunes\.apple\.com[^\s"<>\\]+',
-          caseSensitive: false),
+      RegExp(
+        r'https%3A%2F%2Fmvod\.itunes\.apple\.com[^\s"<>\\]+',
+        caseSensitive: false,
+      ),
       (m) {
         try {
           return Uri.decodeComponent(m.group(0)!);
@@ -1770,21 +2174,67 @@ class CatalogScanService {
     ).allMatches(decoded);
     final seen = <String>{};
     final square = <String>[];
+    final tall = <String>[];
     final other = <String>[];
+    final tallUrlMarkers = const [
+      '3x4',
+      '3_4',
+      'tall',
+      'editorial',
+      'portrait',
+      '2x3',
+    ];
+    final squareUrlMarkers = const ['square', '1x1', 'svc', 'sq'];
+    final tallKeyMarkers = const [
+      'motiondetailtall',
+      'motiontallvideo',
+      'tallvideo',
+      'editorialvideo',
+      '3x4',
+      'portrait',
+    ];
+    final squareKeyMarkers = const [
+      'motiondetailsquare',
+      'motionsquarevideo',
+      'squarevideo',
+      '1x1',
+    ];
+
+    int lastMarkerIndex(String text, List<String> markers) {
+      var best = -1;
+      for (final marker in markers) {
+        final idx = text.lastIndexOf(marker);
+        if (idx > best) best = idx;
+      }
+      return best;
+    }
+
     for (final m in matches) {
       final url = m.group(0);
       if (url == null || url.isEmpty || !seen.add(url)) continue;
       final lower = url.toLowerCase();
-      if (lower.contains('square') ||
-          lower.contains('1x1') ||
-          lower.contains('svc') ||
-          lower.contains('sq')) {
+      if (tallUrlMarkers.any(lower.contains)) {
+        tall.add(url);
+      } else if (squareUrlMarkers.any(lower.contains)) {
         square.add(url);
       } else {
-        other.add(url);
+        final ctxStart = m.start > 140 ? m.start - 140 : 0;
+        final ctx = decoded.substring(ctxStart, m.start).toLowerCase();
+        final tallIdx = lastMarkerIndex(ctx, tallKeyMarkers);
+        final squareIdx = lastMarkerIndex(ctx, squareKeyMarkers);
+        if (tallIdx > squareIdx) {
+          tall.add(url);
+        } else if (squareIdx > tallIdx) {
+          square.add(url);
+        } else {
+          other.add(url);
+        }
       }
     }
-    return [...square, ...other];
+    if (preferTall) {
+      return [...tall, ...other, ...square];
+    }
+    return [...square, ...other, ...tall];
   }
 
   /// Selects the best single motion variant URL (prefers 1:1 H.264 up to 1080p).
@@ -1798,10 +2248,27 @@ class CatalogScanService {
 
   /// Ranks cover variants within the selected resolution first. Within each
   /// shape, prefer higher resolutions and use H.264 as the tiebreaker.
+  /// When [preferTall] is true, 3:4 portrait streams are preferred over 1:1.
   static List<String> rankMotionVariantUrls(
     String masterM3u8, {
     Uri? baseUri,
     int quality = StorageService.defaultAnimatedArtworkQuality,
+    bool preferTall = false,
+  }) {
+    return rankMotionVariantEntries(
+      masterM3u8,
+      baseUri: baseUri,
+      quality: quality,
+      preferTall: preferTall,
+    ).map((v) => v.url).toList();
+  }
+
+  static List<({String url, int w, int h, bool isPortrait})>
+  rankMotionVariantEntries(
+    String masterM3u8, {
+    Uri? baseUri,
+    int quality = StorageService.defaultAnimatedArtworkQuality,
+    bool preferTall = false,
   }) {
     final lines = masterM3u8
         .split(RegExp(r'\r?\n'))
@@ -1809,7 +2276,8 @@ class CatalogScanService {
         .where((l) => l.isNotEmpty)
         .toList();
 
-    final variants = <({String url, int w, int h, bool isAvc, int score})>[];
+    final variants =
+        <({String url, int w, int h, bool isPortrait, bool isAvc, int score})>[];
     final seen = <String>{};
     for (var i = 0; i < lines.length - 1; i++) {
       final header = lines[i];
@@ -1826,38 +2294,64 @@ class CatalogScanService {
       final ratio = w >= h ? (h / w) : (w / h);
       final isExactSquare = w == h;
       final isNearSquare = ratio >= 0.85;
-      // Allow Apple Music 3:4 tall editorial covers (ratio ~0.75) as a last
-      // resort; skip extreme wide banners or tiny thumbnails.
-      final isAcceptable = isExactSquare || isNearSquare || (ratio >= 0.65 && h >= w);
+      final isTallPortrait = h > w && ratio >= 0.50 && ratio < 0.85;
+      final isAcceptable =
+          isExactSquare ||
+          isNearSquare ||
+          isTallPortrait ||
+          (ratio >= 0.65 && h >= w);
       if (!isAcceptable) continue;
 
       final codecsMatch = RegExp(r'CODECS="([^"]*)"').firstMatch(header);
       final codecs = (codecsMatch?.group(1) ?? '').toLowerCase();
       final isAvc = codecs.contains('avc1') || codecs.isEmpty;
 
-      final maxDim = w >= h ? w : h;
-      if (maxDim > StorageService.defaultAnimatedArtworkQuality) continue;
+      // For tall 3:4 covers (e.g. 1080x1440), compare the shorter edge (width)
+      // against the quality cap so 1080p tall covers aren't filtered out.
+      final sizeDim = isTallPortrait ? w : (w >= h ? w : h);
+      if (sizeDim > StorageService.defaultAnimatedArtworkQuality) continue;
       var score = 0;
-      if (isExactSquare) {
-        score += 30000;
-      } else if (isNearSquare) {
-        score += 18000;
+      if (preferTall) {
+        if (isTallPortrait) {
+          score += 30000;
+        } else if (isExactSquare) {
+          score += 18000;
+        } else if (isNearSquare) {
+          score += 12000;
+        } else {
+          score += 5000;
+        }
       } else {
-        score += 5000;
+        if (isExactSquare) {
+          score += 30000;
+        } else if (isNearSquare) {
+          score += 18000;
+        } else {
+          score += 5000;
+        }
       }
       if (isAvc) score += 1;
-      score += maxDim <= quality ? 50000 + 2 * maxDim : -2 * (maxDim - quality);
+      score += sizeDim <= quality ? 50000 + 2 * sizeDim : -2 * (sizeDim - quality);
 
       final resolved = baseUri != null
           ? baseUri.resolve(urlLine).toString()
           : urlLine;
       if (seen.add(resolved)) {
-        variants.add((url: resolved, w: w, h: h, isAvc: isAvc, score: score));
+        variants.add((
+          url: resolved,
+          w: w,
+          h: h,
+          isPortrait: isTallPortrait,
+          isAvc: isAvc,
+          score: score,
+        ));
       }
     }
 
     variants.sort((a, b) => b.score.compareTo(a.score));
-    return variants.map((v) => v.url).toList();
+    return variants
+        .map((v) => (url: v.url, w: v.w, h: v.h, isPortrait: v.isPortrait))
+        .toList();
   }
 
   /// Rewrites a byte-ranged Apple Music variant `.m3u8` so `#EXT-X-MAP` and
@@ -1915,7 +2409,8 @@ class CatalogScanService {
     if (mapMatch != null) {
       final rawMap = mapMatch.group(1)!.trim();
       final mapBase = cleanBasename(rawMap);
-      final allSegmentsShareAsset = segmentAssets.isEmpty ||
+      final allSegmentsShareAsset =
+          segmentAssets.isEmpty ||
           segmentAssets.every((s) => cleanBasename(s) == mapBase);
       if (mapBase.toLowerCase().endsWith('.mp4') && allSegmentsShareAsset) {
         return variantUri.resolve(rawMap);
@@ -1943,15 +2438,21 @@ class CatalogScanService {
   static String _titleCaseTag(String input) {
     if (input.isEmpty) return input;
     // Preserve hyphenated genre tags like "j-pop", "r&b", "hip-hop", "k-pop".
-    return input.split(' ').map((word) {
-      if (word.isEmpty) return word;
-      return word.split('-').map((part) {
-        if (part.isEmpty) return part;
-        if (part.toLowerCase() == 'r&b') return 'R&B';
-        if (part.toLowerCase() == 'edm') return 'EDM';
-        return part[0].toUpperCase() + part.substring(1).toLowerCase();
-      }).join('-');
-    }).join(' ');
+    return input
+        .split(' ')
+        .map((word) {
+          if (word.isEmpty) return word;
+          return word
+              .split('-')
+              .map((part) {
+                if (part.isEmpty) return part;
+                if (part.toLowerCase() == 'r&b') return 'R&B';
+                if (part.toLowerCase() == 'edm') return 'EDM';
+                return part[0].toUpperCase() + part.substring(1).toLowerCase();
+              })
+              .join('-');
+        })
+        .join(' ');
   }
 
   static String _stripEditionMarkers(String value) {

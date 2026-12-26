@@ -541,5 +541,33 @@ void main() {
       );
       expect(spaced[1].id, 'rnb3');
     });
+
+    test('clearEmbeddedArtistCredit updates nowPlayingArtistCredit even when artist matches',
+        () {
+      final track = AudioTrack(
+        id: 'credit-1',
+        filePath: '/music/credit.flac',
+        title: 'Rich Flex',
+        artist: 'Drake',
+        performers: const ['Drake', '21 Savage'],
+        embeddedArtistCredit: 'Drake & 21 Savage',
+        album: 'Her Loss',
+        durationMs: 239000,
+        format: 'FLAC',
+        fileSizeBytes: 24000000,
+        folderPath: '/music',
+        dateAdded: DateTime(2026),
+      );
+
+      expect(track.nowPlayingArtistCredit, 'Drake & 21 Savage');
+
+      final edited = track.copyWith(
+        artist: 'Drake',
+        performers: const [],
+        clearEmbeddedArtistCredit: true,
+      );
+      expect(edited.nowPlayingArtistCredit, 'Drake');
+      expect(edited.displayArtists, 'Drake');
+    });
   });
 }

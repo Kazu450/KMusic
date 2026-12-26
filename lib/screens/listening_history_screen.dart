@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../models/audio_track.dart';
 import '../state/music_controller.dart';
 import '../widgets/artwork_box.dart';
+import '../widgets/swipe_track_action.dart';
 
 class ListeningHistoryScreen extends StatelessWidget {
   const ListeningHistoryScreen({super.key});
@@ -64,30 +65,43 @@ class ListeningHistoryScreen extends StatelessWidget {
                           ),
                         ),
                       ),
-                    ListTile(
-                      leading: ArtworkBox(artworkPath: track?.artworkPath),
-                      title: Text(
-                        event.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: Text(
-                        track == null
-                            ? '${event.artist} · Unavailable'
-                            : event.artist,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      trailing: Text(time),
-                      onTap: track == null
-                          ? null
-                          : () => controller.playSmartRadio(
-                              track,
-                              source: const PlaybackSource(
-                                label: 'PLAYING FROM',
-                                title: 'Listening History',
-                              ),
-                            ),
+                    Builder(
+                      builder: (context) {
+                        final tile = ListTile(
+                          leading: ArtworkBox(artworkPath: track?.artworkPath),
+                          title: Text(
+                            event.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            track == null
+                                ? '${event.artist} · Unavailable'
+                                : event.artist,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: Text(time),
+                          onTap: track == null
+                              ? null
+                              : () => controller.playSmartRadio(
+                                  track,
+                                  source: const PlaybackSource(
+                                    label: 'PLAYING FROM',
+                                    title: 'Listening History',
+                                  ),
+                                ),
+                        );
+                        if (track == null) return tile;
+                        return SwipeTrackAction(
+                          swipeKey: ValueKey(
+                            'history_track_${event.trackId}_$index',
+                          ),
+                          track: track,
+                          borderRadius: 0,
+                          child: tile,
+                        );
+                      },
                     ),
                   ],
                 );

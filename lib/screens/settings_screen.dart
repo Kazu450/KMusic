@@ -56,26 +56,31 @@ class SettingsScreen extends StatelessWidget {
             _SettingsGroup(
               children: [
                 _SettingsActionRow(
-                  title: 'Player background',
-                  subtitle: controller.playerBackgroundStyle.label,
+                  title: 'Now Playing layout',
+                  subtitle: controller.tallArtwork
+                      ? 'Minimal · headerless layout with larger artwork'
+                      : 'Standard · header bar with 1:1 square artwork',
                   onTap: () async {
-                    final picked =
-                        await showCleanOptionSheet<PlayerBackgroundStyle>(
-                          context: context,
-                          title: 'Player Background',
-                          selectedValue: controller.playerBackgroundStyle,
-                          options: PlayerBackgroundStyle.values
-                              .map(
-                                (s) => CleanSheetOption<PlayerBackgroundStyle>(
-                                  value: s,
-                                  label: s.label,
-                                  subtitle: s.subtitle,
-                                ),
-                              )
-                              .toList(),
-                        );
+                    final picked = await showCleanOptionSheet<bool>(
+                      context: context,
+                      title: 'Now Playing Layout',
+                      selectedValue: controller.tallArtwork,
+                      options: const [
+                        CleanSheetOption<bool>(
+                          value: false,
+                          label: 'Standard',
+                          subtitle: 'Header bar with 1:1 square artwork',
+                        ),
+                        CleanSheetOption<bool>(
+                          value: true,
+                          label: 'Minimal',
+                          subtitle:
+                              'Headerless layout with larger artwork and edge-to-edge motion',
+                        ),
+                      ],
+                    );
                     if (picked != null) {
-                      await controller.setPlayerBackgroundStyle(picked);
+                      await controller.setTallArtwork(picked);
                     }
                   },
                 ),
@@ -133,6 +138,13 @@ class SettingsScreen extends StatelessWidget {
                     }
                   },
                 ),
+                Divider(
+                  height: 1,
+                  indent: 16,
+                  endIndent: 16,
+                  color: p.border.withValues(alpha: 0.45),
+                ),
+                const _AnimatedArtworkCacheRow(),
                 Divider(
                   height: 1,
                   indent: 16,
@@ -204,7 +216,9 @@ class SettingsScreen extends StatelessWidget {
               children: [
                 _SettingsActionRow(
                   title: 'Scan device music',
-                  subtitle: 'Search Music, Downloads, and added folders',
+                  subtitle: controller.watchedFolders.isEmpty
+                      ? 'Search default music folders'
+                      : 'Scan only the folders you added',
                   busySubtitle: 'Scanning audio files…',
                   onAsyncTap: () async {
                     final added = await controller.scanDeviceMusic();
@@ -678,41 +692,45 @@ class _SettingsActionRowState extends State<_SettingsActionRow> {
   Widget build(BuildContext context) {
     final p = context.palette;
     final busy = _busy || widget.busy;
+    final enabled = widget.onTap != null || widget.onAsyncTap != null;
     return InkWell(
-      onTap: busy
+      onTap: (busy || !enabled)
           ? null
           : (widget.onAsyncTap == null ? widget.onTap : _runAction),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    widget.title,
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: p.textPrimary,
+      child: Opacity(
+        opacity: enabled ? 1.0 : 0.45,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.title,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    busy
-                        ? widget.busySubtitle ?? widget.subtitle
-                        : widget.subtitle,
-                    style: TextStyle(fontSize: 12, color: p.textMuted),
-                  ),
-                ],
+                    const SizedBox(height: 2),
+                    Text(
+                      busy
+                          ? widget.busySubtitle ?? widget.subtitle
+                          : widget.subtitle,
+                      style: TextStyle(fontSize: 12, color: p.textMuted),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            if (busy)
-              BusyIndicator(label: widget.busySubtitle ?? widget.subtitle)
-            else
-              Icon(Icons.chevron_right_rounded, color: p.iconIdle, size: 18),
-          ],
+              if (busy)
+                BusyIndicator(label: widget.busySubtitle ?? widget.subtitle)
+              else if (enabled)
+                Icon(Icons.chevron_right_rounded, color: p.iconIdle, size: 18),
+            ],
+          ),
         ),
       ),
     );
@@ -762,6 +780,127 @@ class _SettingsSwitchRow extends StatelessWidget {
           Switch(value: value, onChanged: onChanged),
         ],
       ),
+    );
+  }
+}
+
+class _AnimatedArtworkCacheRow extends StatefulWidget {
+  const _AnimatedArtworkCacheRow();
+
+  @override
+  State<_AnimatedArtworkCacheRow> createState() =>
+      _AnimatedArtworkCacheRowState();
+}
+
+class _AnimatedArtworkCacheRowState extends State<_AnimatedArtworkCacheRow> {
+  int? _bytes;
+  bool _clearing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSize();
+  }
+
+  Future<void> _loadSize() async {
+    final bytes = await context
+        .read<MusicController>()
+        .animatedArtworkCacheBytes();
+    if (!mounted) return;
+    setState(() => _bytes = bytes);
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  Future<void> _confirmAndClear() async {
+    if (_clearing) return;
+    final currentBytes = _bytes ?? 0;
+    if (currentBytes <= 0) {
+      showCleanToast(context, 'Animated artwork cache is already empty');
+      return;
+    }
+
+    final p = context.palette;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: p.surface,
+        title: Text(
+          'Clear animated artwork cache?',
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+            color: p.textPrimary,
+          ),
+        ),
+        content: Text(
+          'Deletes ${_formatBytes(currentBytes)} of downloaded animated cover videos to free up storage. Custom videos you picked yourself are kept.',
+          style: TextStyle(fontSize: 13, color: p.textBody, height: 1.45),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Cancel', style: TextStyle(color: p.textMuted)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              'Clear',
+              style: TextStyle(
+                color: p.textPrimary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _clearing = true);
+    try {
+      final freed = await context
+          .read<MusicController>()
+          .clearAnimatedArtworkCache();
+      if (!mounted) return;
+      await _loadSize();
+      if (!mounted) return;
+      showCleanToast(
+        context,
+        freed > 0
+            ? 'Cleared ${_formatBytes(freed)} of animated artwork'
+            : 'Animated artwork cache cleared',
+      );
+    } finally {
+      if (mounted) setState(() => _clearing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = _bytes;
+    final subtitle = _clearing
+        ? 'Clearing cached videos…'
+        : bytes == null
+        ? 'Calculating storage…'
+        : bytes == 0
+        ? 'No cached animated videos'
+        : '${_formatBytes(bytes)} cached · tap to free space';
+
+    return _SettingsActionRow(
+      title: 'Clear animated artwork cache',
+      subtitle: subtitle,
+      onTap: _clearing ? null : _confirmAndClear,
     );
   }
 }

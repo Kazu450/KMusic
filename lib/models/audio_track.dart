@@ -1,3 +1,5 @@
+import 'release_type.dart';
+
 import 'package:path/path.dart' as p;
 
 /// Supported audio file extensions for local scanning and importing.
@@ -20,7 +22,8 @@ enum LibrarySortField {
   album('Album'),
   dateAdded('Date added'),
   format('Format'),
-  duration('Duration');
+  duration('Duration'),
+  custom('Custom');
 
   const LibrarySortField(this.label);
   final String label;
@@ -33,7 +36,8 @@ enum CollectionSortField {
   recentlyAdded('Recently added'),
   alphabetical('Alphabetical'),
   mostTracks('Most tracks'),
-  artist('Artist');
+  artist('Artist'),
+  custom('Custom');
 
   const CollectionSortField(this.label);
   final String label;
@@ -137,6 +141,31 @@ class AudioTrack {
     }
 
     return result;
+  }
+
+  /// Extracts ONLY primary artists from a raw `artist` tag, stripping any
+  /// `feat.` / `ft.` / `featuring` / `with` guest clauses so featured guests
+  /// are never promoted into primary album/collab artists.
+  static List<String> extractPrimaryArtists(String rawArtist) {
+    final trimmed = rawArtist.trim();
+    if (trimmed.isEmpty) return const [];
+    // Remove bracketed `(feat. ...)` / `[ft. ...]` and trailing `feat. ...`.
+    var primaryOnly = trimmed
+        .replaceAll(_bracketedFeatureCredit, '')
+        .replaceAll(_trailingFeatureCredit, '')
+        .trim();
+    if (primaryOnly.isEmpty) primaryOnly = trimmed;
+
+    final seen = <String>{};
+    final out = <String>[];
+    for (final part in _splitCollaborators(primaryOnly)) {
+      final clean = part.trim();
+      if (clean.isEmpty || clean.toLowerCase() == 'unknown artist') continue;
+      if (seen.add(clean.toLowerCase())) {
+        out.add(clean);
+      }
+    }
+    return out;
   }
 
   /// Extracts all credited artists (primary collaborators + featured artists)
@@ -360,6 +389,7 @@ class AudioTrack {
     String? releaseType,
     bool clearReleaseType = false,
     List<String>? performers,
+    bool clearEmbeddedArtistCredit = false,
     int? durationMs,
     String? format,
     int? bitrateKbps,
@@ -385,9 +415,11 @@ class AudioTrack {
       genre: clearGenre ? null : (genre ?? this.genre),
       releaseType: clearReleaseType ? null : (releaseType ?? this.releaseType),
       performers: performers ?? this.performers,
-      embeddedArtistCredit: artist == null || artist == this.artist
-          ? embeddedArtistCredit
-          : null,
+      embeddedArtistCredit: clearEmbeddedArtistCredit
+          ? null
+          : (artist == null || artist == this.artist
+                ? embeddedArtistCredit
+                : null),
       embeddedArtistIds: embeddedArtistIds ?? this.embeddedArtistIds,
       localArtistId: clearLocalArtistId
           ? null
@@ -513,31 +545,25 @@ class AlbumGroup {
   }
 
   Set<String> get artistIds {
-    final primaryNames = AudioTrack.extractAllArtists(
-      artist: artist,
-      title: '',
-    ).map(AudioTrack.normalizeArtistName).toSet();
+    final targetNames = albumArtists
+        .map(AudioTrack.normalizeArtistName)
+        .toSet();
     final primaryName = AudioTrack.normalizeArtistName(artist);
-    final primaryIds = <String>{};
-    final counts = <String, int>{};
+    final ids = <String>{};
     for (final track in tracks) {
       if (AudioTrack.normalizeArtistName(track.artist) == primaryName) {
-        primaryIds.add(track.primaryArtistId);
+        ids.add(track.primaryArtistId);
       }
       for (final credit in track.artistCredits) {
-        if (primaryNames.contains(
-          AudioTrack.normalizeArtistName(credit.name),
-        )) {
-          primaryIds.add(credit.id);
+        if (targetNames.contains(AudioTrack.normalizeArtistName(credit.name))) {
+          ids.add(credit.id);
         }
-        counts.update(credit.id, (count) => count + 1, ifAbsent: () => 1);
       }
     }
-    return {
-      ...primaryIds,
-      for (final entry in counts.entries)
-        if (entry.value >= 2 && entry.value * 5 >= tracks.length * 3) entry.key,
-    };
+    if (ids.isEmpty) {
+      ids.add(primaryArtistId);
+    }
+    return ids;
   }
 
   int? get _embeddedTrackYear {
@@ -571,8 +597,13 @@ class AlbumGroup {
 
   int? get releaseYear => effectiveReleaseDate?.year;
 
-  /// All credited artists for this album, including collaborating artists on
-  /// joint/collab albums (artists appearing on at least 60% of album tracks).
+  /// All credited primary & collaborating artists for this album.
+  /// - Excludes featured guests (`feat.` / `ft.` / `with`) so guest artists
+  ///   are never promoted to album artists.
+  /// - Preserves comma-bearing artist names like `Tyler, The Creator`.
+  /// - On multi-track collab albums, includes every primary artist appearing
+  ///   on at least 40% of the album's tracks (handling 50/50 split albums and
+  ///   collab albums with solo tracks cleanly).
   List<String> get albumArtists {
     final seen = <String>{};
     final out = <String>[];
@@ -585,52 +616,89 @@ class AlbumGroup {
       }
     }
 
-    for (final part in artist.split(
-      RegExp(
-        r'\s*(?:,|;|&|\s+x\s+|\s+feat\.?\s+|\s+ft\.?\s+)\s*',
-        caseSensitive: false,
-      ),
-    )) {
-      addUnique(part);
+    if (tracks.length <= 1) {
+      final source = tracks.isNotEmpty ? tracks.first.artist : artist;
+      for (final name in AudioTrack.extractPrimaryArtists(source)) {
+        addUnique(name);
+      }
+      if (out.isEmpty) return [artist];
+      return out;
     }
 
-    if (tracks.length >= 2) {
-      final counts = <String, int>{};
-      final display = <String, String>{};
-      for (final t in tracks) {
-        final perTrack = <String>{};
-        for (final name in t.allArtists) {
-          final lower = name.toLowerCase();
-          if (perTrack.add(lower)) {
-            counts[lower] = (counts[lower] ?? 0) + 1;
-            display.putIfAbsent(lower, () => name);
-          }
-        }
-      }
-      final threshold = (tracks.length * 0.6).ceil().clamp(2, tracks.length);
-      for (final entry in counts.entries) {
-        if (entry.value >= threshold) {
-          addUnique(display[entry.key]!);
+    // Count primary artist appearances across all tracks in the album
+    // (ignoring featured guests).
+    final counts = <String, int>{};
+    final display = <String, String>{};
+    final firstOrder = <String, int>{};
+    var orderIdx = 0;
+
+    for (final t in tracks) {
+      final perTrack = <String>{};
+      for (final name in AudioTrack.extractPrimaryArtists(t.artist)) {
+        final lower = name.toLowerCase();
+        if (perTrack.add(lower)) {
+          counts[lower] = (counts[lower] ?? 0) + 1;
+          display.putIfAbsent(lower, () => name);
+          firstOrder.putIfAbsent(lower, () => orderIdx++);
         }
       }
     }
 
+    // Start with the canonical album artist's primary credits (in order).
+    for (final name in AudioTrack.extractPrimaryArtists(artist)) {
+      final lower = name.toLowerCase();
+      // Only keep a canonical artist if it's actually primary on at least
+      // 40% of tracks (or if no artist meets 40%, keep it as fallback).
+      if ((counts[lower] ?? 0) * 5 >= tracks.length * 2) {
+        addUnique(name);
+      }
+    }
+
+    // Add any other primary collaborating artist appearing on >= 40% of
+    // tracks (and at least 2 tracks on 4+ track albums so a 1-track skit
+    // never pollutes a solo album).
+    final minTracks = tracks.length >= 4
+        ? (tracks.length * 0.4).ceil().clamp(2, tracks.length)
+        : (tracks.length * 0.4).ceil().clamp(1, tracks.length);
+    final qualified = counts.entries
+        .where((e) => e.value >= minTracks)
+        .toList()
+      ..sort((a, b) {
+        final byCount = b.value.compareTo(a.value);
+        if (byCount != 0) return byCount;
+        return (firstOrder[a.key] ?? 0).compareTo(firstOrder[b.key] ?? 0);
+      });
+
+    for (final entry in qualified) {
+      addUnique(display[entry.key]!);
+    }
+
+    if (out.isEmpty) {
+      for (final name in AudioTrack.extractPrimaryArtists(artist)) {
+        addUnique(name);
+      }
+    }
     if (out.isEmpty) return [artist];
     return out;
   }
 
   String get displayArtist => albumArtists.join(', ');
 
-  /// Classifies the release as `Single`, `EP`, or `Album` using:
+  /// Classifies the release using:
   /// 1. User's manual override (`customReleaseType`), if set.
   /// 2. Explicit title markers (`- Single`, `(EP)`, etc.).
-  /// 3. Local track count / embedded `trackTotal` sanity guard (a 7+ track
+  /// 3. Verified special release types, such as Live or Compilation.
+  /// 4. Local track count sanity guard (a 7+ track
   ///    release without an explicit EP marker is always an Album).
-  /// 4. Verified catalog scan metadata (`detectedReleaseType`).
-  /// 5. Embedded `trackTotal` / `trackNumber` / local track count fallback.
+  /// 5. Verified catalog scan metadata (`detectedReleaseType`).
+  /// 6. Embedded `trackTotal` / `trackNumber` / local track count fallback.
   String get releaseType {
     final manual = customReleaseType?.trim();
     if (manual != null && manual.isNotEmpty) {
+      if (manual.toLowerCase() == 'mixtape' ||
+          manual.toLowerCase() == 'mixtape/street') {
+        return 'Album';
+      }
       return manual;
     }
 
@@ -657,12 +725,18 @@ class AlbumGroup {
 
     // Never let a mismatched online scan downgrade an album with 7+ local
     // tracks into an EP or Single (unless the user sets customReleaseType).
+    final detected = detectedReleaseType?.trim();
+    if (specialReleaseTypes.containsValue(detected)) return detected!;
+
     if (localCount >= 7) {
       return 'Album';
     }
 
-    final detected = detectedReleaseType?.trim();
     if (detected != null && detected.isNotEmpty) {
+      if (detected.toLowerCase() == 'mixtape' ||
+          detected.toLowerCase() == 'mixtape/street') {
+        return 'Album';
+      }
       if (detected == 'Single' && localCount >= 4) {
         return 'Album';
       }

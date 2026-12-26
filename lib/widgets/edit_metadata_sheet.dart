@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../models/audio_track.dart';
+import '../models/release_type.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
 import 'artwork_box.dart';
@@ -63,7 +64,6 @@ Future<AlbumMetadataEditResult?> showEditAlbumMetadataSheet(
     text: (existingCustomYear ?? currentReleaseYear)?.toString() ?? '',
   );
   String? pickedArtwork = currentArtworkPath;
-  // null means Auto (detected automatically), or one of 'Album', 'EP', 'Single'.
   final existingReleaseType = controller.customAlbumReleaseTypeFor(
     albumName,
     artistName,
@@ -178,57 +178,25 @@ Future<AlbumMetadataEditResult?> showEditAlbumMetadataSheet(
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        for (final option in const <(String, String?)>[
-                          ('Auto', null),
-                          ('Album', 'Album'),
-                          ('EP', 'EP'),
-                          ('Single', 'Single'),
-                        ]) ...[
-                          if (option.$1 != 'Auto') const SizedBox(width: 8),
-                          Expanded(
-                            child: InkWell(
-                              onTap: saving || restoreDefaults
-                                  ? null
-                                  : () => setSheetState(
-                                      () => selectedReleaseType = option.$2,
-                                    ),
-                              borderRadius: BorderRadius.circular(
-                                KazuPalette.radiusCompact,
-                              ),
-                              child: Container(
-                                height: 38,
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  color: selectedReleaseType == option.$2
-                                      ? p.brandAccent
-                                      : p.subtle,
-                                  borderRadius: BorderRadius.circular(
-                                    KazuPalette.radiusCompact,
-                                  ),
-                                  border: Border.all(
-                                    color: selectedReleaseType == option.$2
-                                        ? p.brandAccent
-                                        : p.border,
-                                    width: 1,
-                                  ),
-                                ),
-                                child: Text(
-                                  option.$1,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: selectedReleaseType == option.$2
-                                        ? p.onAccent
-                                        : p.textPrimary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
+                    DropdownButtonFormField<String>(
+                      key: ValueKey(selectedReleaseType),
+                      initialValue: selectedReleaseType ?? '',
+                      isExpanded: true,
+                      items: [
+                        const DropdownMenuItem(value: '', child: Text('Auto')),
+                        for (final type in {
+                          ...releaseTypeOptions,
+                          if (existingReleaseType != null) existingReleaseType,
+                        })
+                          DropdownMenuItem(value: type, child: Text(type)),
                       ],
+                      onChanged: saving || restoreDefaults
+                          ? null
+                          : (type) => setSheetState(
+                              () => selectedReleaseType = type == ''
+                                  ? null
+                                  : type,
+                            ),
                     ),
                     if (selectedReleaseType == null &&
                         currentReleaseType != null &&

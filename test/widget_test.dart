@@ -12,6 +12,7 @@ import 'package:kazu_music/widgets/error_state_card.dart';
 import 'package:kazu_music/widgets/mini_player.dart';
 import 'package:kazu_music/widgets/synced_lyrics_view.dart';
 import 'package:kazu_music/widgets/skeleton_list.dart';
+import 'package:kazu_music/widgets/swipe_track_action.dart';
 import 'package:kazu_music/widgets/track_tile.dart';
 
 Widget _wrapAmoled(Widget child) {
@@ -410,5 +411,106 @@ void main() {
     await tester.pumpAndSettle();
     expect(sort, CollectionSortField.recentlyAdded);
     expect(find.text('Recently added'), findsOneWidget);
+  });
+
+  test('AlbumGroup.albumArtists accurately detects collab artists without promoting guests', () {
+    AudioTrack makeTrack(String id, String artist, String album, {String title = 'Song'}) {
+      return AudioTrack(
+        id: id,
+        filePath: '/music/$id.flac',
+        title: title,
+        artist: artist,
+        album: album,
+        durationMs: 180000,
+        format: 'FLAC',
+        fileSizeBytes: 1000,
+        folderPath: '/music',
+        dateAdded: DateTime(2026),
+      );
+    }
+
+    // 1. True 50/50 collab album with solo + joint tracks includes BOTH artists.
+    final collab = AlbumGroup(
+      name: 'Some Sexy Songs 4 U',
+      artist: 'PARTYNEXTDOOR, Drake',
+      tracks: [
+        makeTrack('1', 'PARTYNEXTDOOR, Drake', 'Some Sexy Songs 4 U'),
+        makeTrack('2', 'PARTYNEXTDOOR', 'Some Sexy Songs 4 U'),
+        makeTrack('3', 'Drake', 'Some Sexy Songs 4 U'),
+        makeTrack('4', 'Drake feat. Guest', 'Some Sexy Songs 4 U'),
+      ],
+    );
+    expect(collab.albumArtists, ['PARTYNEXTDOOR', 'Drake']);
+
+    // 2. Featured guest on a solo album is NOT promoted to album collab artist.
+    final soloWithFeat = AlbumGroup(
+      name: 'After Hours',
+      artist: 'The Weeknd feat. Ariana Grande',
+      tracks: [
+        makeTrack('5', 'The Weeknd feat. Ariana Grande', 'After Hours'),
+        makeTrack('6', 'The Weeknd', 'After Hours', title: 'Save Your Tears (feat. Ariana Grande)'),
+      ],
+    );
+    expect(soloWithFeat.albumArtists, ['The Weeknd']);
+
+    // 3. Comma-bearing artist name stays intact.
+    final commaArtist = AlbumGroup(
+      name: 'IGOR',
+      artist: 'Tyler, The Creator',
+      tracks: [
+        makeTrack('7', 'Tyler, The Creator', 'IGOR'),
+        makeTrack('8', 'Tyler, The Creator', 'IGOR'),
+      ],
+    );
+    expect(commaArtist.albumArtists, ['Tyler, The Creator']);
+  });
+
+  testWidgets(
+      'SwipeTrackAction triggers queue on right swipe and play next on left swipe without removing row',
+      (tester) async {
+    final track = AudioTrack(
+      id: 'swipe-1',
+      filePath: '/music/swipe.flac',
+      title: 'Starboy',
+      artist: 'The Weeknd',
+      album: 'Starboy',
+      durationMs: 230000,
+      format: 'FLAC',
+      fileSizeBytes: 20000000,
+      folderPath: '/music',
+      dateAdded: DateTime(2026),
+    );
+
+    var queuedCount = 0;
+    var playNextCount = 0;
+
+    await tester.pumpWidget(
+      _wrapAmoled(
+        SwipeTrackAction(
+          swipeKey: const ValueKey('test_swipe_1'),
+          track: track,
+          onAddToQueue: () async => queuedCount++,
+          onPlayNext: () async => playNextCount++,
+          child: SizedBox(
+            height: 60,
+            child: ListTile(title: Text(track.title)),
+          ),
+        ),
+      ),
+    );
+
+    // Swipe right -> Add to queue
+    await tester.drag(find.text('Starboy'), const Offset(300, 0));
+    await tester.pumpAndSettle();
+    expect(queuedCount, 1);
+    expect(playNextCount, 0);
+    expect(find.text('Starboy'), findsOneWidget);
+
+    // Swipe left -> Play next
+    await tester.drag(find.text('Starboy'), const Offset(-300, 0));
+    await tester.pumpAndSettle();
+    expect(queuedCount, 1);
+    expect(playNextCount, 1);
+    expect(find.text('Starboy'), findsOneWidget);
   });
 }

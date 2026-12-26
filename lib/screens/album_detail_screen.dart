@@ -16,6 +16,7 @@ import '../widgets/edit_metadata_sheet.dart';
 import '../widgets/loading_status.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/multi_select_bar.dart';
+import '../widgets/swipe_track_action.dart';
 import '../widgets/track_actions_sheet.dart';
 import 'artist_detail_screen.dart';
 
@@ -32,7 +33,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
   late String _albumName;
   late String _artistName;
   String? _artworkPath;
-  int? _activeArtworkQuality;
+  String? _activeArtworkVariant;
   String? _catalogAction;
   Color _headerTint = ArtworkPaletteService.defaultPalette.first;
   final Set<String> _selectedIds = <String>{};
@@ -270,12 +271,12 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
   Widget build(BuildContext context) {
     final p = context.palette;
     final controller = context.watch<MusicController>();
-    final quality = controller.animatedCanvasEnabled
-        ? controller.animatedArtworkQuality
-        : 0;
-    if (_activeArtworkQuality != null &&
-        _activeArtworkQuality != quality &&
-        quality != 0) {
+    final artworkVariant = controller.animatedCanvasEnabled
+        ? '${controller.animatedArtworkQuality}_${controller.tallArtwork}'
+        : 'off';
+    if (_activeArtworkVariant != null &&
+        _activeArtworkVariant != artworkVariant &&
+        artworkVariant != 'off') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         controller.ensureAlbumAnimatedArtwork(
@@ -285,7 +286,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
         );
       });
     }
-    _activeArtworkQuality = quality;
+    _activeArtworkVariant = artworkVariant;
 
     final originalTracks = widget.album.tracks.map((track) => track.id).toSet();
     final liveAlbum = controller.albums
@@ -334,6 +335,24 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
           liveAlbum?.detectedTrackCount ?? widget.album.detectedTrackCount,
       releaseDate: liveAlbum?.releaseDate ?? widget.album.releaseDate,
     );
+
+    final moreByArtist =
+        controller.albums
+            .where(
+              (album) =>
+                  album.identityKey != effectiveGroup.identityKey &&
+                  album.artistIds.contains(artistId) &&
+                  !album.tracks.any(
+                    (track) => originalTracks.contains(track.id),
+                  ),
+            )
+            .toList()
+          ..sort((a, b) {
+            final byYear = (b.releaseYear ?? 0).compareTo(a.releaseYear ?? 0);
+            return byYear != 0
+                ? byYear
+                : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+          });
 
     final metaParts = <String>[
       effectiveGroup.releaseType,
@@ -397,94 +416,161 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
         body: CustomScrollView(
           slivers: [
             SliverToBoxAdapter(
-              child: Container(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [p.albumTintOverlay(_headerTint), p.canvas],
-                  ),
-                ),
-                child: SafeArea(
-                  bottom: false,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            IconButton(
-                              onPressed: () => Navigator.maybePop(context),
-                              icon: Icon(
-                                Icons.arrow_back_rounded,
-                                color: p.textPrimary,
+              child: Builder(
+                builder: (context) {
+                  final screenSize = MediaQuery.sizeOf(context);
+                  final showFullBleedTall =
+                      controller.tallArtwork &&
+                      controller.animatedCanvasEnabled &&
+                      AnimatedAlbumCanvas.hasPlayableCanvas(customCanvas);
+                  final tallHeroMaxHeight = (screenSize.width * (4 / 3)).clamp(
+                    340.0,
+                    screenSize.height * 0.66,
+                  );
+                  final topPadding = MediaQuery.paddingOf(context).top;
+                  final tallSpacerHeight = (tallHeroMaxHeight - topPadding - 150)
+                      .clamp(210.0, 420.0);
+                  final tallMidTint = Color.lerp(_headerTint, p.canvas, 0.44)!;
+                  final tallLowTint = Color.lerp(_headerTint, p.canvas, 0.76)!;
+
+                  return Stack(
+                    children: [
+                      if (showFullBleedTall)
+                        Positioned.fill(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                stops: const [0.0, 0.56, 0.80, 1.0],
+                                colors: [
+                                  tallMidTint,
+                                  tallMidTint,
+                                  tallLowTint,
+                                  p.canvas,
+                                ],
                               ),
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(
-                                minWidth: 40,
-                                minHeight: 40,
-                              ),
-                              tooltip: 'Back',
                             ),
-                            IconButton(
-                              onPressed: _catalogAction != null
-                                  ? null
-                                  : () => _showAlbumMenu(
-                                      context,
-                                      controller,
-                                      liveAlbum ?? widget.album,
-                                      effectiveArt,
-                                      customCanvas,
-                                      tracks.firstOrNull?.title,
+                          ),
+                        ),
+                      if (showFullBleedTall)
+                        Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          child: FullBleedAnimatedCover(
+                            artworkPath: effectiveArt,
+                            customCanvasPath: customCanvas!,
+                            fallbackCanvasUrl: customCanvasFallback,
+                            isPlaying: true,
+                            maxHeight: tallHeroMaxHeight,
+                            fadeStart: 0.46,
+                            topScrimOpacity: 0.52,
+                          ),
+                        ),
+                      Container(
+                        decoration: showFullBleedTall
+                            ? null
+                            : BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    p.albumTintOverlay(_headerTint),
+                                    p.canvas,
+                                  ],
+                                ),
+                              ),
+                        child: SafeArea(
+                          bottom: false,
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    IconButton(
+                                      onPressed: () =>
+                                          Navigator.maybePop(context),
+                                      icon: Icon(
+                                        Icons.arrow_back_rounded,
+                                        color: p.textPrimary,
+                                      ),
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 40,
+                                        minHeight: 40,
+                                      ),
+                                      tooltip: 'Back',
                                     ),
-                              icon: Icon(
-                                Icons.more_horiz_rounded,
-                                color: p.textPrimary,
-                              ),
-                              tooltip: 'Album options',
-                            ),
-                          ],
-                        ),
-                        if (_catalogAction case final String action)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: LoadingStatus(label: action),
-                          ),
-                        const SizedBox(height: 8),
-                        Center(
-                          child: LayoutBuilder(
-                            builder: (context, constraints) {
-                              final screenH = MediaQuery.sizeOf(context).height;
-                              final maxByWidth = constraints.maxWidth * 0.74;
-                              final maxByHeight = screenH * 0.44;
-                              final raw = maxByWidth < maxByHeight
-                                  ? maxByWidth
-                                  : maxByHeight;
-                              final artSize = raw.clamp(170.0, 300.0);
-                              const artRadius = KazuPalette.radiusControl;
-                              if (customCanvas != null &&
-                                  controller.animatedCanvasEnabled) {
-                                return AnimatedAlbumCanvas(
-                                  artworkPath: effectiveArt,
-                                  customCanvasPath: customCanvas,
-                                  fallbackCanvasUrl: customCanvasFallback,
-                                  isPlaying: true,
-                                  size: artSize,
-                                  radius: artRadius,
-                                );
-                              }
-                              return ArtworkBox(
-                                artworkPath: effectiveArt,
-                                size: artSize,
-                                radius: artRadius,
-                                iconSize: 54,
-                              );
-                            },
-                          ),
-                        ),
-                        const SizedBox(height: 20),
+                                    IconButton(
+                                      onPressed: _catalogAction != null
+                                          ? null
+                                          : () => _showAlbumMenu(
+                                              context,
+                                              controller,
+                                              liveAlbum ?? widget.album,
+                                              effectiveArt,
+                                              customCanvas,
+                                              tracks.firstOrNull?.title,
+                                            ),
+                                      icon: Icon(
+                                        Icons.more_horiz_rounded,
+                                        color: p.textPrimary,
+                                      ),
+                                      tooltip: 'Album options',
+                                    ),
+                                  ],
+                                ),
+                                if (_catalogAction case final String action)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 8),
+                                    child: LoadingStatus(label: action),
+                                  ),
+                                if (showFullBleedTall)
+                                  SizedBox(height: tallSpacerHeight)
+                                else ...[
+                                  const SizedBox(height: 8),
+                                  Center(
+                                    child: LayoutBuilder(
+                                      builder: (context, constraints) {
+                                        final screenH =
+                                            MediaQuery.sizeOf(context).height;
+                                        final maxByWidth =
+                                            constraints.maxWidth * 0.74;
+                                        final maxByHeight = screenH * 0.44;
+                                        final raw = maxByWidth < maxByHeight
+                                            ? maxByWidth
+                                            : maxByHeight;
+                                        final artSize = raw.clamp(170.0, 300.0);
+                                        const artRadius =
+                                            KazuPalette.radiusControl;
+                                        if (customCanvas != null &&
+                                            controller.animatedCanvasEnabled) {
+                                          return AnimatedAlbumCanvas(
+                                            artworkPath: effectiveArt,
+                                            customCanvasPath: customCanvas,
+                                            fallbackCanvasUrl:
+                                                customCanvasFallback,
+                                            isPlaying: true,
+                                            size: artSize,
+                                            radius: artRadius,
+                                          );
+                                        }
+                                        return ArtworkBox(
+                                          artworkPath: effectiveArt,
+                                          size: artSize,
+                                          radius: artRadius,
+                                          iconSize: 54,
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                  const SizedBox(height: 20),
+                                ],
                         Text(
                           _albumName,
                           style: TextStyle(
@@ -642,6 +728,10 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                   ),
                 ),
               ),
+                    ],
+                  );
+                },
+              ),
             ),
             if (_isSelecting)
               SliverToBoxAdapter(
@@ -676,7 +766,11 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                   final selected = _selectedIds.contains(track.id);
                   final highlighted = _isSelecting ? selected : active;
                   final displayNumber = track.trackNumber ?? (idx + 1);
-                  return InkWell(
+                  return SwipeTrackAction(
+                    swipeKey: ValueKey('album_track_${track.id}_$idx'),
+                    track: track,
+                    enabled: !_isSelecting,
+                    child: InkWell(
                     onTap: () {
                       if (_isSelecting) {
                         _toggleSelection(track.id);
@@ -816,7 +910,8 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                         ],
                       ),
                     ),
-                  );
+                  ),
+                );
                 },
               ),
             ),
@@ -829,6 +924,16 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                 ),
               ),
             ),
+            ...buildAlbumReleaseSection(
+              context,
+              p,
+              title: 'More by artist',
+              items: moreByArtist,
+              subtitleBuilder: (album) => [
+                album.releaseType,
+                if (album.releaseYear != null) '${album.releaseYear}',
+              ].join(' · '),
+            ),
             const SliverToBoxAdapter(
               child: SafeArea(top: false, child: SizedBox(height: 24)),
             ),
@@ -837,4 +942,84 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
       ),
     );
   }
+}
+
+List<Widget> buildAlbumReleaseSection(
+  BuildContext context,
+  KazuPalette p, {
+  required String title,
+  required List<AlbumGroup> items,
+  required String Function(AlbumGroup) subtitleBuilder,
+}) {
+  if (items.isEmpty) return const [];
+  return [
+    SliverToBoxAdapter(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
+        child: Text(
+          title,
+          style: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w700,
+            color: p.textPrimary,
+          ),
+        ),
+      ),
+    ),
+    SliverToBoxAdapter(
+      child: SizedBox(
+        height: 192,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          itemCount: items.length,
+          separatorBuilder: (_, _) => const SizedBox(width: 12),
+          itemBuilder: (_, idx) {
+            final album = items[idx];
+            return InkWell(
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => AlbumDetailScreen(album: album),
+                ),
+              ),
+              borderRadius: BorderRadius.circular(KazuPalette.radiusControl),
+              child: SizedBox(
+                width: 136,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ArtworkBox(
+                      artworkPath: album.artworkPath,
+                      size: 136,
+                      radius: KazuPalette.radiusControl,
+                      iconSize: 32,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      album.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitleBuilder(album),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: p.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    ),
+  ];
 }

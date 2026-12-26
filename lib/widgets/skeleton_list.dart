@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_tokens.dart';
 
-/// Geometry-matched skeleton list placeholder for loading states.
+/// Flat, unboxed geometry-matched skeleton list placeholder matching TrackTile.
 class SkeletonList extends StatefulWidget {
-  const SkeletonList({super.key, this.itemCount = 7});
+  const SkeletonList({super.key, this.itemCount = 8});
 
   final int itemCount;
 
@@ -15,6 +15,9 @@ class SkeletonList extends StatefulWidget {
 class _SkeletonListState extends State<SkeletonList>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+
+  static const _titleWidths = <double>[176, 144, 198, 158, 186, 136, 168, 190];
+  static const _subtitleWidths = <double>[118, 96, 134, 108, 126, 92, 114, 130];
 
   @override
   void initState() {
@@ -34,33 +37,35 @@ class _SkeletonListState extends State<SkeletonList>
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) {
-        final alpha = 0.45 + (_controller.value * 0.45);
+        final t = reduceMotion ? 0.5 : _controller.value;
+        final alpha = 0.40 + (t * 0.45);
         final blockColor = p.subtle.withValues(alpha: alpha);
+        final mutedBlockColor = p.subtle.withValues(alpha: alpha * 0.72);
+
         return ListView.separated(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 96),
           itemCount: widget.itemCount,
-          separatorBuilder: (_, _) => const SizedBox(height: 10),
-          itemBuilder: (_, _) {
+          separatorBuilder: (_, _) => const SizedBox(height: 6),
+          itemBuilder: (_, index) {
+            final titleW = _titleWidths[index % _titleWidths.length];
+            final subW = _subtitleWidths[index % _subtitleWidths.length];
             return Container(
-              height: 68,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: BorderRadius.circular(KazuPalette.radiusCard),
-                border: Border.all(color: p.border, width: 1),
-              ),
+              constraints: const BoxConstraints(minHeight: 58),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
               child: Row(
                 children: [
                   Container(
-                    width: 48,
-                    height: 48,
+                    width: 46,
+                    height: 46,
                     decoration: BoxDecoration(
                       color: blockColor,
                       borderRadius: BorderRadius.circular(
-                        KazuPalette.radiusControl,
+                        KazuPalette.radiusCompact,
                       ),
                     ),
                   ),
@@ -71,20 +76,20 @@ class _SkeletonListState extends State<SkeletonList>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Container(
-                          height: 14,
-                          width: 170,
+                          height: 13,
+                          width: titleW,
                           decoration: BoxDecoration(
                             color: blockColor,
-                            borderRadius: BorderRadius.circular(4),
+                            borderRadius: BorderRadius.circular(3),
                           ),
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 7),
                         Container(
-                          height: 11,
-                          width: 110,
+                          height: 10,
+                          width: subW,
                           decoration: BoxDecoration(
-                            color: blockColor,
-                            borderRadius: BorderRadius.circular(4),
+                            color: mutedBlockColor,
+                            borderRadius: BorderRadius.circular(3),
                           ),
                         ),
                       ],
@@ -92,11 +97,11 @@ class _SkeletonListState extends State<SkeletonList>
                   ),
                   const SizedBox(width: 12),
                   Container(
-                    height: 12,
-                    width: 36,
+                    height: 11,
+                    width: 32,
                     decoration: BoxDecoration(
-                      color: blockColor,
-                      borderRadius: BorderRadius.circular(4),
+                      color: mutedBlockColor,
+                      borderRadius: BorderRadius.circular(3),
                     ),
                   ),
                 ],

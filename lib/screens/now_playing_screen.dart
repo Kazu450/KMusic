@@ -223,9 +223,23 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     return Consumer<MusicController>(
       builder: (context, controller, _) {
         final track = controller.currentTrack;
+        final screenSize = MediaQuery.sizeOf(context);
+        final isWideScreen =
+            (screenSize.width > screenSize.height && screenSize.width >= 560) ||
+            screenSize.width >= 780;
+        final canvasPath = controller.currentCustomCanvasPath;
+        final isImmersive = controller.tallArtwork && !isWideScreen;
+        final hasFullBleedTall =
+            isImmersive &&
+            controller.animatedCanvasEnabled &&
+            AnimatedAlbumCanvas.hasPlayableCanvas(canvasPath);
+        final showFullBleedTall = hasFullBleedTall && !_showLyrics;
+        final effectiveBackgroundStyle = showFullBleedTall
+            ? PlayerBackgroundStyle.ambientBlur
+            : PlayerBackgroundStyle.gradient;
         final p = _playerControlsPalette(
           basePalette,
-          controller.playerBackgroundStyle,
+          effectiveBackgroundStyle,
           controller.currentArtworkColors,
         );
         if (track == null) {
@@ -242,6 +256,11 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         }
 
         final isDragging = _dragOffsetY > 0.5;
+        final tallCoverMaxHeight = (screenSize.width * (4 / 3)).clamp(
+          360.0,
+          screenSize.height * 0.70,
+        );
+
         final scaffold = Scaffold(
           backgroundColor: p.canvas,
           extendBody: true,
@@ -249,42 +268,88 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           body: Stack(
             fit: StackFit.expand,
             children: [
-              if (controller.playerBackgroundStyle !=
-                  PlayerBackgroundStyle.solid)
-                AmbientArtworkBackdrop(
-                  colors: controller.currentArtworkColors,
-                  isPlaying: _routeSettled && controller.isPlaying,
-                  artworkPath: track.artworkPath,
-                  style: controller.playerBackgroundStyle,
+              AmbientArtworkBackdrop(
+                colors: controller.currentArtworkColors,
+                isPlaying: _routeSettled && controller.isPlaying,
+                artworkPath: track.artworkPath,
+                style: effectiveBackgroundStyle,
+                tallCover: showFullBleedTall,
+              ),
+              if (hasFullBleedTall)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: Offstage(
+                    offstage: _showLyrics,
+                    child: FullBleedAnimatedCover(
+                      artworkPath: track.artworkPath,
+                      customCanvasPath: canvasPath!,
+                      fallbackCanvasUrl:
+                          controller.currentCustomCanvasFallbackUrl,
+                      isPlaying: controller.isPlaying && !_showLyrics,
+                      maxHeight: tallCoverMaxHeight,
+                      deferVideo: false,
+                      fadeStart: 0.48,
+                      topFade: 0.0,
+                      topScrimOpacity: 0.24,
+                    ),
+                  ),
+                ),
+              if (showFullBleedTall &&
+                  effectiveBackgroundStyle == PlayerBackgroundStyle.ambientBlur)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          stops: const [0.0, 0.48, 0.68, 0.86, 1.0],
+                          colors: [
+                            Colors.transparent,
+                            Colors.transparent,
+                            Colors.black.withValues(alpha: 0.28),
+                            Colors.black.withValues(alpha: 0.46),
+                            Colors.black.withValues(alpha: 0.58),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               SafeArea(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
                   child: Column(
                     children: [
-                      GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onVerticalDragStart: _showLyrics
-                            ? _handleVerticalDragStart
-                            : null,
-                        onVerticalDragUpdate: _showLyrics
-                            ? _handleVerticalDragUpdate
-                            : null,
-                        onVerticalDragEnd: _showLyrics
-                            ? _handleVerticalDragEnd
-                            : null,
-                        child: _buildHeader(context, p, track, controller),
-                      ),
-                      const SizedBox(height: 10),
+                      if (!isImmersive || _showLyrics) ...[
+                        GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onVerticalDragStart: _showLyrics
+                              ? _handleVerticalDragStart
+                              : null,
+                          onVerticalDragUpdate: _showLyrics
+                              ? _handleVerticalDragUpdate
+                              : null,
+                          onVerticalDragEnd: _showLyrics
+                              ? _handleVerticalDragEnd
+                              : null,
+                          child: _buildHeader(
+                            context,
+                            p,
+                            track,
+                            controller,
+                            fullBleedTall: showFullBleedTall,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                      ] else
+                        const SizedBox(height: 6),
                       Expanded(
                         child: LayoutBuilder(
                           builder: (context, constraints) {
-                            final size = MediaQuery.sizeOf(context);
-                            final isWide =
-                                (size.width > size.height &&
-                                    size.width >= 560) ||
-                                size.width >= 780;
-                            if (isWide) {
+                            if (isWideScreen) {
                               return _buildWideLayout(
                                 context,
                                 p,
@@ -293,19 +358,28 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                 constraints,
                               );
                             }
-                            return _showLyrics
-                                ? _buildLyricsLayout(
+                            return IndexedStack(
+                              index: _showLyrics ? 1 : 0,
+                              children: [
+                                _buildArtworkOrCanvasLayout(
+                                  context,
+                                  p,
+                                  track,
+                                  controller,
+                                  immersive: isImmersive,
+                                  fullBleedTall: hasFullBleedTall,
+                                ),
+                                if (_showLyrics)
+                                  _buildLyricsLayout(
                                     context,
                                     p,
                                     track,
                                     controller,
                                   )
-                                : _buildArtworkOrCanvasLayout(
-                                    context,
-                                    p,
-                                    track,
-                                    controller,
-                                  );
+                                else
+                                  const SizedBox.shrink(),
+                              ],
+                            );
                           },
                         ),
                       ),
@@ -316,14 +390,15 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             ],
           ),
         );
-        final playerSurface = isDragging
-            ? ClipRRect(
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(22),
-                ),
-                child: scaffold,
-              )
-            : scaffold;
+        // Keep ClipRRect permanently in the tree so starting/ending a vertical
+        // drag never remounts the Scaffold or restarts the animated cover.
+        final playerSurface = ClipRRect(
+          borderRadius: isDragging
+              ? const BorderRadius.vertical(top: Radius.circular(22))
+              : BorderRadius.zero,
+          clipBehavior: isDragging ? Clip.antiAlias : Clip.none,
+          child: scaffold,
+        );
 
         return PopScope<Object?>(
           canPop: !_showLyrics,
@@ -363,8 +438,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     BuildContext context,
     KazuPalette p,
     AudioTrack track,
-    MusicController controller,
-  ) {
+    MusicController controller, {
+    bool fullBleedTall = false,
+  }) {
+    const tallShadows = [
+      Shadow(color: Color(0xA6000000), blurRadius: 8, offset: Offset(0, 1)),
+    ];
     final playbackSource = controller.playbackSource;
     final matchingAlbum = (!_showLyrics && playbackSource == null)
         ? controller.albums
@@ -390,7 +469,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           icon: Icon(
             Icons.keyboard_arrow_down_rounded,
             size: 26,
-            color: p.iconActive,
+            color: fullBleedTall ? Colors.white : p.iconActive,
+            shadows: fullBleedTall ? tallShadows : null,
           ),
           tooltip: 'Close player',
         ),
@@ -406,7 +486,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                     fontSize: 10,
                     fontWeight: FontWeight.w600,
                     letterSpacing: 0.9,
-                    color: p.textMuted,
+                    color: fullBleedTall
+                        ? Colors.white.withValues(alpha: 0.86)
+                        : p.textMuted,
+                    shadows: fullBleedTall ? tallShadows : null,
                   ),
                 ),
                 const SizedBox(height: 2),
@@ -417,7 +500,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
-                    color: p.textPrimary,
+                    color: fullBleedTall ? Colors.white : p.textPrimary,
+                    shadows: fullBleedTall ? tallShadows : null,
                   ),
                 ),
               ],
@@ -427,7 +511,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         IconButton(
           onPressed: () =>
               showTrackActionsSheet(context, track, showSleepTimer: true),
-          icon: Icon(Icons.more_horiz_rounded, size: 22, color: p.iconActive),
+          icon: Icon(
+            Icons.more_horiz_rounded,
+            size: 22,
+            color: fullBleedTall ? Colors.white : p.iconActive,
+            shadows: fullBleedTall ? tallShadows : null,
+          ),
           tooltip: 'Track options',
         ),
       ],
@@ -466,42 +555,50 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     BuildContext context,
     KazuPalette p,
     AudioTrack track,
-    MusicController controller,
-  ) {
+    MusicController controller, {
+    bool immersive = false,
+    bool fullBleedTall = false,
+  }) {
     final isFav = controller.isFavorite(track.id);
 
     return Column(
       children: [
-        const Spacer(flex: 1),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final maxByWidth = constraints.maxWidth * 0.98;
-            final maxByHeight = (MediaQuery.sizeOf(context).height * 0.46)
-                .clamp(220.0, 420.0);
-            final artSize =
-                (maxByWidth < maxByHeight ? maxByWidth : maxByHeight).clamp(
-                  220.0,
-                  420.0,
+        if (fullBleedTall)
+          const Expanded(child: SizedBox.shrink())
+        else ...[
+          const Spacer(flex: 1),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final maxByWidth =
+                  constraints.maxWidth * (immersive ? 1.0 : 0.98);
+              final maxByHeight =
+                  (MediaQuery.sizeOf(context).height * (immersive ? 0.54 : 0.46))
+                      .clamp(220.0, immersive ? 460.0 : 420.0);
+              final artSize =
+                  (maxByWidth < maxByHeight ? maxByWidth : maxByHeight).clamp(
+                    220.0,
+                    immersive ? 460.0 : 420.0,
+                  );
+              if (controller.animatedCanvasEnabled && !immersive) {
+                return AnimatedAlbumCanvas(
+                  artworkPath: track.artworkPath,
+                  customCanvasPath: controller.currentCustomCanvasPath,
+                  fallbackCanvasUrl: controller.currentCustomCanvasFallbackUrl,
+                  isPlaying: controller.isPlaying && !_showLyrics,
+                  size: artSize,
+                  deferVideo: false,
                 );
-            if (controller.animatedCanvasEnabled) {
-              return AnimatedAlbumCanvas(
+              }
+              return ArtworkBox(
                 artworkPath: track.artworkPath,
-                customCanvasPath: controller.currentCustomCanvasPath,
-                fallbackCanvasUrl: controller.currentCustomCanvasFallbackUrl,
-                isPlaying: controller.isPlaying,
                 size: artSize,
-                deferVideo: !_routeSettled,
+                radius: immersive ? 14 : KazuPalette.radiusCard,
+                iconSize: 56,
               );
-            }
-            return ArtworkBox(
-              artworkPath: track.artworkPath,
-              size: artSize,
-              radius: KazuPalette.radiusCard,
-              iconSize: 56,
-            );
-          },
-        ),
-        const Spacer(flex: 1),
+            },
+          ),
+          const Spacer(flex: 1),
+        ],
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -523,7 +620,16 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         style: TextStyle(
                           fontSize: 22,
                           fontWeight: FontWeight.w700,
-                          color: p.textPrimary,
+                          color: fullBleedTall ? Colors.white : p.textPrimary,
+                          shadows: fullBleedTall
+                              ? const [
+                                  Shadow(
+                                    color: Color(0x99000000),
+                                    blurRadius: 10,
+                                    offset: Offset(0, 1),
+                                  ),
+                                ]
+                              : null,
                         ),
                       ),
                     ),
@@ -543,7 +649,18 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w400,
-                          color: p.textBody,
+                          color: fullBleedTall
+                              ? Colors.white.withValues(alpha: 0.88)
+                              : p.textBody,
+                          shadows: fullBleedTall
+                              ? const [
+                                  Shadow(
+                                    color: Color(0x88000000),
+                                    blurRadius: 8,
+                                    offset: Offset(0, 1),
+                                  ),
+                                ]
+                              : null,
                         ),
                       ),
                     ),
@@ -551,11 +668,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 ],
               ),
             ),
-            IconButton(
-              onPressed: () => pickPlaylistForTrack(context, track),
-              icon: Icon(Icons.playlist_add_rounded, color: p.iconIdle),
-              tooltip: 'Add to playlist',
-            ),
+            if (!immersive)
+              IconButton(
+                onPressed: () => pickPlaylistForTrack(context, track),
+                icon: Icon(Icons.playlist_add_rounded, color: p.iconIdle),
+                tooltip: 'Add to playlist',
+              ),
             IconButton(
               onPressed: () async {
                 await controller.toggleFavorite(track.id);
@@ -572,6 +690,16 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               ),
               tooltip: 'Favorite',
             ),
+            if (immersive)
+              IconButton(
+                onPressed: () => showTrackActionsSheet(
+                  context,
+                  track,
+                  showSleepTimer: true,
+                ),
+                icon: Icon(Icons.more_horiz_rounded, color: p.iconIdle),
+                tooltip: 'Track options',
+              ),
           ],
         ),
         const SizedBox(height: 14),
@@ -602,7 +730,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           fallbackCanvasUrl: controller.currentCustomCanvasFallbackUrl,
           isPlaying: controller.isPlaying,
           size: artSize,
-          deferVideo: !_routeSettled,
+          deferVideo: false,
         );
       }
       return ArtworkBox(
