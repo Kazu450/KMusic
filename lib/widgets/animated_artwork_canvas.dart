@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -9,6 +10,13 @@ import 'package:video_player/video_player.dart';
 
 import '../services/artwork_palette_service.dart';
 import '../theme/app_tokens.dart';
+
+/// Shared route observer scoped to full-screen [PageRoute]s so animated
+/// artwork pauses/releases when covered by another full page (e.g. Now Playing
+/// opening over Album Detail), but stays playing smoothly behind translucent
+/// bottom sheets and three-dots option menus.
+final RouteObserver<PageRoute<void>> appRouteObserver =
+    RouteObserver<PageRoute<void>>();
 
 bool _isRemoteUrl(String path) =>
     path.startsWith('http://') || path.startsWith('https://');
@@ -23,208 +31,356 @@ bool _isVideoPath(String path) {
   return const ['.mp4', '.m4v', '.mov', '.webm', '.m3u8'].contains(ext);
 }
 
-/// Holds at most 2 initialized, paused [VideoPlayerController]s (current track
-/// + next queued track) so opening Now Playing and skipping tracks start on
-/// frame 0 with zero playback overhead when closed or backgrounded.
-class _WarmVideoCache {
-  static const int _maxParked = 2;
-  static final Map<String, VideoPlayerController> _parked = {};
-  static final Map<String, Future<VideoPlayerController?>> _pending = {};
-  static final Map<String, int> _tokens = {};
-  static int _globalSeq = 0;
+String _resolvePreferredVideoSource(String rawPath) {
+  if (!_isRemoteUrl(rawPath) &&
+      rawPath.toLowerCase().endsWith('.mp4') &&
+      p_path.basename(rawPath).startsWith('am_')) {
+    final siblingM3u8 = p_path.setExtension(rawPath, '.m3u8');
+    if (File(siblingM3u8).existsSync()) {
+      return siblingM3u8;
+    }
+  }
+  return rawPath;
+}
 
-  static VideoPlayerController _createController(String source) {
-    final options = VideoPlayerOptions(mixWithOthers: true);
-    if (_isRemoteUrl(source)) {
-      return VideoPlayerController.networkUrl(
-        Uri.parse(source),
-        formatHint: source.toLowerCase().contains('.m3u8')
-            ? VideoFormat.hls
-            : null,
-        videoPlayerOptions: options,
-      );
-    }
-    if (source.toLowerCase().endsWith('.m3u8')) {
-      return VideoPlayerController.networkUrl(
-        Uri.file(source),
-        formatHint: VideoFormat.hls,
-        videoPlayerOptions: options,
-      );
-    }
-    return VideoPlayerController.file(
-      File(source),
+VideoPlayerController _createCanvasVideoController(String source) {
+  final options = VideoPlayerOptions(mixWithOthers: true);
+  if (_isRemoteUrl(source)) {
+    return VideoPlayerController.networkUrl(
+      Uri.parse(source),
+      formatHint: source.toLowerCase().contains('.m3u8')
+          ? VideoFormat.hls
+          : null,
       videoPlayerOptions: options,
     );
   }
+  if (source.toLowerCase().endsWith('.m3u8')) {
+    return VideoPlayerController.networkUrl(
+      Uri.file(source),
+      formatHint: VideoFormat.hls,
+      videoPlayerOptions: options,
+    );
+  }
+  return VideoPlayerController.file(
+    File(source),
+    videoPlayerOptions: options,
+  );
+}
 
-  static String? resolvePrimarySource(String path) {
-    if (path.isEmpty) return null;
-    if (!_isRemoteUrl(path) &&
-        path.toLowerCase().endsWith('.mp4') &&
-        p_path.basename(path).startsWith('am_')) {
-      final siblingM3u8 = p_path.setExtension(path, '.m3u8');
-      if (File(siblingM3u8).existsSync()) {
-        return siblingM3u8;
-      }
+/// Strictly bounded paused video controller cache (never plays in the
+/// background):
+/// - Parked slot: keeps the recently closed Now Playing cover paused for up to
+///   12 seconds so reopening the Mini Player resumes instantly, then disposes
+///   itself automatically when idle or when the app backgrounds.
+/// - Prewarm slot: while Now Playing is actively open, pre-initializes ONLY the
+///   next queued local cover paused at frame 0 so skipping tracks feels
+///   instant; immediately disposed as soon as Now Playing closes.
+class AnimatedCanvasCache {
+  static String? _parkedSource;
+  static VideoPlayerController? _parkedController;
+  static Timer? _parkedIdleTimer;
+
+  static String? _prewarmSource;
+  static VideoPlayerController? _prewarmController;
+  static String? _prewarmingSource;
+  static Future<void>? _prewarmFuture;
+  static Timer? _prewarmIdleTimer;
+  static int _prewarmToken = 0;
+
+  static bool _nowPlayingOpen = false;
+  static final Set<String> _activeSources = <String>{};
+  static final Set<String> _verifiedExistingFiles = <String>{};
+
+  static bool get isNowPlayingOpen => _nowPlayingOpen;
+
+  static void setNowPlayingOpen(bool open) {
+    _nowPlayingOpen = open;
+    if (open) {
+      _prewarmIdleTimer?.cancel();
+      _prewarmIdleTimer = null;
     }
-    return path;
   }
 
-  static void _evictOverflow() {
-    while (_parked.length > _maxParked) {
-      final oldestKey = _parked.keys.first;
-      final oldest = _parked.remove(oldestKey);
-      oldest?.dispose();
+  static void markActiveSource(String? source) {
+    if (source != null && source.isNotEmpty) {
+      _activeSources.add(source);
     }
   }
 
-  /// Pre-initializes a local animated video file in the background (paused at
-  /// frame 0) so opening Now Playing or skipping to the next track is instant.
-  static void prewarm(String path) {
-    if (_isRemoteUrl(path) || !_isVideoPath(path)) return;
-    final source = resolvePrimarySource(path);
-    if (source == null || !File(source).existsSync()) return;
-    if (_parked.containsKey(source)) {
-      // Refresh LRU position.
-      final existing = _parked.remove(source)!;
-      _parked[source] = existing;
-      return;
+  static void unmarkActiveSource(String? source) {
+    if (source != null && source.isNotEmpty) {
+      _activeSources.remove(source);
     }
-    if (_pending.containsKey(source)) return;
-
-    // Cap in-flight prewarms to 2 so rapid skipping never queues extra work.
-    while (_pending.length >= _maxParked) {
-      final oldestPending = _pending.keys.first;
-      _pending.remove(oldestPending);
-      _tokens.remove(oldestPending);
-    }
-
-    final token = ++_globalSeq;
-    _tokens[source] = token;
-    _pending[source] = _runPrewarm(source, token);
   }
 
-  static Future<VideoPlayerController?> _runPrewarm(
-    String source,
-    int token,
-  ) async {
-    VideoPlayerController? controller;
-    try {
-      controller = _createController(source);
-      await controller.initialize();
-      final val = controller.value;
-      if (_tokens[source] != token ||
-          !val.isInitialized ||
-          val.hasError ||
-          val.size.width <= 0 ||
-          val.size.height <= 0) {
-        await controller.dispose();
-        return null;
-      }
-      await controller.setLooping(true);
-      await controller.setVolume(0);
-      if (_tokens[source] != token) {
-        await controller.dispose();
-        return null;
-      }
-      _pending.remove(source);
-      _tokens.remove(source);
-      park(source, controller);
-      return controller;
-    } catch (_) {
-      try {
-        await controller?.dispose();
-      } catch (_) {}
-      if (_tokens[source] == token) {
-        _pending.remove(source);
-        _tokens.remove(source);
-      }
-      return null;
+  static bool hasLocalFile(String path) {
+    if (_verifiedExistingFiles.contains(path)) return true;
+    final exists = File(path).existsSync();
+    if (exists) _verifiedExistingFiles.add(path);
+    return exists;
+  }
+
+  static void invalidateFilePath(String? path) {
+    if (path == null) {
+      _verifiedExistingFiles.clear();
+    } else {
+      _verifiedExistingFiles.remove(path);
     }
   }
 
   static VideoPlayerController? take(String source) {
-    final c = _parked.remove(source);
-    if (c != null) {
+    if (_parkedSource == source && _parkedController != null) {
+      _parkedIdleTimer?.cancel();
+      _parkedIdleTimer = null;
+      final c = _parkedController!;
+      _parkedSource = null;
+      _parkedController = null;
       if (c.value.isInitialized && !c.value.hasError) {
         return c;
       }
-      c.dispose();
+      unawaited(c.dispose());
+    }
+    if (_prewarmSource == source && _prewarmController != null) {
+      _prewarmIdleTimer?.cancel();
+      _prewarmIdleTimer = null;
+      final c = _prewarmController!;
+      _prewarmSource = null;
+      _prewarmController = null;
+      if (c.value.isInitialized && !c.value.hasError) {
+        return c;
+      }
+      unawaited(c.dispose());
     }
     return null;
   }
 
-  /// If a background prewarm for [source] is currently in flight, awaits it
-  /// and claims the resulting controller instead of initializing a duplicate.
-  static Future<VideoPlayerController?> takePending(String source) async {
-    final future = _pending[source];
-    if (future == null) return null;
-    await future;
-    return take(source);
+  static Future<VideoPlayerController?> takeOrAwaitPrewarm(
+    String source,
+  ) async {
+    final immediate = take(source);
+    if (immediate != null) return immediate;
+    if (_prewarmingSource == source && _prewarmFuture != null) {
+      await _prewarmFuture;
+      return take(source);
+    }
+    return null;
   }
 
   static void park(String source, VideoPlayerController controller) {
     if (!controller.value.isInitialized || controller.value.hasError) {
-      controller.dispose();
+      unawaited(controller.dispose());
       return;
     }
-    final existing = _parked.remove(source);
-    if (existing != null && !identical(existing, controller)) {
-      existing.dispose();
+    _parkedIdleTimer?.cancel();
+    _parkedIdleTimer = null;
+    final old = _parkedController;
+    _parkedSource = source;
+    _parkedController = controller;
+    if (old != null && !identical(old, controller)) {
+      unawaited(old.dispose());
     }
-    _parked[source] = controller;
-    controller.pause();
-    _evictOverflow();
+    unawaited(controller.pause());
   }
 
-  static void releaseAll() {
-    _pending.clear();
-    _tokens.clear();
-    final controllers = _parked.values.toList();
-    _parked.clear();
-    for (final c in controllers) {
-      c.dispose();
+  /// Pre-initializes ONLY the active track's local animated cover paused at
+  /// frame 0 while Now Playing is closed (0% CPU while paused), so opening
+  /// Now Playing after an automatic track advance or song tap is instant.
+  /// Automatically cleared when the app backgrounds.
+  static void prewarmForClosedPlayer(String? rawPath) {
+    if (_nowPlayingOpen) return;
+    if (rawPath == null || rawPath.isEmpty) return;
+    prewarmLocal(rawPath);
+  }
+
+  static void prewarmLocal(
+    String? rawPath, {
+    String? activeSource,
+    Duration? autoReleaseAfter,
+  }) {
+    if (rawPath == null ||
+        rawPath.isEmpty ||
+        _isRemoteUrl(rawPath) ||
+        !_isVideoPath(rawPath)) {
+      releasePrewarm();
+      return;
     }
+    final source = _resolvePreferredVideoSource(rawPath);
+    if (source == activeSource ||
+        _activeSources.contains(source) ||
+        source == _parkedSource ||
+        source == _prewarmSource ||
+        source == _prewarmingSource) {
+      return;
+    }
+    if (!hasLocalFile(source)) {
+      releasePrewarm();
+      return;
+    }
+    releasePrewarm();
+    final token = ++_prewarmToken;
+    _prewarmingSource = source;
+    final controller = _createCanvasVideoController(source);
+    final future = () async {
+      try {
+        await controller.initialize();
+        if (token != _prewarmToken) {
+          await controller.dispose();
+          return;
+        }
+        final val = controller.value;
+        if (!val.isInitialized ||
+            val.hasError ||
+            val.size.width <= 0 ||
+            val.size.height <= 0) {
+          await controller.dispose();
+          return;
+        }
+        await Future.wait([
+          controller.setLooping(true),
+          controller.setVolume(0),
+        ]);
+        if (token != _prewarmToken) {
+          await controller.dispose();
+          return;
+        }
+        _prewarmSource = source;
+        _prewarmController = controller;
+        if (autoReleaseAfter != null && !_nowPlayingOpen) {
+          _prewarmIdleTimer?.cancel();
+          _prewarmIdleTimer = Timer(autoReleaseAfter, releasePrewarm);
+        }
+      } catch (_) {
+        await controller.dispose();
+      } finally {
+        if (_prewarmingSource == source) {
+          _prewarmingSource = null;
+          _prewarmFuture = null;
+        }
+      }
+    }();
+    _prewarmFuture = future;
+    unawaited(future);
+  }
+
+  static void releaseParked() {
+    _parkedIdleTimer?.cancel();
+    _parkedIdleTimer = null;
+    final old = _parkedController;
+    _parkedSource = null;
+    _parkedController = null;
+    if (old != null) {
+      unawaited(old.dispose());
+    }
+  }
+
+  static void releasePrewarm() {
+    _prewarmIdleTimer?.cancel();
+    _prewarmIdleTimer = null;
+    _prewarmToken++;
+    _prewarmingSource = null;
+    _prewarmFuture = null;
+    final old = _prewarmController;
+    _prewarmSource = null;
+    _prewarmController = null;
+    if (old != null) {
+      unawaited(old.dispose());
+    }
+  }
+
+  static void clearAll() {
+    releaseParked();
+    releasePrewarm();
+    _verifiedExistingFiles.clear();
   }
 }
 
 /// Looping, muted video canvas (Apple Music motion artwork style).
 class _VideoCanvas extends StatefulWidget {
   const _VideoCanvas({
-    super.key,
     required this.path,
     required this.frameBuilder,
     required this.isPlaying,
     this.fallbackUrl,
-    this.fit = BoxFit.cover,
+    this.keepWarmOnDispose = false,
+    this.releaseWhenCovered = false,
+    this.prewarmNextPath,
     this.alignment = Alignment.center,
   });
 
-  final Widget Function(Widget? video, Size? videoSize) frameBuilder;
+  final Widget Function(Widget?) frameBuilder;
   final String path;
   final bool isPlaying;
   final String? fallbackUrl;
-  final BoxFit fit;
-  final Alignment alignment;
+  final bool keepWarmOnDispose;
+  final bool releaseWhenCovered;
+  final String? prewarmNextPath;
+  final AlignmentGeometry alignment;
 
   @override
   State<_VideoCanvas> createState() => _VideoCanvasState();
 }
 
 class _VideoCanvasState extends State<_VideoCanvas>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, RouteAware {
   VideoPlayerController? _controller;
   String? _activeSource;
   bool _failed = false;
   int _initToken = 0;
   List<String> _candidates = const [];
   int _candidateIndex = 0;
+  PageRoute<void>? _subscribedRoute;
+  bool _routeVisible = true;
+  bool _appResumed = true;
+
+  bool get _shouldPlay => widget.isPlaying && _routeVisible && _appResumed;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _startInitialization(syncClaim: true);
+    final life = WidgetsBinding.instance.lifecycleState;
+    _appResumed = life == null || life == AppLifecycleState.resumed;
+    _startInitialization();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route is PageRoute<void> && route != _subscribedRoute) {
+      if (_subscribedRoute != null) {
+        appRouteObserver.unsubscribe(this);
+      }
+      _subscribedRoute = route;
+      appRouteObserver.subscribe(this, route);
+      _routeVisible = route.isCurrent;
+      _syncPlaybackState();
+    }
+  }
+
+  @override
+  void didPushNext() {
+    _routeVisible = false;
+    if (widget.releaseWhenCovered) {
+      _initToken++;
+      // Park paused for instant handoff when Now Playing opens over Album
+      // Detail for the same album; auto-disposes when replaced or after 12s.
+      _releaseActiveControllerAsync(allowPark: _appResumed);
+      if (mounted) setState(() {});
+    } else {
+      _syncPlaybackState();
+    }
+  }
+
+  @override
+  void didPopNext() {
+    _routeVisible = true;
+    if (widget.releaseWhenCovered && _controller == null) {
+      _startInitialization();
+    } else {
+      _syncPlaybackState();
+      _maybePrewarmNext();
+    }
   }
 
   List<String> _buildCandidates() {
@@ -235,68 +391,114 @@ class _VideoCanvasState extends State<_VideoCanvas>
       }
     }
 
-    // If an older Apple Music fragmented .mp4 cache path is passed and a
-    // sibling .m3u8 playlist exists, prefer the .m3u8 so Media3 uses HLS
-    // timing & looping cleanly.
-    if (!_isRemoteUrl(widget.path) &&
-        widget.path.toLowerCase().endsWith('.mp4') &&
-        p_path.basename(widget.path).startsWith('am_')) {
-      final siblingM3u8 = p_path.setExtension(widget.path, '.m3u8');
-      if (File(siblingM3u8).existsSync()) {
-        addUnique(siblingM3u8);
-      }
-    }
+    addUnique(_resolvePreferredVideoSource(widget.path));
     addUnique(widget.path);
     addUnique(widget.fallbackUrl);
     return list;
   }
 
-  VideoPlayerController _createController(String source) =>
-      _WarmVideoCache._createController(source);
+  void _syncPlaybackState() {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    if (_shouldPlay) {
+      if (!c.value.isPlaying) {
+        unawaited(c.play());
+      }
+    } else {
+      if (c.value.isPlaying) {
+        unawaited(c.pause());
+      }
+    }
+  }
 
-  Future<void> _startInitialization({bool syncClaim = false}) async {
+  void _maybePrewarmNext() {
+    if (!widget.keepWarmOnDispose || !_routeVisible || !_appResumed) return;
+    final nextPath = widget.prewarmNextPath;
+    if (nextPath != null && nextPath.isNotEmpty) {
+      AnimatedCanvasCache.prewarmLocal(nextPath, activeSource: _activeSource);
+    } else {
+      AnimatedCanvasCache.releasePrewarm();
+    }
+  }
+
+  void _releaseActiveControllerAsync({bool allowPark = false}) {
+    final old = _controller;
+    final oldSource = _activeSource;
+    _controller = null;
+    _activeSource = null;
+    AnimatedCanvasCache.unmarkActiveSource(oldSource);
+    if (old == null) return;
+    old.removeListener(_onControllerTick);
+    if (allowPark && oldSource != null) {
+      AnimatedCanvasCache.park(oldSource, old);
+    } else {
+      unawaited(old.dispose());
+    }
+  }
+
+  Future<void> _startInitialization() async {
     _candidates = _buildCandidates();
     _candidateIndex = 0;
-    if (_candidates.isNotEmpty) {
-      final primary = _candidates.first;
-      final warm = _WarmVideoCache.take(primary);
-      if (warm != null) {
-        _activeSource = primary;
-        _controller = warm;
+
+    // 1. Synchronous 0ms fast path: grab already-initialized parked or
+    //    prewarmed controller immediately without yielding a frame.
+    final token = ++_initToken;
+    for (var i = 0; i < _candidates.length; i++) {
+      final candidate = _candidates[i];
+      final immediate = AnimatedCanvasCache.take(candidate);
+      if (immediate != null) {
+        _releaseActiveControllerAsync(
+          allowPark: widget.keepWarmOnDispose && _appResumed,
+        );
+        _candidateIndex = i;
+        _activeSource = candidate;
+        AnimatedCanvasCache.markActiveSource(candidate);
+        _controller = immediate;
         _failed = false;
-        warm.addListener(_onControllerTick);
-        if (widget.isPlaying) {
-          warm.play();
-        }
-        if (!syncClaim && mounted) {
-          setState(() {});
-        }
-        return;
-      }
-      final pending = await _WarmVideoCache.takePending(primary);
-      if (!mounted) {
-        if (pending != null) _WarmVideoCache.park(primary, pending);
-        return;
-      }
-      if (pending != null) {
-        setState(() {
-          _activeSource = primary;
-          _controller = pending;
-          _failed = false;
-        });
-        pending.addListener(_onControllerTick);
-        if (widget.isPlaying) {
-          pending.play();
-        }
+        immediate.addListener(_onControllerTick);
+        _syncPlaybackState();
+        _maybePrewarmNext();
         return;
       }
     }
+
+    // Release previous track's controller immediately so stale video from an
+    // earlier song never lingers while the new song is still loading.
+    _releaseActiveControllerAsync(
+      allowPark: widget.keepWarmOnDispose && _appResumed,
+    );
+
+    // 2. Join any in-flight prewarm if one is already initializing this source.
+    for (var i = 0; i < _candidates.length; i++) {
+      final candidate = _candidates[i];
+      final cached = await AnimatedCanvasCache.takeOrAwaitPrewarm(candidate);
+      if (!mounted || token != _initToken) {
+        if (cached != null) unawaited(cached.dispose());
+        return;
+      }
+      if (cached != null) {
+        _candidateIndex = i;
+        _activeSource = candidate;
+        AnimatedCanvasCache.markActiveSource(candidate);
+        _controller = cached;
+        _failed = false;
+        cached.addListener(_onControllerTick);
+        if (mounted) setState(() {});
+        _syncPlaybackState();
+        _maybePrewarmNext();
+        return;
+      }
+    }
+
     await _tryCandidate(0);
   }
 
   Future<void> _tryCandidate(int index) async {
     final token = ++_initToken;
-    await _disposeActiveController();
+    // Release old decoder without blocking startup of the next decoder.
+    _releaseActiveControllerAsync(
+      allowPark: index == 0 && widget.keepWarmOnDispose && _appResumed,
+    );
     if (!mounted || token != _initToken) return;
 
     if (index >= _candidates.length) {
@@ -306,11 +508,11 @@ class _VideoCanvasState extends State<_VideoCanvas>
 
     _candidateIndex = index;
     final source = _candidates[index];
-    final controller = _createController(source);
+    final controller = _createCanvasVideoController(source);
     try {
       await controller.initialize();
       if (!mounted || token != _initToken) {
-        await controller.dispose();
+        unawaited(controller.dispose());
         return;
       }
       final val = controller.value;
@@ -318,28 +520,29 @@ class _VideoCanvasState extends State<_VideoCanvas>
           val.hasError ||
           val.size.width <= 0 ||
           val.size.height <= 0) {
-        await controller.dispose();
+        unawaited(controller.dispose());
         await _tryCandidate(index + 1);
         return;
       }
-      await controller.setLooping(true);
-      await controller.setVolume(0);
-      controller.addListener(_onControllerTick);
+      await Future.wait([
+        controller.setLooping(true),
+        controller.setVolume(0),
+      ]);
       if (!mounted || token != _initToken) {
-        controller.removeListener(_onControllerTick);
-        await controller.dispose();
+        unawaited(controller.dispose());
         return;
       }
+      controller.addListener(_onControllerTick);
+      _activeSource = source;
+      AnimatedCanvasCache.markActiveSource(source);
       setState(() {
         _failed = false;
-        _activeSource = source;
         _controller = controller;
       });
-      if (widget.isPlaying) {
-        await controller.play();
-      }
+      _syncPlaybackState();
+      _maybePrewarmNext();
     } catch (_) {
-      await controller.dispose();
+      unawaited(controller.dispose());
       if (!mounted || token != _initToken) return;
       await _tryCandidate(index + 1);
     }
@@ -358,47 +561,29 @@ class _VideoCanvasState extends State<_VideoCanvas>
       }
       return;
     }
-    if (widget.isPlaying &&
+    if (_shouldPlay &&
         val.isInitialized &&
         !val.isPlaying &&
         val.duration > Duration.zero &&
         val.position >= val.duration - const Duration(milliseconds: 120)) {
       c.seekTo(Duration.zero).then((_) {
-        if (mounted && _controller == c && widget.isPlaying) {
+        if (mounted && _controller == c && _shouldPlay) {
           c.play();
         }
       });
     }
   }
 
-  Future<void> _disposeActiveController() async {
-    final old = _controller;
-    _controller = null;
-    _activeSource = null;
-    if (old != null) {
-      old.removeListener(_onControllerTick);
-      await old.dispose();
-    }
-  }
-
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final c = _controller;
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden) {
-      if (c != null && c.value.isInitialized && c.value.isPlaying) {
-        c.pause();
-      }
-      _WarmVideoCache.releaseAll();
-      return;
-    }
-    if (state == AppLifecycleState.resumed &&
-        mounted &&
-        c != null &&
-        c.value.isInitialized &&
-        widget.isPlaying &&
-        !c.value.isPlaying) {
-      c.play();
+    if (state == AppLifecycleState.resumed) {
+      _appResumed = true;
+      _syncPlaybackState();
+      _maybePrewarmNext();
+    } else {
+      _appResumed = false;
+      _syncPlaybackState();
+      AnimatedCanvasCache.clearAll();
     }
   }
 
@@ -407,35 +592,29 @@ class _VideoCanvasState extends State<_VideoCanvas>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path ||
         oldWidget.fallbackUrl != widget.fallbackUrl) {
-      setState(() => _failed = false);
+      _failed = false;
       _startInitialization();
       return;
     }
-    final c = _controller;
-    if (c == null || !c.value.isInitialized) return;
-    if (widget.isPlaying && !c.value.isPlaying) {
-      c.play();
-    } else if (!widget.isPlaying && c.value.isPlaying) {
-      c.pause();
+    if (oldWidget.isPlaying != widget.isPlaying) {
+      _syncPlaybackState();
+    }
+    if (oldWidget.prewarmNextPath != widget.prewarmNextPath) {
+      _maybePrewarmNext();
     }
   }
 
   @override
   void dispose() {
+    if (_subscribedRoute != null) {
+      appRouteObserver.unsubscribe(this);
+      _subscribedRoute = null;
+    }
     WidgetsBinding.instance.removeObserver(this);
     _initToken++;
-    final old = _controller;
-    final source = _activeSource;
-    _controller = null;
-    _activeSource = null;
-    if (old != null) {
-      old.removeListener(_onControllerTick);
-      if (source != null && !_failed) {
-        _WarmVideoCache.park(source, old);
-      } else {
-        old.dispose();
-      }
-    }
+    _releaseActiveControllerAsync(
+      allowPark: widget.keepWarmOnDispose && _appResumed,
+    );
     super.dispose();
   }
 
@@ -449,10 +628,10 @@ class _VideoCanvasState extends State<_VideoCanvas>
         !c.value.hasError &&
         c.value.size.width > 0 &&
         c.value.size.height > 0;
-    if (!ready) return widget.frameBuilder(null, null);
+    if (!ready) return widget.frameBuilder(null);
     return widget.frameBuilder(
       FittedBox(
-        fit: widget.fit,
+        fit: BoxFit.cover,
         alignment: widget.alignment,
         clipBehavior: Clip.hardEdge,
         child: SizedBox(
@@ -461,7 +640,6 @@ class _VideoCanvasState extends State<_VideoCanvas>
           child: VideoPlayer(c),
         ),
       ),
-      c.value.size,
     );
   }
 }
@@ -474,14 +652,12 @@ class AmbientArtworkBackdrop extends StatefulWidget {
     required this.isPlaying,
     this.artworkPath,
     this.style = PlayerBackgroundStyle.ambientBlur,
-    this.tallCover = false,
   });
 
   final List<Color> colors;
   final bool isPlaying;
   final String? artworkPath;
   final PlayerBackgroundStyle style;
-  final bool tallCover;
 
   @override
   State<AmbientArtworkBackdrop> createState() => _AmbientArtworkBackdropState();
@@ -490,7 +666,7 @@ class AmbientArtworkBackdrop extends StatefulWidget {
 class _AmbientArtworkBackdropState extends State<AmbientArtworkBackdrop>
     with TickerProviderStateMixin {
   static final _blurredCache =
-      <String, ({ui.Image image, List<Color> colors, Color? bottomColor})>{};
+      <String, ({ui.Image image, List<Color> colors})>{};
   static const int _maxBlurredCacheEntries = 12;
 
   static const _saturationMatrix = <double>[
@@ -520,7 +696,6 @@ class _AmbientArtworkBackdropState extends State<AmbientArtworkBackdrop>
   late final AnimationController _fade;
   late List<Color> _tints;
   List<Color>? _previousTints;
-  Color? _bottomEdgeColor;
   ui.Image? _blurredImage;
   ui.Image? _previousImage;
   bool _reduceMotion = false;
@@ -618,7 +793,6 @@ class _AmbientArtworkBackdropState extends State<AmbientArtworkBackdrop>
     final cached = _blurredCache.remove(path);
     if (cached != null) {
       _blurredCache[path] = cached;
-      _bottomEdgeColor = cached.bottomColor;
       _setScene(
         cached.image,
         cached.colors.isEmpty ? _coverTints : cached.colors,
@@ -661,17 +835,9 @@ class _AmbientArtworkBackdropState extends State<AmbientArtworkBackdrop>
         source.dispose();
         return;
       }
-      final rawBytes = pixels?.buffer.asUint8List();
-      final accents = rawBytes == null
+      final accents = pixels == null
           ? const <Color>[]
-          : ArtworkPaletteService.softWaveColors(rawBytes);
-      final bottomColor = rawBytes == null
-          ? null
-          : ArtworkPaletteService.bottomEdgeColor(
-              rawBytes,
-              source.width,
-              source.height,
-            );
+          : ArtworkPaletteService.softWaveColors(pixels.buffer.asUint8List());
 
       const size = 64.0;
       final recorder = ui.PictureRecorder();
@@ -700,20 +866,15 @@ class _AmbientArtworkBackdropState extends State<AmbientArtworkBackdrop>
         return;
       }
       _blurredCache.remove(path);
-      _blurredCache[path] = (
-        image: blurred,
-        colors: accents,
-        bottomColor: bottomColor,
-      );
+      _blurredCache[path] = (image: blurred, colors: accents);
       while (_blurredCache.length > _maxBlurredCacheEntries) {
         _blurredCache.remove(_blurredCache.keys.first);
       }
 
       if (mounted && token == _blurLoadToken) {
-        setState(() {
-          _bottomEdgeColor = bottomColor;
-          _setScene(blurred, accents.isEmpty ? _coverTints : accents);
-        });
+        setState(
+          () => _setScene(blurred, accents.isEmpty ? _coverTints : accents),
+        );
       }
     } catch (_) {
       if (mounted && token == _blurLoadToken) {
@@ -750,23 +911,13 @@ class _AmbientArtworkBackdropState extends State<AmbientArtworkBackdrop>
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                stops: widget.tallCover
-                    ? const [0.0, 0.44, 0.68, 0.88, 1.0]
-                    : const [0.0, 0.42, 0.80, 1.0],
-                colors: widget.tallCover
-                    ? [
-                        Color.lerp(p.canvas, albumTint, p.isDark ? 0.52 : 0.28)!,
-                        Color.lerp(p.canvas, albumTint, p.isDark ? 0.44 : 0.22)!,
-                        Color.lerp(p.canvas, albumTint, p.isDark ? 0.22 : 0.12)!,
-                        Color.lerp(p.canvas, albumTint, p.isDark ? 0.06 : 0.04)!,
-                        p.canvas,
-                      ]
-                    : [
-                        Color.lerp(p.canvas, albumTint, p.isDark ? 0.62 : 0.28)!,
-                        Color.lerp(p.canvas, albumTint, p.isDark ? 0.30 : 0.14)!,
-                        p.canvas.withValues(alpha: 0.96),
-                        p.canvas,
-                      ],
+                stops: const [0.0, 0.42, 0.80, 1.0],
+                colors: [
+                  Color.lerp(p.canvas, albumTint, p.isDark ? 0.62 : 0.28)!,
+                  Color.lerp(p.canvas, albumTint, p.isDark ? 0.30 : 0.14)!,
+                  p.canvas.withValues(alpha: 0.96),
+                  p.canvas,
+                ],
               ),
             ),
           ),
@@ -784,10 +935,8 @@ class _AmbientArtworkBackdropState extends State<AmbientArtworkBackdrop>
             blurredArt: _blurredImage,
             previousTints: _previousTints,
             tints: _tints,
-            bottomEdgeColor: _bottomEdgeColor,
             canvasColor: p.canvas,
             isDark: p.isDark,
-            tallCover: widget.tallCover,
           ),
           size: Size.infinite,
         ),
@@ -829,8 +978,6 @@ class _AmbientBlurPainter extends CustomPainter {
     required this.tints,
     required this.canvasColor,
     required this.isDark,
-    this.bottomEdgeColor,
-    this.tallCover = false,
   }) : super(repaint: Listenable.merge([drift, fade]));
 
   final Animation<double> drift;
@@ -839,10 +986,8 @@ class _AmbientBlurPainter extends CustomPainter {
   final ui.Image? blurredArt;
   final List<Color>? previousTints;
   final List<Color> tints;
-  final Color? bottomEdgeColor;
   final Color canvasColor;
   final bool isDark;
-  final bool tallCover;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -886,7 +1031,7 @@ class _AmbientBlurPainter extends CustomPainter {
       width: span,
       height: span,
     );
-    final strength = isDark ? (tallCover ? 0.64 : 0.50) : 0.30;
+    final strength = isDark ? 0.50 : 0.30;
     void drawBlur(ui.Image? image, double opacity) {
       if (image == null || opacity <= 0) return;
       canvas.drawImageRect(
@@ -933,55 +1078,21 @@ class _AmbientBlurPainter extends CustomPainter {
       );
     }
 
-    final anchorColor = bottomEdgeColor ?? colors.first;
     canvas.drawRect(
       rect,
-      Paint()
-        ..color = anchorColor.withValues(
-          alpha: anchorColor.a * (tallCover ? 0.34 : 0.18),
-        ),
+      Paint()..color = colors.first.withValues(alpha: colors.first.a * 0.18),
     );
     if (!isDark) {
       canvas.drawRect(rect, Paint()..color = canvasColor.withValues(alpha: 0.52));
     }
-    final brightness = anchorColor.computeLuminance();
-    // Black overlay scrim: keeps Ambient Blur moody and guarantees crisp white
-    // text readability while preserving the artwork's bottom-edge hue.
-    final baseBlackAlpha = tallCover
-        ? 0.36 + 0.18 * brightness
-        : 0.52 + 0.16 * brightness;
+    final brightness = colors.first.computeLuminance();
     canvas.drawRect(
       rect,
       Paint()
         ..color = Colors.black.withValues(
-          alpha: isDark ? baseBlackAlpha : 0.14,
+          alpha: isDark ? 0.44 + 0.16 * brightness : 0.12,
         ),
     );
-    if (isDark) {
-      final lowerTint = Color.lerp(anchorColor, Colors.black, 0.72)!;
-      canvas.drawRect(
-        rect,
-        Paint()
-          ..shader = ui.Gradient.linear(
-            Offset.zero,
-            Offset(0, size.height),
-            tallCover
-                ? [
-                    Colors.black.withValues(alpha: 0.08),
-                    lowerTint.withValues(alpha: 0.32),
-                    lowerTint.withValues(alpha: 0.54),
-                    Colors.black.withValues(alpha: 0.62),
-                  ]
-                : [
-                    Colors.black.withValues(alpha: 0.18),
-                    Colors.black.withValues(alpha: 0.08),
-                    Colors.black.withValues(alpha: 0.24),
-                    Colors.black.withValues(alpha: 0.40),
-                  ],
-            const [0.0, 0.52, 0.76, 1.0],
-          ),
-      );
-    }
   }
 
   @override
@@ -990,8 +1101,6 @@ class _AmbientBlurPainter extends CustomPainter {
         oldDelegate.blurredArt != blurredArt ||
         oldDelegate.canvasColor != canvasColor ||
         oldDelegate.isDark != isDark ||
-        oldDelegate.tallCover != tallCover ||
-        oldDelegate.bottomEdgeColor != bottomEdgeColor ||
         !listEquals(oldDelegate.previousTints, previousTints) ||
         !listEquals(oldDelegate.tints, tints);
   }
@@ -1009,6 +1118,10 @@ class AnimatedAlbumCanvas extends StatelessWidget {
     this.radius = KazuPalette.radiusCard,
     this.fallbackCanvasUrl,
     this.deferVideo = false,
+    this.tall = false,
+    this.keepWarmOnDispose = false,
+    this.releaseWhenCovered = false,
+    this.prewarmNextPath,
   });
 
   final String? artworkPath;
@@ -1018,38 +1131,31 @@ class AnimatedAlbumCanvas extends StatelessWidget {
   final double radius;
   final String? fallbackCanvasUrl;
   final bool deferVideo;
-
-  static bool hasPlayableCanvas(String? path) {
-    if (path == null || path.isEmpty) return false;
-    return _isRemoteUrl(path) || File(path).existsSync();
-  }
-
-  /// Pre-initializes a local animated video cover in the background so opening
-  /// Now Playing for the first time on a track starts moving on frame 0.
-  static void prewarmVideo(String? path) {
-    if (path == null || path.isEmpty) return;
-    _WarmVideoCache.prewarm(path);
-  }
-
-  /// Releases all parked/in-flight prewarmed video decoders (e.g. when
-  /// clearing the animated artwork disk cache).
-  static void releaseCachedVideos() => _WarmVideoCache.releaseAll();
+  final bool tall;
+  final bool keepWarmOnDispose;
+  final bool releaseWhenCovered;
+  final String? prewarmNextPath;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
 
     final path = customCanvasPath;
-    final hasCustom = !deferVideo && hasPlayableCanvas(path);
+    final hasCustom =
+        !deferVideo &&
+        path != null &&
+        path.isNotEmpty &&
+        (_isRemoteUrl(path) || AnimatedCanvasCache.hasLocalFile(path));
     final hasArt = artworkPath != null && artworkPath!.isNotEmpty;
 
     Widget frame(Widget? motion) {
+      final portrait = tall && motion != null;
       return Center(
         widthFactor: 1,
         heightFactor: 1,
         child: RepaintBoundary(
           child: Container(
-            width: size,
+            width: portrait ? size * 0.8 : size,
             height: size,
             decoration: BoxDecoration(
               color: p.subtle,
@@ -1060,7 +1166,7 @@ class AnimatedAlbumCanvas extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 _staticArtwork(context, p, hasArt),
-                if (motion != null) motion,
+                ?motion,
               ],
             ),
           ),
@@ -1069,13 +1175,15 @@ class AnimatedAlbumCanvas extends StatelessWidget {
     }
 
     if (!hasCustom) return frame(null);
-    if (_isVideoPath(path!)) {
+    if (_isVideoPath(path)) {
       return _VideoCanvas(
-        key: ValueKey('$path|${fallbackCanvasUrl ?? ''}'),
         path: path,
         isPlaying: isPlaying,
         fallbackUrl: fallbackCanvasUrl,
-        frameBuilder: (motion, _) => frame(motion),
+        keepWarmOnDispose: keepWarmOnDispose,
+        releaseWhenCovered: releaseWhenCovered,
+        prewarmNextPath: prewarmNextPath,
+        frameBuilder: frame,
       );
     }
     return Image.file(
@@ -1110,204 +1218,520 @@ class AnimatedAlbumCanvas extends StatelessWidget {
   }
 }
 
-/// Full-bleed edge-to-edge tall animated cover that fits the full screen width
-/// (zero horizontal side cropping) and dissolves organically along a soft
-/// elliptical curve with zero rectangular seams.
-class FullBleedAnimatedCover extends StatelessWidget {
-  const FullBleedAnimatedCover({
+/// Full-bleed edge-to-edge animated canvas for Apple Music official tall 3:4
+/// motion artwork in the Full Art Now Playing layout.
+class FullBleedAnimatedCanvas extends StatelessWidget {
+  const FullBleedAnimatedCanvas({
     super.key,
     required this.artworkPath,
     required this.customCanvasPath,
     required this.isPlaying,
-    required this.maxHeight,
     this.fallbackCanvasUrl,
-    this.deferVideo = false,
-    this.fadeStart = 0.46,
-    this.topFade = 0.0,
-    this.topScrimOpacity = 0.52,
+    this.keepWarmOnDispose = true,
+    this.releaseWhenCovered = false,
+    this.prewarmNextPath,
+    this.alignment = Alignment.topCenter,
+    this.builder,
   });
 
   final String? artworkPath;
-  final String customCanvasPath;
+  final String? customCanvasPath;
   final bool isPlaying;
-  final double maxHeight;
   final String? fallbackCanvasUrl;
-  final bool deferVideo;
-  final double fadeStart;
-  final double topFade;
-  final double topScrimOpacity;
+  final bool keepWarmOnDispose;
+  final bool releaseWhenCovered;
+  final String? prewarmNextPath;
+  final AlignmentGeometry alignment;
+
+  /// Optional custom layout builder receiving the live video/GIF [motion]
+  /// widget once ready, or `null` while absent, downloading, or still loading.
+  final Widget Function(Widget? motion)? builder;
+
+  static bool hasPlayableCanvas(String? path) {
+    if (path == null || path.isEmpty) return false;
+    return _isRemoteUrl(path) || AnimatedCanvasCache.hasLocalFile(path);
+  }
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    final path = customCanvasPath;
+    final hasCustom = hasPlayableCanvas(path);
     final hasArt = artworkPath != null && artworkPath!.isNotEmpty;
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final dpr = MediaQuery.devicePixelRatioOf(context);
-    final decodeW = (screenWidth * dpr).round().clamp(360, 1440);
 
-    Widget buildFrame(Widget? motion, Size? videoSize) {
-      // Match the video's exact natural aspect ratio at full screen width so
-      // the left and right sides of the 3:4 tall artwork are never cropped.
-      final naturalHeight =
-          (videoSize != null && videoSize.width > 0 && videoSize.height > 0)
-          ? screenWidth * (videoSize.height / videoSize.width)
-          : screenWidth * (4 / 3);
-      final renderHeight = math.min(naturalHeight, maxHeight);
-      final fadeSpan = (1.0 - fadeStart).clamp(0.10, 1.0);
-
+    Widget defaultFrame(Widget? motion) {
       return RepaintBoundary(
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: SizedBox(
-            width: screenWidth,
-            height: renderHeight,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                // Outer vertical guarantee-zero fade + inner elliptical curve
-                // so the bottom (and optionally the top) dissolve organically
-                // with zero straight horizontal cutoff.
-                ShaderMask(
-                  blendMode: BlendMode.dstIn,
-                  shaderCallback: (bounds) => LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      if (topFade > 0) ...const [
-                        Colors.transparent,
-                        Color(0x45FFFFFF),
-                        Color(0xA8FFFFFF),
-                        Color(0xE8FFFFFF),
-                        Colors.white,
-                      ] else
-                        Colors.white,
-                      Colors.white,
-                      const Color(0xEBFFFFFF),
-                      const Color(0xB3FFFFFF),
-                      const Color(0x52FFFFFF),
-                      Colors.transparent,
-                    ],
-                    stops: [
-                      if (topFade > 0) ...[
-                        0.0,
-                        (topFade * 0.24).clamp(0.01, 0.20),
-                        (topFade * 0.52).clamp(0.02, 0.26),
-                        (topFade * 0.80).clamp(0.03, 0.30),
-                        topFade.clamp(0.04, 0.34),
-                      ] else
-                        0.0,
-                      fadeStart,
-                      (fadeStart + fadeSpan * 0.25).clamp(0.0, 0.92),
-                      (fadeStart + fadeSpan * 0.54).clamp(0.0, 0.95),
-                      (fadeStart + fadeSpan * 0.80).clamp(0.0, 0.98),
-                      1.0,
-                    ],
-                  ).createShader(bounds),
-                  child: ShaderMask(
-                    blendMode: BlendMode.dstIn,
-                    shaderCallback: (bounds) {
-                      final cx = bounds.width * 0.5;
-                      final cy = topFade > 0
-                          ? bounds.height * 0.44
-                          : bounds.height * 0.22;
-                      final r = topFade > 0
-                          ? bounds.height * 0.62
-                          : bounds.height * 0.84;
-                      // Stretch horizontally so left/right sides stay crisp
-                      // while corners dissolve along a soft organic arc.
-                      final matrix = Matrix4.identity()
-                        ..translateByDouble(cx, cy, 0, 1)
-                        ..scaleByDouble(topFade > 0 ? 1.56 : 1.48, 1.0, 1, 1)
-                        ..translateByDouble(-cx, -cy, 0, 1);
-                      return ui.Gradient.radial(
-                        Offset(cx, cy),
-                        r,
-                        const [
-                          Colors.white,
-                          Colors.white,
-                          Color(0xD9FFFFFF),
-                          Color(0x66FFFFFF),
-                          Colors.transparent,
-                        ],
-                        const [0.0, 0.56, 0.76, 0.90, 1.0],
-                        TileMode.clamp,
-                        matrix.storage,
-                      );
-                    },
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        if (hasArt)
-                          Image.file(
-                            File(artworkPath!),
-                            fit: BoxFit.cover,
-                            alignment: Alignment.topCenter,
-                            cacheWidth: decodeW,
-                            gaplessPlayback: true,
-                            filterQuality: FilterQuality.medium,
-                            errorBuilder: (_, _, _) =>
-                                ColoredBox(color: p.subtle),
-                          )
-                        else
-                          ColoredBox(color: p.subtle),
-                        AnimatedOpacity(
-                          opacity: motion != null ? 1.0 : 0.0,
-                          duration: const Duration(milliseconds: 160),
-                          curve: Curves.easeOut,
-                          child: motion ?? const SizedBox.shrink(),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                if (topScrimOpacity > 0)
-                  IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [
-                            Colors.black.withValues(alpha: topScrimOpacity),
-                            Colors.black.withValues(
-                              alpha: topScrimOpacity * 0.55,
-                            ),
-                            Colors.black.withValues(
-                              alpha: topScrimOpacity * 0.16,
-                            ),
-                            Colors.transparent,
-                          ],
-                          stops: const [0.0, 0.12, 0.24, 0.36],
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
+        child: SizedBox.expand(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (hasArt)
+                Image.file(
+                  File(artworkPath!),
+                  fit: BoxFit.cover,
+                  alignment: alignment,
+                  gaplessPlayback: true,
+                  filterQuality: FilterQuality.medium,
+                  errorBuilder: (_, _, _) => ColoredBox(color: p.subtle),
+                )
+              else
+                ColoredBox(color: p.subtle),
+              ?motion,
+            ],
           ),
         ),
       );
     }
 
-    if (deferVideo) return buildFrame(null, null);
-    if (_isVideoPath(customCanvasPath)) {
+    final frame = builder ?? defaultFrame;
+
+    if (!hasCustom) return frame(null);
+    if (_isVideoPath(path!)) {
       return _VideoCanvas(
-        key: ValueKey('tall|$customCanvasPath|${fallbackCanvasUrl ?? ''}'),
-        path: customCanvasPath,
+        path: path,
         isPlaying: isPlaying,
         fallbackUrl: fallbackCanvasUrl,
-        fit: BoxFit.fitWidth,
-        alignment: Alignment.topCenter,
-        frameBuilder: buildFrame,
+        keepWarmOnDispose: keepWarmOnDispose,
+        releaseWhenCovered: releaseWhenCovered,
+        prewarmNextPath: prewarmNextPath,
+        alignment: alignment,
+        frameBuilder: frame,
       );
     }
     return Image.file(
-      File(customCanvasPath),
-      fit: BoxFit.fitWidth,
-      alignment: Alignment.topCenter,
-      frameBuilder: (_, child, index, _) =>
-          buildFrame(index == null ? null : child, null),
-      errorBuilder: (_, _, _) => buildFrame(null, null),
+      File(path),
+      fit: BoxFit.cover,
+      alignment: alignment,
+      frameBuilder: (_, child, index, _) => frame(index == null ? null : child),
+      errorBuilder: (_, _, _) => frame(null),
     );
+  }
+}
+
+/// Smooth, single-pass elliptical curved dissolve from the lower portion of a
+/// tall artwork hero into [color]. Because every iso-opacity contour follows a
+/// wide gentle ellipse rather than a flat horizontal strip, there is never a
+/// visible straight cutoff line while the upper ~80% of the artwork remains
+/// completely clear and unobstructed.
+class CurvedArtworkBlendOverlay extends StatelessWidget {
+  const CurvedArtworkBlendOverlay({
+    super.key,
+    required this.color,
+    this.fadeStart = 0.77,
+    this.curveTightness = 1.85,
+  });
+
+  final Color color;
+
+  /// Vertical fraction of the hero height at the horizontal center where the
+  /// curved dissolve gently begins (default `0.77` keeps ~80% of the cover
+  /// visually untouched).
+  final double fadeStart;
+
+  /// Horizontal semi-axis multiplier of the elliptical dissolve relative to
+  /// widget width (larger = flatter, subtler curve; smaller = stronger arch).
+  final double curveTightness;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _CurvedArtworkBlendPainter(
+            color: color,
+            fadeStart: fadeStart,
+            curveTightness: curveTightness,
+          ),
+          size: Size.infinite,
+        ),
+      ),
+    );
+  }
+}
+
+class _CurvedArtworkBlendPainter extends CustomPainter {
+  const _CurvedArtworkBlendPainter({
+    required this.color,
+    required this.fadeStart,
+    required this.curveTightness,
+  });
+
+  final Color color;
+  final double fadeStart;
+  final double curveTightness;
+
+  /// Asymmetric ease curve: zero slope at both start and end (no edge seam)
+  /// with a slightly delayed rise (`t^1.32`) so the transition spreads
+  /// naturally across the full blend zone instead of forming a tight mid-band.
+  static double _softBlend(double t) {
+    final x = t.clamp(0.0, 1.0);
+    final skewed = math.pow(x, 1.32).toDouble();
+    return skewed * skewed * (3.0 - 2.0 * skewed);
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+
+    final clampedStart = fadeStart.clamp(0.55, 0.90);
+    final cx = size.width * 0.5;
+    final cy = size.height * 0.25;
+    // Slightly shy of 1.0 so subpixel rounding along the bottom edge always
+    // lands solidly on 100% [color] with zero 1px seam.
+    final ry = size.height * 0.745;
+    final rx = size.width * curveTightness.clamp(0.82, 2.50);
+
+    // Ensure the top corners (0, 0) and (W, 0) stay strictly outside the fade
+    // zone (0% darkening at the top of the cover).
+    final topCornerDist = math.sqrt(
+      math.pow(cx / rx, 2) + math.pow(cy / ry, 2),
+    );
+    final rawStopStart = ((clampedStart * size.height) - cy) / ry;
+    final stopStart = rawStopStart
+        .clamp(topCornerDist + 0.02, 0.94)
+        .toDouble();
+
+    const steps = 28;
+    final colors = <Color>[
+      color.withValues(alpha: 0.0),
+      for (var i = 0; i <= steps; i++)
+        color.withValues(alpha: _softBlend(i / steps)),
+    ];
+    final stops = <double>[
+      0.0,
+      for (var i = 0; i <= steps; i++)
+        stopStart + (i / steps) * (1.0 - stopStart),
+    ];
+
+    final paint = Paint()
+      ..shader = ui.Gradient.radial(
+        Offset.zero,
+        rx,
+        colors,
+        stops,
+        TileMode.clamp,
+      );
+
+    canvas.save();
+    canvas.translate(cx, cy);
+    canvas.scale(1.0, ry / rx);
+    canvas.drawRect(
+      Rect.fromLTRB(
+        -cx,
+        -cy * (rx / ry),
+        size.width - cx,
+        (size.height - cy) * (rx / ry),
+      ),
+      paint,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _CurvedArtworkBlendPainter oldDelegate) =>
+      oldDelegate.color != color ||
+      oldDelegate.fadeStart != fadeStart ||
+      oldDelegate.curveTightness != curveTightness;
+}
+
+/// Multi-color horizontal edge dissolve that matches the left, center, and
+/// right bottom pixels of a tall animated cover and seamlessly hands off to
+/// [FullArtMultiColorBackdrop] at the bottom edge with zero visible seam,
+/// while keeping the top ~80% of the tall cover completely clear.
+class MultiColorArtworkBlendOverlay extends StatelessWidget {
+  const MultiColorArtworkBlendOverlay({
+    super.key,
+    required this.palette,
+    this.fadeStart = 0.74,
+    this.curveTightness = 1.85,
+  });
+
+  final EdgeBlendPalette palette;
+  final double fadeStart;
+  final double curveTightness;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _MultiColorArtworkBlendPainter(
+            palette: palette,
+            fadeStart: fadeStart,
+            curveTightness: curveTightness,
+          ),
+          size: Size.infinite,
+        ),
+      ),
+    );
+  }
+}
+
+class _MultiColorArtworkBlendPainter extends CustomPainter {
+  const _MultiColorArtworkBlendPainter({
+    required this.palette,
+    required this.fadeStart,
+    required this.curveTightness,
+  });
+
+  final EdgeBlendPalette palette;
+  final double fadeStart;
+  final double curveTightness;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+
+    final clampedStart = fadeStart.clamp(0.55, 0.90);
+    final cx = size.width * 0.5;
+    final cy = size.height * 0.25;
+    final ry = size.height * 0.745;
+    final rx = size.width * curveTightness.clamp(1.20, 2.50);
+
+    final topCornerDist = math.sqrt(
+      math.pow(cx / rx, 2) + math.pow(cy / ry, 2),
+    );
+    final rawStopStart = ((clampedStart * size.height) - cy) / ry;
+    final stopStart = rawStopStart
+        .clamp(topCornerDist + 0.02, 0.94)
+        .toDouble();
+
+    // Compute the highest vertical point touched by the gentle outer-edge arc
+    // so saveLayer only allocates the lower ~28-32% strip.
+    final edgeDxSq = math.pow(cx / rx, 2).toDouble();
+    final minEdgeDy = stopStart * stopStart > edgeDxSq
+        ? math.sqrt(stopStart * stopStart - edgeDxSq)
+        : 0.0;
+    final stripTop = (cy + minEdgeDy * ry - 2.0).clamp(0.0, size.height);
+    final stripRect = Rect.fromLTRB(0, stripTop, size.width, size.height);
+
+    canvas.saveLayer(stripRect, Paint());
+
+    // 1. Horizontal 3-zone color field matching left, center, and right of
+    //    the animated artwork's actual bottom pixels.
+    canvas.drawRect(
+      stripRect,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset(0, stripTop),
+          Offset(size.width, stripTop),
+          [palette.leftEdge, palette.centerEdge, palette.rightEdge],
+          const [0.0, 0.5, 1.0],
+        ),
+    );
+
+    // 2. Vertical transition into the exact seam colors (42% toward midColor)
+    //    so y == size.height matches FullArtMultiColorBackdrop identically.
+    canvas.drawRect(
+      stripRect,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset(0, stripTop),
+          Offset(0, size.height),
+          [
+            palette.midColor.withValues(alpha: 0.0),
+            palette.midColor.withValues(alpha: 0.42),
+          ],
+          const [0.0, 1.0],
+        ),
+    );
+
+    // 3. Soft 28-stop elliptical alpha mask (dstIn) — zero straight horizontal
+    //    line, zero oversized dome curve, top ~80% untouched.
+    const steps = 28;
+    final maskColors = <Color>[
+      Colors.white.withValues(alpha: 0.0),
+      for (var i = 0; i <= steps; i++)
+        Colors.white.withValues(
+          alpha: _CurvedArtworkBlendPainter._softBlend(i / steps),
+        ),
+    ];
+    final maskStops = <double>[
+      0.0,
+      for (var i = 0; i <= steps; i++)
+        stopStart + (i / steps) * (1.0 - stopStart),
+    ];
+
+    final maskPaint = Paint()
+      ..blendMode = BlendMode.dstIn
+      ..shader = ui.Gradient.radial(
+        Offset.zero,
+        rx,
+        maskColors,
+        maskStops,
+        TileMode.clamp,
+      );
+
+    canvas.save();
+    canvas.translate(cx, cy);
+    canvas.scale(1.0, ry / rx);
+    canvas.drawRect(
+      Rect.fromLTRB(
+        -cx,
+        (stripTop - cy) * (rx / ry),
+        size.width - cx,
+        (size.height - cy) * (rx / ry),
+      ),
+      maskPaint,
+    );
+    canvas.restore();
+
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _MultiColorArtworkBlendPainter oldDelegate) =>
+      oldDelegate.palette != palette ||
+      oldDelegate.fadeStart != fadeStart ||
+      oldDelegate.curveTightness != curveTightness;
+}
+
+/// Full-screen lower backdrop for Full Art Now Playing that continues the
+/// exact horizontal left/center/right seam colors from [heroHeight] and glides
+/// smoothly down through [EdgeBlendPalette.midColor], [deepColor], and
+/// [bottomColor].
+class FullArtMultiColorBackdrop extends StatelessWidget {
+  const FullArtMultiColorBackdrop({
+    super.key,
+    required this.palette,
+    required this.heroHeight,
+  });
+
+  final EdgeBlendPalette palette;
+  final double heroHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _FullArtMultiColorBackdropPainter(
+            palette: palette,
+            heroHeight: heroHeight,
+          ),
+          size: Size.infinite,
+        ),
+      ),
+    );
+  }
+}
+
+class _FullArtMultiColorBackdropPainter extends CustomPainter {
+  const _FullArtMultiColorBackdropPainter({
+    required this.palette,
+    required this.heroHeight,
+  });
+
+  final EdgeBlendPalette palette;
+  final double heroHeight;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+
+    final seamY = heroHeight.clamp(0.0, size.height);
+
+    // Base fill behind the hero area so no black flash shows during resize.
+    canvas.drawRect(
+      Rect.fromLTRB(0, 0, size.width, seamY + 1),
+      Paint()..color = palette.centerSeam,
+    );
+
+    if (seamY >= size.height) return;
+
+    // 1px upward overlap eliminates any fractional-DPR seam line at seamY.
+    final lowerRect = Rect.fromLTRB(0, seamY - 1, size.width, size.height);
+
+    // 1. Horizontal seam continuation matching leftSeam -> centerSeam -> rightSeam.
+    canvas.drawRect(
+      lowerRect,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset(0, seamY),
+          Offset(size.width, seamY),
+          [palette.leftSeam, palette.centerSeam, palette.rightSeam],
+          const [0.0, 0.5, 1.0],
+        ),
+    );
+
+    // 2. Multi-stop vertical cascade deepening smoothly behind title -> seek
+    //    bar -> transport -> velvety tinted near-black at the bottom edge.
+    final midToDeep = Color.lerp(palette.midColor, palette.deepColor, 0.5)!;
+    final deepToBottom = Color.lerp(
+      palette.deepColor,
+      palette.bottomColor,
+      0.5,
+    )!;
+    canvas.drawRect(
+      lowerRect,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset(0, seamY),
+          Offset(0, size.height),
+          [
+            palette.midColor.withValues(alpha: 0.0),
+            palette.midColor.withValues(alpha: 0.55),
+            palette.midColor.withValues(alpha: 0.88),
+            midToDeep.withValues(alpha: 0.96),
+            palette.deepColor,
+            deepToBottom,
+            palette.bottomColor,
+          ],
+          const [0.0, 0.14, 0.28, 0.45, 0.62, 0.82, 1.0],
+        ),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _FullArtMultiColorBackdropPainter oldDelegate) =>
+      oldDelegate.palette != palette || oldDelegate.heroHeight != heroHeight;
+}
+
+/// Smoothly animates between [EdgeBlendPalette]s on track changes.
+class AnimatedEdgeBlendPalette extends ImplicitlyAnimatedWidget {
+  const AnimatedEdgeBlendPalette({
+    super.key,
+    required this.palette,
+    required this.builder,
+    super.duration = const Duration(milliseconds: 420),
+    super.curve = Curves.easeOutCubic,
+  });
+
+  final EdgeBlendPalette palette;
+  final Widget Function(BuildContext context, EdgeBlendPalette palette) builder;
+
+  @override
+  AnimatedWidgetBaseState<AnimatedEdgeBlendPalette> createState() =>
+      _AnimatedEdgeBlendPaletteState();
+}
+
+class _EdgeBlendPaletteTween extends Tween<EdgeBlendPalette> {
+  _EdgeBlendPaletteTween({super.begin});
+
+  @override
+  EdgeBlendPalette lerp(double t) =>
+      EdgeBlendPalette.lerp(begin!, end!, t);
+}
+
+class _AnimatedEdgeBlendPaletteState
+    extends AnimatedWidgetBaseState<AnimatedEdgeBlendPalette> {
+  _EdgeBlendPaletteTween? _tween;
+
+  @override
+  void forEachTween(TweenVisitor<dynamic> visitor) {
+    _tween =
+        visitor(
+              _tween,
+              widget.palette,
+              (dynamic value) =>
+                  _EdgeBlendPaletteTween(begin: value as EdgeBlendPalette),
+            )
+            as _EdgeBlendPaletteTween?;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final current = _tween?.evaluate(animation) ?? widget.palette;
+    return widget.builder(context, current);
   }
 }

@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../models/audio_track.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
+import '../widgets/animated_artwork_canvas.dart';
 import '../widgets/mini_player.dart';
 import 'home_screen.dart';
 import 'library_screen.dart';
@@ -37,8 +38,15 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && mounted) {
-      context.read<MusicController>().pruneMissingTracks();
+    if (!mounted) return;
+    if (state == AppLifecycleState.resumed) {
+      final controller = context.read<MusicController>();
+      controller.onAppResumed();
+      controller.pruneMissingTracks();
+      controller.prewarmCurrentCanvasIfClosed();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      AnimatedCanvasCache.clearAll();
     }
   }
 
@@ -118,7 +126,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               isFavorite: state.isFavorite,
               onToggleFavorite: () =>
                   controller.toggleFavorite(currentTrack.id),
-              onTap: () => Navigator.push(context, NowPlayingScreen.route()),
+              onTap: () {
+                if (controller.animatedCanvasEnabled) {
+                  AnimatedCanvasCache.prewarmLocal(
+                    controller.currentPreferredCanvasPath,
+                  );
+                }
+                Navigator.push(context, NowPlayingScreen.route());
+              },
               onPlayPause: controller.togglePlayPause,
               onNext: controller.skipNext,
             );

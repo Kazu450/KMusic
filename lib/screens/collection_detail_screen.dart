@@ -8,6 +8,8 @@ import '../theme/app_tokens.dart';
 import '../widgets/artwork_box.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/multi_select_bar.dart';
+import '../widgets/playback_buttons.dart';
+import '../widgets/swipe_to_queue_tile.dart';
 import '../widgets/track_actions_sheet.dart';
 import '../widgets/track_tile.dart';
 
@@ -162,11 +164,32 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                           const SizedBox(height: 16),
                           Row(
                             children: [
-                              Expanded(
-                                child: ElevatedButton(
-                                  onPressed: widget.tracks.isEmpty
-                                      ? null
-                                      : () => controller.playTracks(
+                              ShuffleButton(
+                                active: isFolderShuffled,
+                                onPressed: () => controller
+                                    .toggleContextShuffle(folderContextKey),
+                              ),
+                              const Spacer(),
+                              CircularPlayPauseButton(
+                                isPlaying:
+                                    controller.isPlaying &&
+                                    currentId != null &&
+                                    widget.tracks.any((t) => t.id == currentId),
+                                size: 52,
+                                iconSize: 28,
+                                onPressed: widget.tracks.isEmpty
+                                    ? null
+                                    : () {
+                                        final playingFolder =
+                                            controller.isPlaying &&
+                                            currentId != null &&
+                                            widget.tracks.any(
+                                              (t) => t.id == currentId,
+                                            );
+                                        if (playingFolder) {
+                                          controller.togglePlayPause();
+                                        } else {
+                                          controller.playTracks(
                                             widget.tracks,
                                             pickRandomStartWhenShuffled: true,
                                             source: PlaybackSource(
@@ -174,43 +197,9 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                                               title: widget.title,
                                               contextKey: folderContextKey,
                                             ),
-                                          ),
-                                  child: const Text('Play all'),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: OutlinedButton(
-                                  onPressed: () => controller
-                                      .toggleContextShuffle(folderContextKey),
-                                  style: isFolderShuffled
-                                      ? OutlinedButton.styleFrom(
-                                          backgroundColor: p.brandAccent
-                                              .withValues(alpha: 0.14),
-                                          foregroundColor: p.brandAccent,
-                                          side:
-                                              BorderSide(color: p.brandAccent),
-                                        )
-                                      : null,
-                                  child: Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Text('Shuffle'),
-                                      if (isFolderShuffled) ...[
-                                        const SizedBox(width: 6),
-                                        Container(
-                                          width: 5,
-                                          height: 5,
-                                          decoration: BoxDecoration(
-                                            color: p.brandAccent,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                ),
+                                          );
+                                        }
+                                      },
                               ),
                             ],
                           ),
@@ -246,6 +235,11 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                           HapticFeedback.selectionClick();
                           _toggleSelection(track.id);
                         },
+                        onSwipeQueue: () => queueTrackWithToast(
+                          context,
+                          controller,
+                          track,
+                        ),
                         onMoreTap: () => showTrackActionsSheet(context, track),
                       ),
                     );

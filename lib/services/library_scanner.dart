@@ -289,6 +289,7 @@ class LibraryScanner {
       int? year;
       String? genre;
       List<String> performers = const [];
+      List<String> albumArtists = const [];
       String? embeddedArtistCredit;
       Map<String, String> embeddedArtistIds = const {};
       String? releaseType;
@@ -330,6 +331,12 @@ class LibraryScanner {
         releaseType = extra.releaseType;
         embeddedArtistCredit = extra.artistCredit;
         embeddedArtistIds = extra.artistIds;
+        albumArtists = extra.albumArtists;
+        if (albumArtists.isEmpty &&
+            meta.albumArtist != null &&
+            meta.albumArtist!.trim().isNotEmpty) {
+          albumArtists = _parseAlbumArtistTags([meta.albumArtist!]);
+        }
         if (extra.overridePrimaryArtist != null &&
             (artist == 'Unknown Artist' ||
                 artist.toLowerCase() == 'various artists')) {
@@ -404,6 +411,7 @@ class LibraryScanner {
         genre: genre,
         releaseType: releaseType,
         performers: performers,
+        albumArtists: albumArtists,
         durationMs: durationMs,
         format: format,
         bitrateKbps: bitrateKbps,
@@ -488,6 +496,7 @@ class LibraryScanner {
   static ({
     String? overridePrimaryArtist,
     List<String> performers,
+    List<String> albumArtists,
     String? releaseType,
     String? artistCredit,
     Map<String, String> artistIds,
@@ -503,6 +512,7 @@ class LibraryScanner {
     String? releaseType;
     String? artistCredit;
     Map<String, String> artistIds = const {};
+    List<String> albumArtists = const [];
 
     void addCandidate(String? raw) {
       if (raw == null) return;
@@ -522,6 +532,29 @@ class LibraryScanner {
       releaseType = embeddedReleaseType(raw);
       if (raw is VorbisMetadata) {
         artistIds = _musicBrainzArtistIds(raw.unknowns, raw.artist);
+        final rawFlacAlbumArtists = _readFlacAlbumArtistComments(file);
+        final pluralUnknown =
+            raw.unknowns['ALBUMARTISTS'] ??
+            raw.unknowns['ALBUM_ARTISTS'] ??
+            raw.unknowns['ALBUM ARTISTS'];
+        final pluralParsed = pluralUnknown != null && pluralUnknown.trim().isNotEmpty
+            ? _parseAlbumArtistTags([pluralUnknown])
+            : const <String>[];
+        final singularParsed = raw.albumArtist.isNotEmpty
+            ? _parseAlbumArtistTags(raw.albumArtist)
+            : const <String>[];
+        final flacParsed = rawFlacAlbumArtists.isNotEmpty
+            ? _parseAlbumArtistTags(rawFlacAlbumArtists)
+            : const <String>[];
+        if (flacParsed.length >= singularParsed.length &&
+            flacParsed.length >= pluralParsed.length &&
+            flacParsed.isNotEmpty) {
+          albumArtists = flacParsed;
+        } else if (pluralParsed.length > singularParsed.length) {
+          albumArtists = pluralParsed;
+        } else if (singularParsed.isNotEmpty) {
+          albumArtists = singularParsed;
+        }
         if (raw.artist.isNotEmpty) {
           overridePrimary = raw.artist.first.trim();
           artistCredit = raw.artist
@@ -554,6 +587,26 @@ class LibraryScanner {
           overridePrimary = tpe1;
           addCandidate(tpe1);
         }
+        final tpe2Multi = _readId3v2MultiFrameStrings(file, 'TPE2');
+        final tpe2Parsed = tpe2Multi.isNotEmpty
+            ? _parseAlbumArtistTags(tpe2Multi)
+            : (raw.bandOrOrchestra != null &&
+                      raw.bandOrOrchestra!.trim().isNotEmpty
+                  ? _parseAlbumArtistTags([raw.bandOrOrchestra!])
+                  : const <String>[]);
+        List<String> txxxAlbumArtists = const [];
+        for (final entry in raw.customMetadata.entries) {
+          final key = entry.key.trim().toUpperCase();
+          if (key == 'ALBUMARTISTS' ||
+              key == 'ALBUM ARTISTS' ||
+              key == 'ALBUM_ARTISTS') {
+            txxxAlbumArtists = _parseAlbumArtistTags([entry.value]);
+            if (txxxAlbumArtists.isNotEmpty) break;
+          }
+        }
+        albumArtists = txxxAlbumArtists.length > tpe2Parsed.length
+            ? txxxAlbumArtists
+            : tpe2Parsed;
         final trackArtists = _readId3v2MultiFrameStrings(file, 'TPE1');
         artistIds = _musicBrainzArtistIds(
           raw.customMetadata,
@@ -579,9 +632,17 @@ class LibraryScanner {
         artistIds = _musicBrainzArtistIds(raw.unknowns, [
           if (raw.artist != null) raw.artist!,
         ]);
+        if (raw.albumArtist != null && raw.albumArtist!.trim().isNotEmpty) {
+          albumArtists = _parseAlbumArtistTags([raw.albumArtist!]);
+        }
         addCandidate(raw.artist);
         for (final perf in raw.performer) {
           addCandidate(perf);
+        }
+      } else if (raw is Mp4Metadata) {
+        final mp4AlbumArtist = _readMp4AlbumArtist(file);
+        if (mp4AlbumArtist != null && mp4AlbumArtist.trim().isNotEmpty) {
+          albumArtists = _parseAlbumArtistTags([mp4AlbumArtist]);
         }
       }
     } catch (_) {
@@ -591,12 +652,202 @@ class LibraryScanner {
     return (
       overridePrimaryArtist: overridePrimary,
       performers: result,
+      albumArtists: albumArtists,
       releaseType: releaseType,
       artistCredit: artistCredit == null || artistCredit.isEmpty
           ? null
           : artistCredit,
       artistIds: artistIds,
     );
+  }
+
+  static List<String> _parseAlbumArtistTags(List<String> rawValues) {
+    final cleaned = rawValues
+        .map((v) => v.replaceAll('\u0000', ', ').trim())
+        .where((v) => v.isNotEmpty && v.toLowerCase() != 'unknown artist')
+        .toList();
+    if (cleaned.isEmpty) return const [];
+    final seen = <String>{};
+    final out = <String>[];
+    void addUnique(String name) {
+      final trimmed = name.trim();
+      if (trimmed.isEmpty || trimmed.toLowerCase() == 'unknown artist') return;
+      if (seen.add(trimmed.toLowerCase())) {
+        out.add(trimmed);
+      }
+    }
+
+    if (cleaned.length > 1) {
+      for (final entry in cleaned) {
+        addUnique(entry);
+      }
+    } else {
+      for (final part in AudioTrack.extractAllArtists(
+        artist: cleaned.single,
+        title: '',
+      )) {
+        addUnique(part);
+      }
+    }
+    return out;
+  }
+
+  /// Reads multi-value `ALBUMARTISTS` / `ALBUM_ARTISTS` / `ALBUMARTIST` /
+  /// `ALBUM_ARTIST` comments directly from a FLAC file's Vorbis comment block,
+  /// preserving repeated plural tags that `VorbisMetadata.unknowns` collapses.
+  static List<String> _readFlacAlbumArtistComments(File file) {
+    RandomAccessFile? raf;
+    try {
+      raf = file.openSync();
+      final magic = raf.readSync(4);
+      if (magic.length < 4 || String.fromCharCodes(magic) != 'fLaC') {
+        return const [];
+      }
+      final plural = <String>[];
+      final singular = <String>[];
+      var last = false;
+      while (!last) {
+        final header = raf.readSync(4);
+        if (header.length < 4) break;
+        last = (header[0] & 0x80) != 0;
+        final type = header[0] & 0x7f;
+        final size = (header[1] << 16) | (header[2] << 8) | header[3];
+        if (size <= 0 || size > 16 * 1024 * 1024) break;
+        if (type != 4) {
+          raf.setPositionSync(raf.positionSync() + size);
+          continue;
+        }
+        final data = raf.readSync(size);
+        if (data.length < 8) break;
+        final view = ByteData.sublistView(data);
+        var pos = 0;
+        final vendorLen = view.getUint32(pos, Endian.little);
+        pos += 4 + vendorLen;
+        if (pos + 4 > data.length) break;
+        final count = view.getUint32(pos, Endian.little);
+        pos += 4;
+        for (var i = 0; i < count; i++) {
+          if (pos + 4 > data.length) break;
+          final len = view.getUint32(pos, Endian.little);
+          pos += 4;
+          if (pos + len > data.length) break;
+          final field = data.sublist(pos, pos + len);
+          pos += len;
+          final sep = field.indexOf(61); // '='
+          if (sep <= 0) continue;
+          final key = String.fromCharCodes(field.take(sep)).trim().toUpperCase();
+          if (key == 'ALBUMARTISTS' ||
+              key == 'ALBUM_ARTISTS' ||
+              key == 'ALBUM ARTISTS') {
+            final value = utf8
+                .decode(field.sublist(sep + 1), allowMalformed: true)
+                .trim();
+            if (value.isNotEmpty) plural.add(value);
+          } else if (key == 'ALBUMARTIST' ||
+              key == 'ALBUM_ARTIST' ||
+              key == 'ALBUM ARTIST') {
+            final value = utf8
+                .decode(field.sublist(sep + 1), allowMalformed: true)
+                .trim();
+            if (value.isNotEmpty) singular.add(value);
+          }
+        }
+        break;
+      }
+      return plural.length > singular.length ? plural : singular;
+    } catch (_) {
+      return const [];
+    } finally {
+      try {
+        raf?.closeSync();
+      } catch (_) {}
+    }
+  }
+
+  /// Reads the iTunes `aART` (Album Artist) atom from MP4/M4A/ALAC files,
+  /// which `audio_metadata_reader`'s `MP4Parser` does not currently expose.
+  static String? _readMp4AlbumArtist(File file) {
+    RandomAccessFile? raf;
+    try {
+      raf = file.openSync();
+      final totalLen = raf.lengthSync();
+      String? scanBoxes(int start, int end, List<String> path) {
+        var pos = start;
+        while (pos + 8 <= end) {
+          raf!.setPositionSync(pos);
+          final hdr = raf.readSync(8);
+          if (hdr.length < 8) return null;
+          var size =
+              (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+          var headerSize = 8;
+          if (size == 1 && pos + 16 <= end) {
+            final ext = raf.readSync(8);
+            if (ext.length < 8) return null;
+            size = ByteData.sublistView(ext).getUint64(0, Endian.big);
+            headerSize = 16;
+          } else if (size == 0) {
+            size = end - pos;
+          }
+          if (size < headerSize || pos + size > end) return null;
+          final type = String.fromCharCodes(hdr.sublist(4, 8));
+          final bodyStart = pos + headerSize;
+          final boxEnd = pos + size;
+          if (type == path.first) {
+            if (path.length == 1) {
+              // Inside `aART`, locate inner `data` box (8 hdr + 8 flags/locale).
+              if (boxEnd - bodyStart > 16 && boxEnd - bodyStart <= 65536) {
+                raf.setPositionSync(bodyStart);
+                final payload = raf.readSync(boxEnd - bodyStart);
+                if (payload.length > 16 &&
+                    String.fromCharCodes(payload.sublist(4, 8)) == 'data') {
+                  final text = utf8
+                      .decode(payload.sublist(16), allowMalformed: true)
+                      .trim();
+                  return text.isEmpty ? null : text;
+                }
+              }
+              return null;
+            }
+            var childStart = bodyStart;
+            if (type == 'meta' && boxEnd - bodyStart >= 12) {
+              // `meta` is usually a FullBox (4-byte version/flags prefix).
+              raf.setPositionSync(bodyStart);
+              final probe = raf.readSync(8);
+              final probeSize =
+                  (probe[0] << 24) |
+                  (probe[1] << 16) |
+                  (probe[2] << 8) |
+                  probe[3];
+              final looksLikeChild =
+                  probeSize >= 8 &&
+                  probeSize <= boxEnd - bodyStart &&
+                  probe.sublist(4, 8).every((b) => b >= 0x20 && b <= 0x7e);
+              if (!looksLikeChild) {
+                childStart += 4;
+              }
+            }
+            final found = scanBoxes(childStart, boxEnd, path.sublist(1));
+            if (found != null) return found;
+          }
+          pos = boxEnd;
+        }
+        return null;
+      }
+
+      return scanBoxes(0, totalLen, const [
+        'moov',
+        'udta',
+        'meta',
+        'ilst',
+        'aART',
+      ]);
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        raf?.closeSync();
+      } catch (_) {}
+    }
   }
 
   static Map<String, String> _musicBrainzArtistIds(

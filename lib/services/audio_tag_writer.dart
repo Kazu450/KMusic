@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 // The public readAllMetadata API returns this type without exporting it.
@@ -129,6 +130,7 @@ Future<List<AudioTagResult>> _writeEditedAudioTags(
                 );
               },
         verifyArtwork: changes.artwork != null || changes.clearArtwork,
+        dropFlacYearAliases: changes.year != null,
         verify: (tags) =>
             (changes.title == null || tags.title?.trim() == changes.title) &&
             (changes.album == null || tags.album?.trim() == changes.album) &&
@@ -264,6 +266,7 @@ Future<int> writeAudioTags(
   required bool Function(AudioMetadata tags) verify,
   bool Function(File staged)? verifyExtra,
   bool verifyArtwork = false,
+  bool dropFlacYearAliases = false,
 }) {
   return rewriteVerifiedAudioFile(
     file,
@@ -277,7 +280,12 @@ Future<int> writeAudioTags(
         case Mp4Metadata():
           Mp4Writer().writeContents(source, staged, tags);
         case VorbisMetadata() when _isFlac(source):
-          await _writeStreamingFlac(source, staged, tags);
+          await _writeStreamingFlac(
+            source,
+            staged,
+            tags,
+            dropYearAliases: dropFlacYearAliases,
+          );
         case RiffMetadata():
           RiffWriter().writeContents(source, staged, tags);
         case ApeMetadata():
@@ -296,6 +304,10 @@ Future<int> writeAudioTags(
 
 // The package writers serialize tags correctly but read the whole input.
 // Give them only the tag region, then stream the untouched audio after it.
+// Also preserve embedded frames/comments that the upstream writers omit
+// (such as MP3 `USLT` lyrics / `TXXX` custom tags and FLAC `LYRICS` /
+// `TRACKTOTAL` / `DISCNUMBER` / `MUSICBRAINZ_*`), so editing one field never
+// wipes out previously embedded lyrics or tags.
 Future<void> writeStreamingId3(
   File source,
   File destination,
@@ -303,8 +315,10 @@ Future<void> writeStreamingId3(
 ) async {
   final input = await source.open();
   var audioOffset = 0;
+  Uint8List? preservedFrames;
   try {
     final length = await input.length();
+    var inspectedFirstTag = false;
     while (length - audioOffset >= 10) {
       await input.setPosition(audioOffset);
       final header = await input.read(10);
@@ -315,11 +329,23 @@ Future<void> writeStreamingId3(
           header.skip(6).any((byte) => byte >= 128)) {
         break;
       }
+      final version = header[3];
+      final flags = header[5];
       final size =
           (header[6] << 21) | (header[7] << 14) | (header[8] << 7) | header[9];
-      final footer = header[3] == 4 && (header[5] & 0x10) != 0 ? 10 : 0;
+      final footer = version == 4 && (flags & 0x10) != 0 ? 10 : 0;
       final end = audioOffset + 10 + size + footer;
       if (end > length) break;
+      if (!inspectedFirstTag &&
+          (version == 3 || version == 4) &&
+          (flags & 0x80) == 0 &&
+          size <= 32 * 1024 * 1024) {
+        inspectedFirstTag = true;
+        final body = await input.read(size);
+        if (body.length == size) {
+          preservedFrames = _extractPreservedId3Frames(body, version, flags);
+        }
+      }
       audioOffset = end;
     }
   } finally {
@@ -329,29 +355,149 @@ Future<void> writeStreamingId3(
   try {
     await empty.create();
     Id3v4Writer().writeContents(empty, destination, tags);
+    if (preservedFrames != null && preservedFrames.isNotEmpty) {
+      await _appendId3v4Frames(destination, preservedFrames);
+    }
     await _appendAudio(source, destination, audioOffset);
   } finally {
     if (await empty.exists()) await empty.delete();
   }
 }
 
+Uint8List? _extractPreservedId3Frames(
+  Uint8List body,
+  int version,
+  int flags,
+) {
+  var pos = 0;
+  if ((flags & 0x40) != 0) {
+    if (body.length < 4) return null;
+    if (version == 4) {
+      if (body.take(4).any((b) => b >= 128)) return null;
+      pos = (body[0] << 21) | (body[1] << 14) | (body[2] << 7) | body[3];
+    } else {
+      pos = 4 + ByteData.sublistView(body).getUint32(0, Endian.big);
+    }
+    if (pos < 4 || pos > body.length) return null;
+  }
+  final builder = BytesBuilder(copy: false);
+  while (pos + 10 <= body.length && body[pos] != 0) {
+    final id = String.fromCharCodes(body.sublist(pos, pos + 4));
+    if (!RegExp(r'^[A-Z0-9]{4}$').hasMatch(id)) return null;
+    final int size;
+    if (version == 4) {
+      if (body.sublist(pos + 4, pos + 8).any((b) => b >= 128)) return null;
+      size =
+          (body[pos + 4] << 21) |
+          (body[pos + 5] << 14) |
+          (body[pos + 6] << 7) |
+          body[pos + 7];
+    } else {
+      size = ByteData.sublistView(body).getUint32(pos + 4, Endian.big);
+    }
+    final end = pos + 10 + size;
+    if (size < 0 || end > body.length) return null;
+    if (id == 'USLT' || id == 'TXXX') {
+      final flagByte2 = body[pos + 9];
+      final unsupportedFlags = version == 4
+          ? (flagByte2 & 0x0E) != 0
+          : (flagByte2 & 0xE0) != 0;
+      if (!unsupportedFlags && size <= 0x0fffffff) {
+        builder
+          ..add(ascii.encode(id))
+          ..add(_encodeSyncSafe(size))
+          ..add(const [0, 0])
+          ..add(Uint8List.sublistView(body, pos + 10, end));
+      }
+    }
+    pos = end;
+  }
+  return builder.isEmpty ? null : builder.takeBytes();
+}
+
+Future<void> _appendId3v4Frames(File tagFile, Uint8List extraFrames) async {
+  final bytes = await tagFile.readAsBytes();
+  if (bytes.length < 10 ||
+      bytes[0] != 0x49 ||
+      bytes[1] != 0x44 ||
+      bytes[2] != 0x33 ||
+      bytes[3] != 4) {
+    return;
+  }
+  final oldSize =
+      (bytes[6] << 21) | (bytes[7] << 14) | (bytes[8] << 7) | bytes[9];
+  final newSize = oldSize + extraFrames.length;
+  if (10 + oldSize > bytes.length || newSize > 0x0fffffff) return;
+  final out = BytesBuilder(copy: false)
+    ..add(Uint8List.sublistView(bytes, 0, 6))
+    ..add(_encodeSyncSafe(newSize))
+    ..add(Uint8List.sublistView(bytes, 10, 10 + oldSize))
+    ..add(extraFrames);
+  await tagFile.writeAsBytes(out.takeBytes(), flush: false);
+}
+
+List<int> _encodeSyncSafe(int size) => [
+  (size >> 21) & 0x7f,
+  (size >> 14) & 0x7f,
+  (size >> 7) & 0x7f,
+  size & 0x7f,
+];
+
+const _managedFlacVorbisKeys = <String>{
+  'TITLE',
+  'VERSION',
+  'ALBUM',
+  'TRACKNUMBER',
+  'ARTIST',
+  'ALBUMARTIST',
+  'ALBUM_ARTIST',
+  'PERFORMER',
+  'COPYRIGHT',
+  'LICENSE',
+  'ORGANIZATION',
+  'DESCRIPTION',
+  'GENRE',
+  'DATE',
+  'LOCATION',
+  'CONTACT',
+  'ISRC',
+};
+
 Future<void> _writeStreamingFlac(
   File source,
   File destination,
-  VorbisMetadata tags,
-) async {
+  VorbisMetadata tags, {
+  bool dropYearAliases = false,
+}) async {
   final input = await source.open();
   var audioOffset = 4;
+  final preservedComments = <Uint8List>[];
   try {
     final length = await input.length();
     while (true) {
       await input.setPosition(audioOffset);
       final header = await input.read(4);
-      if (header.length != 4)
+      if (header.length != 4) {
         throw const FormatException('Invalid FLAC metadata');
-      audioOffset += 4 + ((header[1] << 16) | (header[2] << 8) | header[3]);
-      if (audioOffset > length)
+      }
+      final blockType = header[0] & 0x7f;
+      final blockSize = (header[1] << 16) | (header[2] << 8) | header[3];
+      final nextOffset = audioOffset + 4 + blockSize;
+      if (nextOffset > length) {
         throw const FormatException('Invalid FLAC block size');
+      }
+      if (blockType == 4 && blockSize >= 8 && blockSize <= 32 * 1024 * 1024) {
+        final rawBlock = await input.read(blockSize);
+        if (rawBlock.length == blockSize) {
+          preservedComments.addAll(
+            _extractPreservedVorbisComments(
+              rawBlock,
+              dropYearAliases: dropYearAliases,
+            ),
+          );
+        }
+      }
+      audioOffset = nextOffset;
       if ((header[0] & 0x80) != 0) break;
     }
   } finally {
@@ -366,11 +512,119 @@ Future<void> _writeStreamingFlac(
       await sink.close();
     }
     FlacWriter().writeContents(prefix, destination, tags);
+    if (preservedComments.isNotEmpty) {
+      await _appendPreservedVorbisComments(destination, preservedComments);
+    }
     await _appendAudio(source, destination, audioOffset);
   } finally {
     if (await prefix.exists()) await prefix.delete();
   }
 }
+
+List<Uint8List> _extractPreservedVorbisComments(
+  Uint8List data, {
+  bool dropYearAliases = false,
+}) {
+  final out = <Uint8List>[];
+  try {
+    var pos = 0;
+    final view = ByteData.sublistView(data);
+    int readU32() {
+      if (pos + 4 > data.length) throw const FormatException();
+      final val = view.getUint32(pos, Endian.little);
+      pos += 4;
+      return val;
+    }
+
+    final vendorLen = readU32();
+    pos += vendorLen;
+    if (pos > data.length) return const [];
+    final count = readU32();
+    for (var i = 0; i < count; i++) {
+      final len = readU32();
+      if (pos + len > data.length) return const [];
+      final field = Uint8List.sublistView(data, pos, pos + len);
+      pos += len;
+      final sep = field.indexOf(61); // '='
+      if (sep <= 0) continue;
+      final key = String.fromCharCodes(field.take(sep)).toUpperCase();
+      if (_managedFlacVorbisKeys.contains(key)) continue;
+      if (dropYearAliases && key == 'YEAR') continue;
+      out.add(Uint8List.fromList(field));
+    }
+  } catch (_) {
+    return const [];
+  }
+  return out;
+}
+
+Future<void> _appendPreservedVorbisComments(
+  File flacPrefixFile,
+  List<Uint8List> extraComments,
+) async {
+  final bytes = await flacPrefixFile.readAsBytes();
+  if (bytes.length < 8 ||
+      bytes[0] != 0x66 ||
+      bytes[1] != 0x4c ||
+      bytes[2] != 0x61 ||
+      bytes[3] != 0x43) {
+    return;
+  }
+  final blocks = <({int type, Uint8List data})>[];
+  var pos = 4;
+  var last = false;
+  while (!last && pos + 4 <= bytes.length) {
+    final headerByte = bytes[pos];
+    last = (headerByte & 0x80) != 0;
+    final type = headerByte & 0x7f;
+    final size =
+        (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3];
+    pos += 4;
+    if (pos + size > bytes.length) return;
+    var data = Uint8List.sublistView(bytes, pos, pos + size);
+    pos += size;
+    if (type == 4 && data.length >= 8) {
+      final view = ByteData.sublistView(data);
+      final vendorLen = view.getUint32(0, Endian.little);
+      final countOffset = 4 + vendorLen;
+      if (countOffset + 4 <= data.length) {
+        final existingCount = view.getUint32(countOffset, Endian.little);
+        final rebuilt = BytesBuilder(copy: false)
+          ..add(Uint8List.sublistView(data, 0, countOffset))
+          ..add(_uint32LE(existingCount + extraComments.length))
+          ..add(Uint8List.sublistView(data, countOffset + 4));
+        for (final field in extraComments) {
+          rebuilt
+            ..add(_uint32LE(field.length))
+            ..add(field);
+        }
+        final nextData = rebuilt.takeBytes();
+        if (nextData.length <= 0xffffff) {
+          data = nextData;
+        }
+      }
+    }
+    blocks.add((type: type, data: data));
+  }
+  if (blocks.isEmpty) return;
+  final out = BytesBuilder(copy: false)..add(ascii.encode('fLaC'));
+  for (var i = 0; i < blocks.length; i++) {
+    final block = blocks[i];
+    final size = block.data.length;
+    out
+      ..add([
+        block.type | (i == blocks.length - 1 ? 0x80 : 0),
+        (size >> 16) & 0xff,
+        (size >> 8) & 0xff,
+        size & 0xff,
+      ])
+      ..add(block.data);
+  }
+  await flacPrefixFile.writeAsBytes(out.takeBytes(), flush: false);
+}
+
+Uint8List _uint32LE(int value) =>
+    (ByteData(4)..setUint32(0, value, Endian.little)).buffer.asUint8List();
 
 Future<void> _appendAudio(File source, File destination, int start) async {
   final sink = destination.openWrite(mode: FileMode.append);

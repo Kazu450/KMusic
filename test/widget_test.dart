@@ -10,9 +10,9 @@ import 'package:kazu_music/widgets/collection_controls.dart';
 import 'package:kazu_music/widgets/empty_state_view.dart';
 import 'package:kazu_music/widgets/error_state_card.dart';
 import 'package:kazu_music/widgets/mini_player.dart';
+import 'package:kazu_music/widgets/playback_buttons.dart';
 import 'package:kazu_music/widgets/synced_lyrics_view.dart';
 import 'package:kazu_music/widgets/skeleton_list.dart';
-import 'package:kazu_music/widgets/swipe_track_action.dart';
 import 'package:kazu_music/widgets/track_tile.dart';
 
 Widget _wrapAmoled(Widget child) {
@@ -233,9 +233,49 @@ void main() {
     expect(retried, isTrue);
   });
 
-  testWidgets('SkeletonList renders placeholder rows', (tester) async {
+  testWidgets('SkeletonList renders unboxed list and home variants and honors reduced motion', (tester) async {
     await tester.pumpWidget(_wrapAmoled(const SkeletonList(itemCount: 3)));
     expect(find.byType(ListView), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(tester.binding.transientCallbackCount, greaterThan(0));
+
+    await tester.pumpWidget(
+      _wrapAmoled(
+        Builder(
+          builder: (context) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(disableAnimations: true),
+            child: const SkeletonList(
+              itemCount: 4,
+              variant: SkeletonVariant.home,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(ListView), findsOneWidget);
+    expect(tester.binding.transientCallbackCount, 0);
+  });
+
+  testWidgets('SyncedLyricsView loading state renders shimmer skeleton cleanly', (tester) async {
+    await tester.pumpWidget(
+      _wrapAmoled(
+        SyncedLyricsView(
+          loadState: LyricsLoadState.loading,
+          document: null,
+          isPlaying: false,
+          positionProvider: () => Duration.zero,
+          onSeek: (_) {},
+          onFetchOnline: () {},
+          onImportFile: () {},
+          onAdjustTiming: () {},
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byType(ShimmerSweep), findsOneWidget);
+    expect(find.text('Loading lyrics…'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('TrackTile renders title, unboxed format, and active state',
@@ -267,6 +307,59 @@ void main() {
     expect(find.text('Midnight Rain'), findsOneWidget);
     expect(find.text('FLAC'), findsNothing);
     expect(find.text('Playing'), findsOneWidget);
+  });
+
+  testWidgets('TrackTile swipe left or right triggers queue and respects threshold and selectionMode',
+      (tester) async {
+    final track = AudioTrack(
+      id: 'swipe-1',
+      filePath: '/music/swipe.flac',
+      title: 'Midnight Rain',
+      artist: 'Kazu',
+      album: 'AMOLED Sessions',
+      durationMs: 210000,
+      format: 'FLAC',
+      fileSizeBytes: 24000000,
+      folderPath: '/music',
+      dateAdded: DateTime(2026, 12, 18),
+    );
+
+    var queuedCount = 0;
+    Widget buildTile({bool selectionMode = false}) => _wrapAmoled(
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: TrackTile(
+              track: track,
+              selectionMode: selectionMode,
+              onTap: () {},
+              onSwipeQueue: () => queuedCount++,
+            ),
+          ),
+        );
+
+    await tester.pumpWidget(buildTile());
+
+    // Short swipe below threshold does not queue.
+    await tester.drag(find.text('Midnight Rain'), const Offset(36, 0));
+    await tester.pumpAndSettle();
+    expect(queuedCount, 0);
+
+    // Swipe right past threshold queues.
+    await tester.drag(find.text('Midnight Rain'), const Offset(110, 0));
+    await tester.pumpAndSettle();
+    expect(queuedCount, 1);
+
+    // Swipe left past threshold also queues.
+    await tester.drag(find.text('Midnight Rain'), const Offset(-110, 0));
+    await tester.pumpAndSettle();
+    expect(queuedCount, 2);
+
+    // Disabled in multi-select mode.
+    await tester.pumpWidget(buildTile(selectionMode: true));
+    await tester.drag(find.text('Midnight Rain'), const Offset(110, 0));
+    await tester.pumpAndSettle();
+    expect(queuedCount, 2);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('MiniPlayer renders track info and favorite toggle',
@@ -413,104 +506,40 @@ void main() {
     expect(find.text('Recently added'), findsOneWidget);
   });
 
-  test('AlbumGroup.albumArtists accurately detects collab artists without promoting guests', () {
-    AudioTrack makeTrack(String id, String artist, String album, {String title = 'Song'}) {
-      return AudioTrack(
-        id: id,
-        filePath: '/music/$id.flac',
-        title: title,
-        artist: artist,
-        album: album,
-        durationMs: 180000,
-        format: 'FLAC',
-        fileSizeBytes: 1000,
-        folderPath: '/music',
-        dateAdded: DateTime(2026),
-      );
-    }
-
-    // 1. True 50/50 collab album with solo + joint tracks includes BOTH artists.
-    final collab = AlbumGroup(
-      name: 'Some Sexy Songs 4 U',
-      artist: 'PARTYNEXTDOOR, Drake',
-      tracks: [
-        makeTrack('1', 'PARTYNEXTDOOR, Drake', 'Some Sexy Songs 4 U'),
-        makeTrack('2', 'PARTYNEXTDOOR', 'Some Sexy Songs 4 U'),
-        makeTrack('3', 'Drake', 'Some Sexy Songs 4 U'),
-        makeTrack('4', 'Drake feat. Guest', 'Some Sexy Songs 4 U'),
-      ],
-    );
-    expect(collab.albumArtists, ['PARTYNEXTDOOR', 'Drake']);
-
-    // 2. Featured guest on a solo album is NOT promoted to album collab artist.
-    final soloWithFeat = AlbumGroup(
-      name: 'After Hours',
-      artist: 'The Weeknd feat. Ariana Grande',
-      tracks: [
-        makeTrack('5', 'The Weeknd feat. Ariana Grande', 'After Hours'),
-        makeTrack('6', 'The Weeknd', 'After Hours', title: 'Save Your Tears (feat. Ariana Grande)'),
-      ],
-    );
-    expect(soloWithFeat.albumArtists, ['The Weeknd']);
-
-    // 3. Comma-bearing artist name stays intact.
-    final commaArtist = AlbumGroup(
-      name: 'IGOR',
-      artist: 'Tyler, The Creator',
-      tracks: [
-        makeTrack('7', 'Tyler, The Creator', 'IGOR'),
-        makeTrack('8', 'Tyler, The Creator', 'IGOR'),
-      ],
-    );
-    expect(commaArtist.albumArtists, ['Tyler, The Creator']);
-  });
-
-  testWidgets(
-      'SwipeTrackAction triggers queue on right swipe and play next on left swipe without removing row',
+  testWidgets('Shuffle uses the album outline and Play stays circular',
       (tester) async {
-    final track = AudioTrack(
-      id: 'swipe-1',
-      filePath: '/music/swipe.flac',
-      title: 'Starboy',
-      artist: 'The Weeknd',
-      album: 'Starboy',
-      durationMs: 230000,
-      format: 'FLAC',
-      fileSizeBytes: 20000000,
-      folderPath: '/music',
-      dateAdded: DateTime(2026),
-    );
-
-    var queuedCount = 0;
-    var playNextCount = 0;
+    var playing = false;
+    var shuffled = false;
 
     await tester.pumpWidget(
       _wrapAmoled(
-        SwipeTrackAction(
-          swipeKey: const ValueKey('test_swipe_1'),
-          track: track,
-          onAddToQueue: () async => queuedCount++,
-          onPlayNext: () async => playNextCount++,
-          child: SizedBox(
-            height: 60,
-            child: ListTile(title: Text(track.title)),
+        StatefulBuilder(
+          builder: (context, setState) => Row(
+            children: [
+              ShuffleButton(
+                active: shuffled,
+                onPressed: () => setState(() => shuffled = !shuffled),
+              ),
+              CircularPlayPauseButton(
+                isPlaying: playing,
+                onPressed: () => setState(() => playing = !playing),
+              ),
+            ],
           ),
         ),
       ),
     );
 
-    // Swipe right -> Add to queue
-    await tester.drag(find.text('Starboy'), const Offset(300, 0));
-    await tester.pumpAndSettle();
-    expect(queuedCount, 1);
-    expect(playNextCount, 0);
-    expect(find.text('Starboy'), findsOneWidget);
+    expect(find.text('Shuffle'), findsOneWidget);
+    expect(find.byIcon(Icons.shuffle_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
 
-    // Swipe left -> Play next
-    await tester.drag(find.text('Starboy'), const Offset(-300, 0));
+    expect(find.bySubtype<OutlinedButton>(), findsOneWidget);
+    await tester.tap(find.byTooltip('Shuffle'));
+    await tester.tap(find.byTooltip('Play'));
     await tester.pumpAndSettle();
-    expect(queuedCount, 1);
-    expect(playNextCount, 1);
-    expect(find.text('Starboy'), findsOneWidget);
+    expect(shuffled, isTrue);
+    expect(playing, isTrue);
+    expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
   });
 }

@@ -13,7 +13,9 @@ import '../widgets/empty_state_view.dart';
 import '../widgets/error_state_card.dart';
 import '../widgets/multi_select_bar.dart';
 import '../widgets/loading_status.dart';
+import '../widgets/playback_buttons.dart';
 import '../widgets/skeleton_list.dart';
+import '../widgets/swipe_to_queue_tile.dart';
 import '../widgets/track_actions_sheet.dart';
 import '../widgets/track_tile.dart';
 import 'album_detail_screen.dart';
@@ -505,82 +507,47 @@ class LibraryScreenState extends State<LibraryScreen> {
                           ascending: !controller.sortAscending,
                         ),
                       ),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: ElevatedButton(
-                        onPressed: tracks.isEmpty
-                            ? null
-                            : () => controller.playTracks(
-                                tracks,
-                                pickRandomStartWhenShuffled: true,
-                                source: const PlaybackSource(
-                                  label: 'PLAYING FROM LIBRARY',
-                                  title: 'Songs',
-                                  contextKey: PlaybackSource.songsKey,
-                                ),
-                              ),
-                        style: ElevatedButton.styleFrom(
-                          minimumSize: const Size(0, 40),
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                        ),
-                        child: const Text('Play all'),
+                    const Spacer(),
+                    ShuffleButton(
+                      compact:
+                          MediaQuery.sizeOf(context).width < 390 ||
+                          MediaQuery.textScalerOf(context).scale(14) > 16,
+                      active: controller.isContextShuffled(
+                        PlaybackSource.songsKey,
+                      ),
+                      onPressed: () => controller.toggleContextShuffle(
+                        PlaybackSource.songsKey,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () => controller.toggleContextShuffle(
-                          PlaybackSource.songsKey,
-                        ),
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(0, 40),
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          backgroundColor:
-                              controller.isContextShuffled(
-                                PlaybackSource.songsKey,
-                              )
-                              ? p.brandAccent.withValues(alpha: 0.14)
-                              : null,
-                          foregroundColor:
-                              controller.isContextShuffled(
-                                PlaybackSource.songsKey,
-                              )
-                              ? p.brandAccent
-                              : null,
-                          side:
-                              controller.isContextShuffled(
-                                PlaybackSource.songsKey,
-                              )
-                              ? BorderSide(color: p.brandAccent)
-                              : null,
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Flexible(
-                              child: Text(
-                                'Shuffle',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            if (controller.isContextShuffled(
-                              PlaybackSource.songsKey,
-                            )) ...[
-                              const SizedBox(width: 6),
-                              Container(
-                                width: 5,
-                                height: 5,
-                                decoration: BoxDecoration(
-                                  color: p.brandAccent,
-                                  shape: BoxShape.circle,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
+                    const SizedBox(width: 10),
+                    CircularPlayPauseButton(
+                      isPlaying:
+                          controller.isPlaying &&
+                          currentId != null &&
+                          tracks.any((t) => t.id == currentId),
+                      size: 42,
+                      iconSize: 22,
+                      onPressed: tracks.isEmpty
+                          ? null
+                          : () {
+                              final playingSongs =
+                                  controller.isPlaying &&
+                                  currentId != null &&
+                                  tracks.any((t) => t.id == currentId);
+                              if (playingSongs) {
+                                controller.togglePlayPause();
+                              } else {
+                                controller.playTracks(
+                                  tracks,
+                                  pickRandomStartWhenShuffled: true,
+                                  source: const PlaybackSource(
+                                    label: 'PLAYING FROM LIBRARY',
+                                    title: 'Songs',
+                                    contextKey: PlaybackSource.songsKey,
+                                  ),
+                                );
+                              }
+                            },
                     ),
                   ],
                 );
@@ -612,6 +579,8 @@ class LibraryScreenState extends State<LibraryScreen> {
                   HapticFeedback.selectionClick();
                   _toggleSongSelection(track.id);
                 },
+                onSwipeQueue: () =>
+                    queueTrackWithToast(context, controller, track),
                 onMoreTap: () => showTrackActionsSheet(context, track),
               );
             },

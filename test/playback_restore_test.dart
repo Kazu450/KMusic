@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,7 @@ import 'package:kazu_music/screens/collection_detail_screen.dart';
 import 'package:kazu_music/screens/home_shell.dart';
 import 'package:kazu_music/screens/listening_history_screen.dart';
 import 'package:kazu_music/screens/now_playing_screen.dart';
+import 'package:kazu_music/screens/onboarding_screen.dart';
 import 'package:kazu_music/screens/replay_screen.dart';
 import 'package:kazu_music/services/audio_handler.dart';
 import 'package:kazu_music/services/library_scanner.dart';
@@ -594,6 +596,9 @@ void main() {
     final initialization = controller.initialize();
     await handler.loadStarted.future.timeout(const Duration(seconds: 3));
 
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.currentEdgeBlendPalette, isNotNull);
+
     final play = controller.togglePlayPause();
     await controller.togglePlayPause();
     expect(handler.playCalls, 0);
@@ -658,6 +663,165 @@ void main() {
     expect(handler.currentTrack?.id, 'active');
     expect(handler.initialPosition, const Duration(seconds: 12));
     expect(handler.playCalls, 1);
+  });
+
+  testWidgets('OnboardingScreen is unboxed, navigates all steps, and updates Now Playing style', (tester) async {
+    final controller = (await tester.runAsync(() async {
+      SharedPreferences.setMockInitialValues({});
+      final directory = await Directory.systemTemp.createTemp('kmusic-onboarding');
+      addTearDown(() => directory.delete(recursive: true));
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        directory,
+      );
+      final handler = _RestoringAudioHandler();
+      final ctrl = _LocalMusicController(storage, handler);
+      addTearDown(ctrl.dispose);
+      return ctrl;
+    }))!;
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<MusicController>.value(
+        value: controller,
+        child: MaterialApp(
+          theme: buildKazuTheme(KazuPalette.amoledDark),
+          home: Builder(
+            builder: (context) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(disableAnimations: true),
+              child: const OnboardingScreen(),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Welcome step: unboxed (zero ElevatedButton or rounded ClipRRect cards), zero transient callbacks when reduced motion is on.
+    expect(find.text('WELCOME TO'), findsOneWidget);
+    expect(find.text('Get Started'), findsOneWidget);
+    expect(find.byType(ElevatedButton), findsNothing);
+    expect(find.byType(ClipRRect), findsNothing);
+    expect(tester.binding.transientCallbackCount, 0);
+
+    // Step 2: Now Playing style (Standard vs Immersive).
+    await tester.tap(find.text('Get Started'));
+    await tester.pumpAndSettle();
+    expect(find.text('NOW PLAYING'), findsOneWidget);
+    expect(find.text('Standard'), findsOneWidget);
+    expect(find.text('Immersive'), findsOneWidget);
+    expect(controller.nowPlayingLayout, NowPlayingLayout.classic);
+
+    await tester.ensureVisible(find.text('Immersive'));
+    await tester.tap(find.text('Immersive'));
+    await tester.pumpAndSettle();
+    expect(controller.nowPlayingLayout, NowPlayingLayout.immersive);
+
+    // Step 3: Permissions.
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('PERMISSIONS'), findsOneWidget);
+    expect(find.text('Music & Audio'), findsOneWidget);
+    expect(find.text('All Files Access'), findsOneWidget);
+
+    // Step 4: Library setup.
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.text('YOUR LIBRARY'), findsOneWidget);
+    expect(find.text('Start Listening'), findsOneWidget);
+
+    // Back returns to Permissions step cleanly.
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    expect(find.text('PERMISSIONS'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('addTrackToQueue inserts songs in Spotify-style FIFO Up Next order', () async {
+    const sessionChannel = MethodChannel('com.ryanheise.audio_session');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      sessionChannel,
+      (call) async => call.method == 'setActive' ? true : null,
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(sessionChannel, null),
+    );
+
+    final player = _LifecyclePlayer();
+    final handler = KazuAudioHandler(player: player);
+    addTearDown(handler.disposeHandler);
+
+    AudioTrack mk(String id) => AudioTrack(
+      id: id,
+      filePath: '/music/$id.mp3',
+      title: id,
+      artist: 'Artist',
+      album: 'Album',
+      durationMs: 180000,
+      format: 'MP3',
+      fileSizeBytes: 1024,
+      folderPath: '/music',
+      dateAdded: DateTime(2026),
+    );
+
+    await handler.playTrackList(
+      [mk('t1'), mk('t2'), mk('t3')],
+      initialIndex: 0,
+      autoPlay: false,
+    );
+    await handler.addTrackToQueue(mk('qA'));
+    await handler.addTrackToQueue(mk('qB'));
+    await handler.insertNextInQueue(mk('nextFirst'));
+
+    expect(
+      handler.currentTracks.map((t) => t.id).toList(),
+      ['t1', 'nextFirst', 'qA', 'qB', 't2', 't3'],
+    );
+  });
+
+  test('notification duck focus event never pauses playback or lowers volume', () async {
+    const sessionChannel = MethodChannel('com.ryanheise.audio_session');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      sessionChannel,
+      (call) async => call.method == 'setActive' ? true : null,
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(sessionChannel, null),
+    );
+
+    final player = _LifecyclePlayer();
+    final handler = KazuAudioHandler(player: player);
+    addTearDown(handler.disposeHandler);
+
+    final track = AudioTrack(
+      id: 'notif-1',
+      filePath: '/music/notif.mp3',
+      title: 'Song',
+      artist: 'Artist',
+      album: 'Album',
+      durationMs: 180000,
+      format: 'MP3',
+      fileSizeBytes: 1024,
+      folderPath: '/music',
+      dateAdded: DateTime(2026),
+    );
+
+    await handler.playTrackList([track], initialIndex: 0, autoPlay: true);
+    expect(player.playing, isTrue);
+
+    // Notification arrives (lossTransientCanDuck) -> must NOT pause or duck.
+    handler.handleAndroidAudioFocus(AndroidAudioFocus.lossTransientCanDuck);
+    await Future<void>.delayed(Duration.zero);
+    expect(player.playing, isTrue);
+    expect(player.volume, 1.0);
+
+    // Permanent focus loss (another media player) -> pauses cleanly.
+    handler.handleAndroidAudioFocus(AndroidAudioFocus.loss);
+    await Future<void>.delayed(Duration.zero);
+    expect(player.playing, isFalse);
   });
 }
 
@@ -729,12 +893,20 @@ class _LifecyclePlayer extends Fake implements AudioPlayer {
   }
 
   @override
+  Future<void> insertAudioSource(int index, AudioSource audioSource) async {}
+
+  @override
   Future<void> stop() async {
     stopCalls++;
     playing = false;
     currentIndex = null;
     position = Duration.zero;
     processingState = ProcessingState.idle;
+  }
+
+  @override
+  Future<void> pause() async {
+    playing = false;
   }
 
   @override

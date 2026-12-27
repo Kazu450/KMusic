@@ -13,6 +13,18 @@ enum PlayerBackgroundStyle {
   final String subtitle;
 }
 
+enum NowPlayingLayout {
+  classic('Standard', 'Framed artwork with a header above the cover'),
+  immersive(
+    'Immersive',
+    'Artwork takes center stage with controls below',
+  );
+
+  const NowPlayingLayout(this.label, this.subtitle);
+  final String label;
+  final String subtitle;
+}
+
 /// Clean UI tokens tuned for a monochrome AMOLED Dark aesthetic
 /// (`#000000` canvas, `#0E0E11` surfaces, `#FFFFFF` accent, monochrome text).
 @immutable

@@ -7,6 +7,7 @@ import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
 import '../widgets/artwork_box.dart';
 import '../widgets/empty_state_view.dart';
+import '../widgets/swipe_to_queue_tile.dart';
 import '../widgets/track_actions_sheet.dart';
 import '../widgets/track_tile.dart';
 import 'album_detail_screen.dart';
@@ -588,6 +589,11 @@ class SearchScreenState extends State<SearchScreen> {
                       track: track,
                       isActive: track.id == currentId,
                       isPlaying: controller.isPlaying,
+                      onSwipeQueue: () => queueTrackWithToast(
+                        context,
+                        controller,
+                        track,
+                      ),
                       onTap: () {
                         _focusNode.unfocus();
                         controller.addRecentSearch(

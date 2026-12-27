@@ -13,6 +13,7 @@ import '../widgets/clean_toast.dart';
 import '../widgets/empty_state_view.dart';
 import '../widgets/error_state_card.dart';
 import '../widgets/loading_status.dart';
+import '../widgets/playback_buttons.dart';
 import '../widgets/skeleton_list.dart';
 import '../widgets/track_actions_sheet.dart';
 import 'album_detail_screen.dart';
@@ -228,7 +229,7 @@ class _HomeScreenState extends State<HomeScreen> {
   ) {
     switch (controller.viewState) {
       case LibraryViewState.loading:
-        return const SkeletonList();
+        return const SkeletonList(variant: SkeletonVariant.home);
       case LibraryViewState.error:
         return ErrorStateCard(
           message: controller.errorMessage ?? 'Failed to load music files.',
@@ -287,25 +288,24 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ),
                 ),
-                IconButton(
+                ShuffleButton(
+                  borderless: true,
+
+                  active: false,
+                  tooltip: 'Refresh random picks',
                   onPressed: () {
                     _reshuffleQuickPlay(allTracks);
                     if (_quickPageController.hasClients) {
                       _quickPageController.jumpToPage(0);
                     }
                   },
-                  icon: Icon(
-                    Icons.shuffle_rounded,
-                    size: 18,
-                    color: p.iconIdle,
-                  ),
-                  tooltip: 'Refresh random picks',
-                  constraints: const BoxConstraints(
-                    minWidth: 36,
-                    minHeight: 36,
-                  ),
                 ),
-                TextButton(
+                const SizedBox(width: 8),
+                CircularPlayPauseButton(
+                  isPlaying: false,
+                  size: 36,
+                  iconSize: 20,
+                  tooltip: 'Play all',
                   onPressed: () => controller.playTracks(
                     allTracks,
                     shuffle: true,
@@ -315,7 +315,6 @@ class _HomeScreenState extends State<HomeScreen> {
                       title: 'Quick Play',
                     ),
                   ),
-                  child: const Text('Play all'),
                 ),
               ],
             ),

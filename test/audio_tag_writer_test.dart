@@ -398,6 +398,273 @@ void main() {
       expect(await folder.list().length, 1);
     },
   );
+
+  test(
+    'editing MP3 metadata preserves embedded USLT lyrics and MusicBrainz TXXX tags',
+    () async {
+      const artistId = '12345678-1234-1234-1234-123456789abc';
+      const embeddedLyrics = '[00:02.50]Keep these lyrics safe';
+      final frames = [
+        ..._id3Frame('TIT2', 'Old Title'),
+        ..._id3Frame('TPE1', 'Echo'),
+        ..._id3Frame('TALB', 'Old Album'),
+        ..._id3Frame('TXXX', 'MusicBrainz Artist Id\u0000$artistId'),
+      ];
+      final file = File('${folder.path}/preserve_mp3.mp3');
+      await file.writeAsBytes([
+        ...ascii.encode('ID3'),
+        4,
+        0,
+        0,
+        ..._syncSafe(frames.length),
+        ...frames,
+        ..._mpegFrames(),
+      ]);
+      final added = DateTime.utc(2022, 5, 1);
+      await file.setLastModified(added);
+
+      await writeEmbeddedLyrics(file, dateAdded: added, lyrics: embeddedLyrics);
+      expect(readMetadata(file).lyrics, embeddedLyrics);
+
+      final write = await writeEditedAudioTags(
+        [(path: file.path, dateAdded: added)],
+        const AudioTagChanges(
+          album: 'Edited Album',
+          year: (value: 2019),
+          genre: (value: 'Synthwave'),
+          releaseType: (value: 'EP'),
+        ),
+      );
+      expect(write.single.error, isNull);
+      expect(readMetadata(file).lyrics, embeddedLyrics);
+
+      SharedPreferences.setMockInitialValues({});
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        folder,
+      );
+      final rescanned = (await LibraryScanner(
+        storage,
+      ).scanDirectories([folder.path])).single;
+      expect(rescanned.album, 'Edited Album');
+      expect(rescanned.year, 2019);
+      expect(rescanned.genre, 'Synthwave');
+      expect(rescanned.releaseType, 'EP');
+      expect(rescanned.primaryArtistId, 'mbid:$artistId');
+      expect(rescanned.dateAdded.isAtSameMomentAs(added), isTrue);
+      final lyricsDoc = await LyricsService(
+        storage,
+      ).loadLyricsForTrack(rescanned, allowOnline: false);
+      expect(lyricsDoc?.lines.single.text, 'Keep these lyrics safe');
+    },
+  );
+
+  test(
+    'editing FLAC metadata preserves embedded LYRICS, TRACKTOTAL, and MusicBrainz IDs',
+    () async {
+      const artistId = '12345678-1234-1234-1234-123456789abc';
+      const embeddedLyrics = '[00:04.00]Preserved FLAC lyric';
+      final file = File('${folder.path}/preserve_flac.flac');
+      final streamInfo = ByteData(34)
+        ..setUint64(10, (44100 << 44) | (1 << 41) | (15 << 36) | 44100);
+      final comments = [
+        'TITLE=Old Song',
+        'ARTIST=Echo',
+        'ALBUM=Old Album',
+        'TRACKNUMBER=1',
+        'TRACKTOTAL=12',
+        'YEAR=2010',
+        'MUSICBRAINZ_ARTISTID=$artistId',
+      ];
+      final vorbis = [
+        ..._littleEndianLength(0),
+        ..._littleEndianLength(comments.length),
+        for (final comment in comments) ...[
+          ..._littleEndianLength(comment.length),
+          ...ascii.encode(comment),
+        ],
+      ];
+      final audio = List<int>.generate(256, (index) => index);
+      await file.writeAsBytes([
+        ...ascii.encode('fLaC'),
+        0,
+        0,
+        0,
+        34,
+        ...streamInfo.buffer.asUint8List(),
+        0x84,
+        0,
+        vorbis.length >> 8,
+        vorbis.length & 255,
+        ...vorbis,
+        ...audio,
+      ]);
+      final added = DateTime.utc(2022, 6, 1);
+      await file.setLastModified(added);
+
+      await writeEmbeddedLyrics(file, dateAdded: added, lyrics: embeddedLyrics);
+      expect(readMetadata(file).lyrics, embeddedLyrics);
+
+      final write = await writeEditedAudioTags(
+        [(path: file.path, dateAdded: added)],
+        const AudioTagChanges(
+          album: 'New FLAC Album',
+          year: (value: 2021),
+          genre: (value: 'Dream Pop'),
+          releaseType: (value: 'Album'),
+        ),
+      );
+      expect(write.single.error, isNull);
+      expect(readMetadata(file).lyrics, embeddedLyrics);
+      expect(readMetadata(file).trackTotal, 12);
+      expect(readMetadata(file).year?.year, 2021);
+      final raw = readAllMetadata(file) as VorbisMetadata;
+      expect(raw.unknowns['MUSICBRAINZ_ARTISTID'], artistId);
+      expect(raw.unknowns.containsKey('YEAR'), isFalse);
+
+      SharedPreferences.setMockInitialValues({});
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        folder,
+      );
+      final rescanned = (await LibraryScanner(
+        storage,
+      ).scanDirectories([folder.path])).single;
+      expect(rescanned.album, 'New FLAC Album');
+      expect(rescanned.year, 2021);
+      expect(rescanned.trackTotal, 12);
+      expect(rescanned.genre, 'Dream Pop');
+      expect(rescanned.releaseType, 'Album');
+      expect(rescanned.primaryArtistId, 'mbid:$artistId');
+      final bytes = await file.readAsBytes();
+      expect(bytes.sublist(bytes.length - audio.length), audio);
+    },
+  );
+
+  test(
+    'LibraryScanner extracts multi-value FLAC ALBUMARTIST and MP3 TPE2 without featured guests',
+    () async {
+      // FLAC with ALBUMARTIST=Future, ALBUMARTIST=Metro Boomin and featured The Weeknd in ARTIST.
+      final flac = File('${folder.path}/collab.flac');
+      final streamInfo = ByteData(34)
+        ..setUint64(10, (44100 << 44) | (1 << 41) | (15 << 36) | 44100);
+      final comments = [
+        'TITLE=We Still Don\'t Trust You',
+        'ALBUM=WE STILL DON\'T TRUST YOU',
+        'ALBUMARTIST=Future',
+        'ALBUMARTIST=Metro Boomin',
+        'ARTIST=Future',
+        'ARTIST=Metro Boomin',
+        'ARTIST=The Weeknd',
+      ];
+      final vorbis = [
+        ..._littleEndianLength(0),
+        ..._littleEndianLength(comments.length),
+        for (final comment in comments) ...[
+          ..._littleEndianLength(comment.length),
+          ...ascii.encode(comment),
+        ],
+      ];
+      await flac.writeAsBytes([
+        ...ascii.encode('fLaC'),
+        0,
+        0,
+        0,
+        34,
+        ...streamInfo.buffer.asUint8List(),
+        0x84,
+        0,
+        vorbis.length >> 8,
+        vorbis.length & 255,
+        ...vorbis,
+        ...List<int>.filled(64, 0),
+      ]);
+
+      // MP3 with TPE2="Future & Metro Boomin" and TPE1="Future\0Metro Boomin\0The Weeknd".
+      final mp3 = File('${folder.path}/collab.mp3');
+      final frames = [
+        ..._id3Frame('TIT2', 'All to Myself'),
+        ..._id3Frame('TALB', "WE STILL DON'T TRUST YOU"),
+        ..._id3Frame('TPE2', 'Future & Metro Boomin'),
+        ..._id3Frame('TPE1', 'Future\u0000Metro Boomin\u0000The Weeknd'),
+      ];
+      await mp3.writeAsBytes([
+        ...ascii.encode('ID3'),
+        4,
+        0,
+        0,
+        ..._syncSafe(frames.length),
+        ...frames,
+        ..._mpegFrames(),
+      ]);
+
+      SharedPreferences.setMockInitialValues({});
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        folder,
+      );
+      final scanned = await LibraryScanner(
+        storage,
+      ).scanDirectories([folder.path]);
+      expect(scanned.length, 2);
+
+      for (final track in scanned) {
+        expect(track.albumArtists, ['Future', 'Metro Boomin']);
+        expect(
+          track.allArtists,
+          containsAll(['Future', 'Metro Boomin', 'The Weeknd']),
+        );
+      }
+      final group = AlbumGroup(
+        name: "WE STILL DON'T TRUST YOU",
+        artist: 'Future',
+        tracks: scanned,
+      );
+      expect(group.albumArtists, ['Future', 'Metro Boomin']);
+
+      // FLAC with singular ALBUMARTIST=Future + multi-value plural ALBUMARTISTS.
+      final pluralFlac = File('${folder.path}/plural_collab.flac');
+      final pluralComments = [
+        'TITLE=Always Be My Fault',
+        'ALBUM=WE STILL DON\'T TRUST YOU',
+        'ALBUMARTIST=Future',
+        'ALBUMARTISTS=Future',
+        'ALBUMARTISTS=Metro Boomin',
+        'ARTIST=Future',
+        'ARTIST=Metro Boomin',
+        'ARTIST=The Weeknd',
+      ];
+      final pluralVorbis = [
+        ..._littleEndianLength(0),
+        ..._littleEndianLength(pluralComments.length),
+        for (final comment in pluralComments) ...[
+          ..._littleEndianLength(comment.length),
+          ...ascii.encode(comment),
+        ],
+      ];
+      await pluralFlac.writeAsBytes([
+        ...ascii.encode('fLaC'),
+        0,
+        0,
+        0,
+        34,
+        ...streamInfo.buffer.asUint8List(),
+        0x84,
+        0,
+        pluralVorbis.length >> 8,
+        pluralVorbis.length & 255,
+        ...pluralVorbis,
+        ...List<int>.filled(64, 0),
+      ]);
+      final pluralScanned = await LibraryScanner(
+        storage,
+      ).scanDirectories([folder.path]);
+      final pluralTrack = pluralScanned.firstWhere(
+        (t) => t.filePath.endsWith('plural_collab.flac'),
+      );
+      expect(pluralTrack.albumArtists, ['Future', 'Metro Boomin']);
+    },
+  );
 }
 
 List<int> _syncSafe(int length) => [

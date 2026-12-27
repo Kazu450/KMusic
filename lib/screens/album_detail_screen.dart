@@ -16,7 +16,8 @@ import '../widgets/edit_metadata_sheet.dart';
 import '../widgets/loading_status.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/multi_select_bar.dart';
-import '../widgets/swipe_track_action.dart';
+import '../widgets/playback_buttons.dart';
+import '../widgets/swipe_to_queue_tile.dart';
 import '../widgets/track_actions_sheet.dart';
 import 'artist_detail_screen.dart';
 
@@ -33,7 +34,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
   late String _albumName;
   late String _artistName;
   String? _artworkPath;
-  String? _activeArtworkVariant;
+  int? _activeArtworkQuality;
   String? _catalogAction;
   Color _headerTint = ArtworkPaletteService.defaultPalette.first;
   final Set<String> _selectedIds = <String>{};
@@ -244,12 +245,14 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
               _artistName,
               sampleTrackTitle: sampleTrackTitle,
             );
-            if (context.mounted)
+            if (context.mounted) {
               showCleanToast(context, 'Album genre & type updated');
+            }
           }
         } catch (_) {
-          if (context.mounted)
+          if (context.mounted) {
             showCleanToast(context, 'Could not complete the album scan');
+          }
         } finally {
           if (mounted) setState(() => _catalogAction = null);
         }
@@ -271,12 +274,12 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
   Widget build(BuildContext context) {
     final p = context.palette;
     final controller = context.watch<MusicController>();
-    final artworkVariant = controller.animatedCanvasEnabled
-        ? '${controller.animatedArtworkQuality}_${controller.tallArtwork}'
-        : 'off';
-    if (_activeArtworkVariant != null &&
-        _activeArtworkVariant != artworkVariant &&
-        artworkVariant != 'off') {
+    final quality = controller.animatedCanvasEnabled
+        ? controller.animatedArtworkQuality
+        : 0;
+    if (_activeArtworkQuality != null &&
+        _activeArtworkQuality != quality &&
+        quality != 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         controller.ensureAlbumAnimatedArtwork(
@@ -286,7 +289,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
         );
       });
     }
-    _activeArtworkVariant = artworkVariant;
+    _activeArtworkQuality = quality;
 
     final originalTracks = widget.album.tracks.map((track) => track.id).toSet();
     final liveAlbum = controller.albums
@@ -302,16 +305,33 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
 
     final effectiveArt = liveAlbum?.artworkPath ?? _artworkPath;
     final artistId = (liveAlbum ?? widget.album).primaryArtistId;
-    final customCanvas = controller.canvasPathForAlbum(
-      _albumName,
-      _artistName,
-      artistId: artistId,
-    );
-    final customCanvasFallback = controller.canvasFallbackUrlForAlbum(
-      _albumName,
-      _artistName,
-      artistId: artistId,
-    );
+    final isFullArt = controller.nowPlayingLayout == NowPlayingLayout.immersive;
+    final customCanvas = isFullArt
+        ? controller.tallCanvasPathForAlbum(
+            _albumName,
+            _artistName,
+            artistId: artistId,
+          )
+        : controller.canvasPathForAlbum(
+            _albumName,
+            _artistName,
+            artistId: artistId,
+          );
+    final customCanvasFallback = isFullArt
+        ? controller.tallCanvasFallbackUrlForAlbum(
+            _albumName,
+            _artistName,
+            artistId: artistId,
+          )
+        : controller.canvasFallbackUrlForAlbum(
+            _albumName,
+            _artistName,
+            artistId: artistId,
+          );
+    final showFullArtAlbumHero =
+        isFullArt &&
+        controller.animatedCanvasEnabled &&
+        FullBleedAnimatedCanvas.hasPlayableCanvas(customCanvas);
 
     final effectiveGroup = AlbumGroup(
       name: _albumName,
@@ -334,6 +354,9 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
       detectedTrackCount:
           liveAlbum?.detectedTrackCount ?? widget.album.detectedTrackCount,
       releaseDate: liveAlbum?.releaseDate ?? widget.album.releaseDate,
+      detectedAlbumArtists: liveAlbum?.detectedAlbumArtists.isNotEmpty == true
+          ? liveAlbum!.detectedAlbumArtists
+          : widget.album.detectedAlbumArtists,
     );
 
     final moreByArtist =
@@ -384,7 +407,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
           .toSet();
       final targetArtist = ids.length == 1
           ? controller.artistById(ids.single)
-          : null;
+          : (ids.isEmpty ? controller.uniqueArtistNamed(name) : null);
       if (targetArtist == null) return;
       Navigator.push(
         context,
@@ -418,317 +441,330 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
             SliverToBoxAdapter(
               child: Builder(
                 builder: (context) {
-                  final screenSize = MediaQuery.sizeOf(context);
-                  final showFullBleedTall =
-                      controller.tallArtwork &&
-                      controller.animatedCanvasEnabled &&
-                      AnimatedAlbumCanvas.hasPlayableCanvas(customCanvas);
-                  final tallHeroMaxHeight = (screenSize.width * (4 / 3)).clamp(
-                    340.0,
-                    screenSize.height * 0.66,
-                  );
-                  final topPadding = MediaQuery.paddingOf(context).top;
-                  final tallSpacerHeight = (tallHeroMaxHeight - topPadding - 150)
-                      .clamp(210.0, 420.0);
-                  final tallMidTint = Color.lerp(_headerTint, p.canvas, 0.44)!;
-                  final tallLowTint = Color.lerp(_headerTint, p.canvas, 0.76)!;
-
-                  return Stack(
+                  final albumHeaderDetails = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (showFullBleedTall)
-                        Positioned.fill(
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                stops: const [0.0, 0.56, 0.80, 1.0],
-                                colors: [
-                                  tallMidTint,
-                                  tallMidTint,
-                                  tallLowTint,
-                                  p.canvas,
+                      Text(
+                        _albumName,
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w700,
+                          color: p.textPrimary,
+                          letterSpacing: -0.3,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: albumArtistNames.map((name) {
+                          final photoPath =
+                              controller.customArtistPhotoFor(name) ??
+                              controller.autoFetchedArtistPhotoFor(name);
+                          final hasPhoto =
+                              photoPath != null && photoPath.isNotEmpty;
+                          return InkWell(
+                            onTap: () => openArtistByName(name),
+                            borderRadius: BorderRadius.circular(14),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  hasPhoto
+                                      ? ArtworkBox(
+                                          artworkPath: photoPath,
+                                          size: 22,
+                                          radius: 11,
+                                          iconSize: 12,
+                                        )
+                                      : Container(
+                                          width: 22,
+                                          height: 22,
+                                          decoration: BoxDecoration(
+                                            color: p.subtle,
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Icon(
+                                            Icons.person_rounded,
+                                            size: 13,
+                                            color: p.iconIdle,
+                                          ),
+                                        ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    name,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
                                 ],
                               ),
                             ),
-                          ),
+                          );
+                        }).toList(),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        metaParts.join(' · '),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: p.textMuted,
                         ),
-                      if (showFullBleedTall)
-                        Positioned(
-                          top: 0,
-                          left: 0,
-                          right: 0,
-                          child: FullBleedAnimatedCover(
-                            artworkPath: effectiveArt,
-                            customCanvasPath: customCanvas!,
-                            fallbackCanvasUrl: customCanvasFallback,
-                            isPlaying: true,
-                            maxHeight: tallHeroMaxHeight,
-                            fadeStart: 0.46,
-                            topScrimOpacity: 0.52,
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          ShuffleButton(
+                            active: isAlbumShuffled,
+                            onPressed: () => controller.toggleContextShuffle(
+                              albumContextKey,
+                            ),
                           ),
-                        ),
-                      Container(
-                        decoration: showFullBleedTall
-                            ? null
-                            : BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: [
-                                    p.albumTintOverlay(_headerTint),
-                                    p.canvas,
-                                  ],
+                          const Spacer(),
+                          CircularPlayPauseButton(
+                            isPlaying: isAlbumPlaying,
+                            size: 52,
+                            iconSize: 28,
+                            onPressed: tracks.isEmpty
+                                ? null
+                                : () {
+                                    if (isAlbumPlaying) {
+                                      controller.togglePlayPause();
+                                    } else {
+                                      controller.playTracks(
+                                        tracks,
+                                        pickRandomStartWhenShuffled: true,
+                                        source: PlaybackSource(
+                                          label:
+                                              'PLAYING FROM ${effectiveGroup.releaseType.toUpperCase()}',
+                                          title: _albumName,
+                                          contextKey: albumContextKey,
+                                        ),
+                                      );
+                                    }
+                                  },
+                          ),
+                        ],
+                      ),
+                    ],
+                  );
+
+                  if (showFullArtAlbumHero) {
+                    final size = MediaQuery.sizeOf(context);
+                    final topPad = MediaQuery.paddingOf(context).top;
+                    final heroHeight = (size.width * 4 / 3).clamp(
+                      320.0,
+                      size.height * 0.60,
+                    );
+                    return ColoredBox(
+                      color: p.canvas,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          SizedBox(
+                            height: heroHeight,
+                            width: double.infinity,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                FullBleedAnimatedCanvas(
+                                  artworkPath: effectiveArt,
+                                  customCanvasPath: customCanvas,
+                                  fallbackCanvasUrl: customCanvasFallback,
+                                  isPlaying: true,
+                                  keepWarmOnDispose: false,
+                                  releaseWhenCovered: true,
+                                  alignment: Alignment.topCenter,
                                 ),
-                              ),
-                        child: SafeArea(
-                          bottom: false,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                                CurvedArtworkBlendOverlay(color: p.canvas),
+                                Positioned(
+                                  top: 0,
+                                  left: 0,
+                                  right: 0,
+                                  height: topPad + 48,
+                                  child: IgnorePointer(
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topCenter,
+                                          end: Alignment.bottomCenter,
+                                          colors: [
+                                            Colors.black.withValues(
+                                              alpha: 0.34,
+                                            ),
+                                            Colors.transparent,
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                Positioned(
+                                  top: topPad + 8,
+                                  left: 16,
+                                  right: 16,
+                                  child: Row(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      IconButton(
+                                        onPressed: () =>
+                                            Navigator.maybePop(context),
+                                        icon: const Icon(
+                                          Icons.arrow_back_rounded,
+                                          color: Colors.white,
+                                        ),
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(
+                                          minWidth: 40,
+                                          minHeight: 40,
+                                        ),
+                                        tooltip: 'Back',
+                                      ),
+                                      IconButton(
+                                        onPressed: _catalogAction != null
+                                            ? null
+                                            : () => _showAlbumMenu(
+                                                context,
+                                                controller,
+                                                liveAlbum ?? widget.album,
+                                                effectiveArt,
+                                                customCanvas,
+                                                tracks.firstOrNull?.title,
+                                              ),
+                                        icon: const Icon(
+                                          Icons.more_horiz_rounded,
+                                          color: Colors.white,
+                                        ),
+                                        tooltip: 'Album options',
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    IconButton(
-                                      onPressed: () =>
-                                          Navigator.maybePop(context),
-                                      icon: Icon(
-                                        Icons.arrow_back_rounded,
-                                        color: p.textPrimary,
-                                      ),
-                                      padding: EdgeInsets.zero,
-                                      constraints: const BoxConstraints(
-                                        minWidth: 40,
-                                        minHeight: 40,
-                                      ),
-                                      tooltip: 'Back',
-                                    ),
-                                    IconButton(
-                                      onPressed: _catalogAction != null
-                                          ? null
-                                          : () => _showAlbumMenu(
-                                              context,
-                                              controller,
-                                              liveAlbum ?? widget.album,
-                                              effectiveArt,
-                                              customCanvas,
-                                              tracks.firstOrNull?.title,
-                                            ),
-                                      icon: Icon(
-                                        Icons.more_horiz_rounded,
-                                        color: p.textPrimary,
-                                      ),
-                                      tooltip: 'Album options',
-                                    ),
-                                  ],
-                                ),
                                 if (_catalogAction case final String action)
                                   Padding(
                                     padding: const EdgeInsets.only(bottom: 8),
                                     child: LoadingStatus(label: action),
                                   ),
-                                if (showFullBleedTall)
-                                  SizedBox(height: tallSpacerHeight)
-                                else ...[
-                                  const SizedBox(height: 8),
-                                  Center(
-                                    child: LayoutBuilder(
-                                      builder: (context, constraints) {
-                                        final screenH =
-                                            MediaQuery.sizeOf(context).height;
-                                        final maxByWidth =
-                                            constraints.maxWidth * 0.74;
-                                        final maxByHeight = screenH * 0.44;
-                                        final raw = maxByWidth < maxByHeight
-                                            ? maxByWidth
-                                            : maxByHeight;
-                                        final artSize = raw.clamp(170.0, 300.0);
-                                        const artRadius =
-                                            KazuPalette.radiusControl;
-                                        if (customCanvas != null &&
-                                            controller.animatedCanvasEnabled) {
-                                          return AnimatedAlbumCanvas(
-                                            artworkPath: effectiveArt,
-                                            customCanvasPath: customCanvas,
-                                            fallbackCanvasUrl:
-                                                customCanvasFallback,
-                                            isPlaying: true,
-                                            size: artSize,
-                                            radius: artRadius,
-                                          );
-                                        }
-                                        return ArtworkBox(
-                                          artworkPath: effectiveArt,
-                                          size: artSize,
-                                          radius: artRadius,
-                                          iconSize: 54,
-                                        );
-                                      },
-                                    ),
-                                  ),
-                                  const SizedBox(height: 20),
-                                ],
-                        Text(
-                          _albumName,
-                          style: TextStyle(
-                            fontSize: 24,
-                            fontWeight: FontWeight.w700,
-                            color: p.textPrimary,
-                            letterSpacing: -0.3,
+                                albumHeaderDetails,
+                              ],
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 12,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: albumArtistNames.map((name) {
-                            final photoPath =
-                                controller.customArtistPhotoFor(name) ??
-                                controller.autoFetchedArtistPhotoFor(name);
-                            final hasPhoto =
-                                photoPath != null && photoPath.isNotEmpty;
-                            return InkWell(
-                              onTap: () => openArtistByName(name),
-                              borderRadius: BorderRadius.circular(14),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 2,
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    hasPhoto
-                                        ? ArtworkBox(
-                                            artworkPath: photoPath,
-                                            size: 22,
-                                            radius: 11,
-                                            iconSize: 12,
-                                          )
-                                        : Container(
-                                            width: 22,
-                                            height: 22,
-                                            decoration: BoxDecoration(
-                                              color: p.subtle,
-                                              shape: BoxShape.circle,
-                                            ),
-                                            child: Icon(
-                                              Icons.person_rounded,
-                                              size: 13,
-                                              color: p.iconIdle,
-                                            ),
-                                          ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      name,
-                                      style: TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w700,
-                                        color: p.textPrimary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          }).toList(),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          metaParts.join(' · '),
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                            color: p.textMuted,
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        Row(
+                        ],
+                      ),
+                    );
+                  }
+
+                  return Container(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [p.albumTintOverlay(_headerTint), p.canvas],
+                      ),
+                    ),
+                    child: SafeArea(
+                      bottom: false,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            OutlinedButton.icon(
-                              onPressed: () => controller.toggleContextShuffle(
-                                albumContextKey,
-                              ),
-                              style: isAlbumShuffled
-                                  ? OutlinedButton.styleFrom(
-                                      backgroundColor: p.brandAccent.withValues(
-                                        alpha: 0.14,
-                                      ),
-                                      foregroundColor: p.brandAccent,
-                                      side: BorderSide(color: p.brandAccent),
-                                    )
-                                  : null,
-                              icon: const Icon(Icons.shuffle_rounded, size: 18),
-                              label: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Text('Shuffle'),
-                                  if (isAlbumShuffled) ...[
-                                    const SizedBox(width: 6),
-                                    Container(
-                                      width: 5,
-                                      height: 5,
-                                      decoration: BoxDecoration(
-                                        color: p.brandAccent,
-                                        shape: BoxShape.circle,
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            const Spacer(),
-                            InkWell(
-                              onTap: tracks.isEmpty
-                                  ? null
-                                  : () {
-                                      if (isAlbumPlaying) {
-                                        controller.togglePlayPause();
-                                      } else {
-                                        controller.playTracks(
-                                          tracks,
-                                          pickRandomStartWhenShuffled: true,
-                                          source: PlaybackSource(
-                                            label:
-                                                'PLAYING FROM ${effectiveGroup.releaseType.toUpperCase()}',
-                                            title: _albumName,
-                                            contextKey: albumContextKey,
-                                          ),
-                                        );
-                                      }
-                                    },
-                              borderRadius: BorderRadius.circular(
-                                KazuPalette.radiusControl,
-                              ),
-                              child: Container(
-                                width: 52,
-                                height: 48,
-                                decoration: BoxDecoration(
-                                  color: p.brandAccent,
-                                  borderRadius: BorderRadius.circular(
-                                    KazuPalette.radiusControl,
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                IconButton(
+                                  onPressed: () => Navigator.maybePop(context),
+                                  icon: Icon(
+                                    Icons.arrow_back_rounded,
+                                    color: p.textPrimary,
                                   ),
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 40,
+                                    minHeight: 40,
+                                  ),
+                                  tooltip: 'Back',
                                 ),
-                                child: Icon(
-                                  isAlbumPlaying
-                                      ? Icons.pause_rounded
-                                      : Icons.play_arrow_rounded,
-                                  color: p.onAccent,
-                                  size: 28,
+                                IconButton(
+                                  onPressed: _catalogAction != null
+                                      ? null
+                                      : () => _showAlbumMenu(
+                                          context,
+                                          controller,
+                                          liveAlbum ?? widget.album,
+                                          effectiveArt,
+                                          customCanvas,
+                                          tracks.firstOrNull?.title,
+                                        ),
+                                  icon: Icon(
+                                    Icons.more_horiz_rounded,
+                                    color: p.textPrimary,
+                                  ),
+                                  tooltip: 'Album options',
                                 ),
+                              ],
+                            ),
+                            if (_catalogAction case final String action)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: LoadingStatus(label: action),
+                              ),
+                            const SizedBox(height: 8),
+                            Center(
+                              child: LayoutBuilder(
+                                builder: (context, constraints) {
+                                  final screenH = MediaQuery.sizeOf(context)
+                                      .height;
+                                  final maxByWidth =
+                                      constraints.maxWidth * 0.74;
+                                  final maxByHeight = screenH * 0.44;
+                                  final raw = maxByWidth < maxByHeight
+                                      ? maxByWidth
+                                      : maxByHeight;
+                                  final artSize = raw.clamp(170.0, 300.0);
+                                  const artRadius = KazuPalette.radiusControl;
+                                  if (customCanvas != null &&
+                                      controller.animatedCanvasEnabled) {
+                                    return AnimatedAlbumCanvas(
+                                      tall: false,
+                                      artworkPath: effectiveArt,
+                                      customCanvasPath: customCanvas,
+                                      fallbackCanvasUrl: customCanvasFallback,
+                                      isPlaying: true,
+                                      size: artSize,
+                                      radius: artRadius,
+                                      releaseWhenCovered: true,
+                                    );
+                                  }
+                                  return ArtworkBox(
+                                    artworkPath: effectiveArt,
+                                    size: artSize,
+                                    radius: artRadius,
+                                    iconSize: 54,
+                                  );
+                                },
                               ),
                             ),
+                            const SizedBox(height: 20),
+                            albumHeaderDetails,
                           ],
                         ),
-                      ],
+                      ),
                     ),
-                  ),
-                ),
-              ),
-                    ],
                   );
                 },
               ),
@@ -766,152 +802,152 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                   final selected = _selectedIds.contains(track.id);
                   final highlighted = _isSelecting ? selected : active;
                   final displayNumber = track.trackNumber ?? (idx + 1);
-                  return SwipeTrackAction(
-                    swipeKey: ValueKey('album_track_${track.id}_$idx'),
-                    track: track,
+                  return SwipeToQueueTile(
                     enabled: !_isSelecting,
+                    onQueue: () =>
+                        queueTrackWithToast(context, controller, track),
                     child: InkWell(
-                    onTap: () {
-                      if (_isSelecting) {
-                        _toggleSelection(track.id);
-                      } else {
-                        controller.playTracks(
-                          tracks,
-                          initialIndex: idx,
-                          source: PlaybackSource(
-                            label:
-                                'PLAYING FROM ${effectiveGroup.releaseType.toUpperCase()}',
-                            title: _albumName,
-                            contextKey: albumContextKey,
-                          ),
-                        );
-                      }
-                    },
-                    onLongPress: () {
-                      HapticFeedback.selectionClick();
-                      _toggleSelection(track.id);
-                    },
-                    borderRadius: BorderRadius.circular(
-                      KazuPalette.radiusCompact,
-                    ),
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 56),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 7,
-                      ),
-                      decoration: highlighted
-                          ? BoxDecoration(
-                              color: p.subtle.withValues(
-                                alpha: selected ? 0.85 : 0.65,
-                              ),
-                              borderRadius: BorderRadius.circular(
-                                KazuPalette.radiusCompact,
-                              ),
-                            )
-                          : null,
-                      child: Row(
-                        children: [
-                          if (_isSelecting) ...[
-                            Padding(
-                              padding: const EdgeInsets.only(right: 10),
-                              child: Icon(
-                                selected
-                                    ? Icons.check_circle_rounded
-                                    : Icons.radio_button_unchecked_rounded,
-                                size: 22,
-                                color: selected ? p.brandAccent : p.iconIdle,
-                              ),
+                      onTap: () {
+                        if (_isSelecting) {
+                          _toggleSelection(track.id);
+                        } else {
+                          controller.playTracks(
+                            tracks,
+                            initialIndex: idx,
+                            source: PlaybackSource(
+                              label:
+                                  'PLAYING FROM ${effectiveGroup.releaseType.toUpperCase()}',
+                              title: _albumName,
+                              contextKey: albumContextKey,
                             ),
-                          ] else if (active) ...[
-                            Container(
-                              width: 2.5,
-                              height: 30,
-                              decoration: BoxDecoration(
-                                color: p.brandAccent,
-                                borderRadius: BorderRadius.circular(2),
+                          );
+                        }
+                      },
+                      onLongPress: () {
+                        HapticFeedback.selectionClick();
+                        _toggleSelection(track.id);
+                      },
+                      borderRadius: BorderRadius.circular(
+                        KazuPalette.radiusCompact,
+                      ),
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 56),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 7,
+                        ),
+                        decoration: highlighted
+                            ? BoxDecoration(
+                                color: p.subtle.withValues(
+                                  alpha: selected ? 0.85 : 0.65,
+                                ),
+                                borderRadius: BorderRadius.circular(
+                                  KazuPalette.radiusCompact,
+                                ),
+                              )
+                            : null,
+                        child: Row(
+                          children: [
+                            if (_isSelecting) ...[
+                              Padding(
+                                padding: const EdgeInsets.only(right: 10),
+                                child: Icon(
+                                  selected
+                                      ? Icons.check_circle_rounded
+                                      : Icons.radio_button_unchecked_rounded,
+                                  size: 22,
+                                  color: selected ? p.brandAccent : p.iconIdle,
+                                ),
+                              ),
+                            ] else if (active) ...[
+                              Container(
+                                width: 2.5,
+                                height: 30,
+                                decoration: BoxDecoration(
+                                  color: p.brandAccent,
+                                  borderRadius: BorderRadius.circular(2),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            SizedBox(
+                              width: 28,
+                              child: Text(
+                                '$displayNumber',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: active
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: active ? p.textPrimary : p.textMuted,
+                                ),
                               ),
                             ),
                             const SizedBox(width: 8),
-                          ],
-                          SizedBox(
-                            width: 28,
-                            child: Text(
-                              '$displayNumber',
-                              textAlign: TextAlign.center,
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    track.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: active
+                                          ? FontWeight.w700
+                                          : FontWeight.w600,
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    track.displayArtists,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: p.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              active && controller.isPlaying
+                                  ? 'Playing'
+                                  : track.formattedDuration,
                               style: TextStyle(
-                                fontSize: 13,
+                                fontSize: 12,
                                 fontWeight: active
-                                    ? FontWeight.w700
+                                    ? FontWeight.w600
                                     : FontWeight.w500,
                                 color: active ? p.textPrimary : p.textMuted,
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(
-                                  track.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: active
-                                        ? FontWeight.w700
-                                        : FontWeight.w600,
-                                    color: p.textPrimary,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  track.displayArtists,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: p.textMuted,
-                                  ),
-                                ),
-                              ],
+                            IconButton(
+                              onPressed: () =>
+                                  showTrackActionsSheet(context, track),
+                              icon: Icon(
+                                Icons.more_vert_rounded,
+                                size: 18,
+                                color: p.iconIdle,
+                              ),
+                              constraints: const BoxConstraints(
+                                minWidth: 36,
+                                minHeight: 36,
+                              ),
+                              padding: EdgeInsets.zero,
+                              tooltip: 'Track options',
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            active && controller.isPlaying
-                                ? 'Playing'
-                                : track.formattedDuration,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: active
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                              color: active ? p.textPrimary : p.textMuted,
-                            ),
-                          ),
-                          IconButton(
-                            onPressed: () =>
-                                showTrackActionsSheet(context, track),
-                            icon: Icon(
-                              Icons.more_vert_rounded,
-                              size: 18,
-                              color: p.iconIdle,
-                            ),
-                            constraints: const BoxConstraints(
-                              minWidth: 36,
-                              minHeight: 36,
-                            ),
-                            padding: EdgeInsets.zero,
-                            tooltip: 'Track options',
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                );
+                  );
                 },
               ),
             ),

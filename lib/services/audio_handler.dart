@@ -25,8 +25,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     } else if (Platform.isAndroid) {
       _androidEqualizer = AndroidEqualizer();
       _player = AudioPlayer(
-        handleInterruptions: false,
         handleAudioSessionActivation: false,
+        handleInterruptions: false,
         audioPipeline: AudioPipeline(
           androidAudioEffects: [_androidEqualizer!],
         ),
@@ -34,8 +34,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     } else {
       _androidEqualizer = null;
       _player = AudioPlayer(
-        handleInterruptions: false,
         handleAudioSessionActivation: false,
+        handleInterruptions: false,
       );
     }
     _bindPlayerStreams();
@@ -75,6 +75,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   int _playStartAttempt = 0;
   int? _stoppedIndex;
   Duration? _stoppedPosition;
+  int _queuedUpNextCount = 0;
+  int? _lastObservedIndex;
   List<double> _eqGains = [0.0, 0.0, 0.0, 0.0, 0.0];
   Future<void> Function()? onBeforeTaskRemoved;
 
@@ -128,6 +130,16 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
     _player.currentIndexStream.listen((index) {
       if (_suppressIndexEvents) return;
+      if (_lastObservedIndex != null &&
+          index != null &&
+          index > _lastObservedIndex!) {
+        final delta = index - _lastObservedIndex!;
+        _queuedUpNextCount = (_queuedUpNextCount - delta).clamp(
+          0,
+          _tracks.length,
+        );
+      }
+      _lastObservedIndex = index;
       if (index != null && index >= 0 && index < queue.value.length) {
         mediaItem.add(queue.value[index]);
       }
@@ -205,54 +217,116 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   Future<AudioSession> _configureAudioSession() async {
     final session = await AudioSession.instance;
-    // Set androidWillPauseWhenDucked: true so Android disables automatic
-    // OS-level volume ducking and instead delivers AudioInterruptionType.duck
-    // to our listener below, where we intentionally ignore ducking so music
-    // volume never drops on its own during notifications or other app sounds.
+    // Keep androidWillPauseWhenDucked false on the shared session config so
+    // audio_session never translates notification duck events into pauses;
+    // on Android we request focus directly via AndroidAudioManager below with
+    // willPauseWhenDucked: true so AudioFlinger never lowers our volume either.
     await session.configure(
-      const AudioSessionConfiguration(
-        avAudioSessionCategory: AVAudioSessionCategory.playback,
-        avAudioSessionCategoryOptions: AVAudioSessionCategoryOptions.none,
-        avAudioSessionMode: AVAudioSessionMode.defaultMode,
-        avAudioSessionRouteSharingPolicy:
-            AVAudioSessionRouteSharingPolicy.defaultPolicy,
-        avAudioSessionSetActiveOptions: AVAudioSessionSetActiveOptions.none,
-        androidAudioAttributes: AndroidAudioAttributes(
-          contentType: AndroidAudioContentType.music,
-          flags: AndroidAudioFlags.none,
-          usage: AndroidAudioUsage.media,
-        ),
-        androidAudioFocusGainType: AndroidAudioFocusGainType.gain,
-        androidWillPauseWhenDucked: true,
+      const AudioSessionConfiguration.music().copyWith(
+        androidWillPauseWhenDucked: false,
       ),
     );
     _audioSession = session;
     _noisySubscription ??= session.becomingNoisyEventStream.listen((_) {
       unawaited(pause());
     });
-    _interruptionSubscription ??= session.interruptionEventStream.listen(
-      _handleAudioInterruption,
-    );
+    if (!Platform.isAndroid) {
+      _interruptionSubscription ??= session.interruptionEventStream.listen(
+        _handleAudioInterruption,
+      );
+    }
     return session;
   }
 
+  /// Handles raw Android audio focus changes directly so notification duck
+  /// events ([AndroidAudioFocus.lossTransientCanDuck]) neither pause playback
+  /// nor lower volume.
+  void handleAndroidAudioFocus(AndroidAudioFocus focus) {
+    switch (focus) {
+      case AndroidAudioFocus.lossTransientCanDuck:
+        // Never pause and never duck volume when a notification arrives.
+        if (_player.volume < 1.0 && !_suppressIndexEvents) {
+          unawaited(_player.setVolume(1.0).catchError((_) {}));
+        }
+        break;
+      case AndroidAudioFocus.lossTransient:
+        if (_player.playing || _desiredPlaying) {
+          _pausedByInterruption = true;
+          unawaited(pause().catchError((_) {}));
+        }
+        break;
+      case AndroidAudioFocus.loss:
+        _pausedByInterruption = false;
+        if (_player.playing || _desiredPlaying) {
+          unawaited(pause().catchError((_) {}));
+        }
+        break;
+      case AndroidAudioFocus.gain:
+        if (_player.volume < 1.0 && !_suppressIndexEvents) {
+          unawaited(_player.setVolume(1.0).catchError((_) {}));
+        }
+        if (_pausedByInterruption) {
+          _pausedByInterruption = false;
+          unawaited(play().catchError((_) {}));
+        }
+        break;
+    }
+  }
+
   void _handleAudioInterruption(AudioInterruptionEvent event) {
-    if (event.type == AudioInterruptionType.duck) {
-      // Never duck/lower playback volume on transient notifications or other
-      // apps' short sounds.
-      return;
-    }
     if (event.begin) {
-      final wasPlaying = _desiredPlaying || _player.playing;
-      if (!wasPlaying) return;
-      final shouldResume = event.type == AudioInterruptionType.pause;
-      unawaited(pause());
-      _pausedByInterruption = shouldResume;
-    } else if (event.type == AudioInterruptionType.pause &&
-        _pausedByInterruption) {
-      _pausedByInterruption = false;
-      unawaited(play());
+      switch (event.type) {
+        case AudioInterruptionType.duck:
+          // Never lower KMusic's volume when another app ducks.
+          if (_player.volume < 1.0 && !_suppressIndexEvents) {
+            unawaited(_player.setVolume(1.0).catchError((_) {}));
+          }
+          break;
+        case AudioInterruptionType.pause:
+          if (_player.playing || _desiredPlaying) {
+            _pausedByInterruption = true;
+            unawaited(pause().catchError((_) {}));
+          }
+          break;
+        case AudioInterruptionType.unknown:
+          _pausedByInterruption = false;
+          if (_player.playing || _desiredPlaying) {
+            unawaited(pause().catchError((_) {}));
+          }
+          break;
+      }
+    } else {
+      switch (event.type) {
+        case AudioInterruptionType.duck:
+          if (_player.volume < 1.0 && !_suppressIndexEvents) {
+            unawaited(_player.setVolume(1.0).catchError((_) {}));
+          }
+          break;
+        case AudioInterruptionType.pause:
+          if (_pausedByInterruption) {
+            _pausedByInterruption = false;
+            unawaited(play().catchError((_) {}));
+          }
+          break;
+        case AudioInterruptionType.unknown:
+          _pausedByInterruption = false;
+          break;
+      }
     }
+  }
+
+  /// Re-asserts full 1.0 player volume and re-acquires audio focus when the
+  /// user returns to KMusic so sound is never left lowered by another app.
+  Future<void> restoreFullVolumeAndFocus() async {
+    if (_suppressIndexEvents) return;
+    try {
+      if (_player.volume < 1.0) {
+        await _setStartupVolume(1.0);
+      }
+      if (_player.playing || _desiredPlaying) {
+        await _tryActivateAudioSession();
+      }
+    } catch (_) {}
   }
 
   Future<bool> _tryActivateAudioSession() async {
@@ -260,6 +334,24 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       final existing = _audioSession;
       final session = existing ?? await (_sessionSetup ??= _configureAudioSession())
           .timeout(const Duration(seconds: 2));
+      if (Platform.isAndroid) {
+        return await AndroidAudioManager()
+            .requestAudioFocus(
+              AndroidAudioFocusRequest(
+                gainType: AndroidAudioFocusGainType.gain,
+                audioAttributes: const AndroidAudioAttributes(
+                  contentType: AndroidAudioContentType.music,
+                  usage: AndroidAudioUsage.media,
+                ),
+                // Prevent Android AudioFlinger from auto-ducking volume while
+                // our own callback ignores notification duck events so songs
+                // never pause or quiet down on notifications.
+                willPauseWhenDucked: true,
+                onAudioFocusChanged: handleAndroidAudioFocus,
+              ),
+            )
+            .timeout(const Duration(seconds: 2));
+      }
       return await session.setActive(true).timeout(const Duration(seconds: 2));
     } catch (_) {
       return false;
@@ -638,6 +730,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final guardToken = ++_indexGuardToken;
     _suppressIndexEvents = true;
     _pendingIndex = clampedIndex;
+    _queuedUpNextCount = 0;
+    _lastObservedIndex = clampedIndex;
     _tracks = List<AudioTrack>.from(tracks);
     final loadToken = _switchToken + 1;
     final items = _tracks.map(_toMediaItem).toList();
@@ -718,16 +812,11 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         nextTracks.add(t);
       }
     }
-    if (_unshuffledTracks.isNotEmpty) {
-      _unshuffledTracks = _unshuffledTracks
-          .map((t) => updatedById[t.id] ?? t)
-          .toList();
-    }
     if (!changed) return;
     _tracks = nextTracks;
     final items = _tracks.map(_toMediaItem).toList();
     queue.add(items);
-    final idx = _pendingIndex ?? _stoppedIndex ?? _player.currentIndex;
+    final idx = _player.currentIndex;
     if (idx != null && idx >= 0 && idx < items.length) {
       mediaItem.add(items[idx]);
     }
@@ -738,9 +827,21 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       await playTrackList([track]);
       return;
     }
-    _tracks = [..._tracks, track];
+    final currentIdx =
+        (_pendingIndex ?? _stoppedIndex ?? _player.currentIndex ?? 0).clamp(
+          0,
+          _tracks.length - 1,
+        );
+    final insertIdx = (currentIdx + 1 + _queuedUpNextCount).clamp(
+      0,
+      _tracks.length,
+    );
+    _tracks = List<AudioTrack>.from(_tracks)..insert(insertIdx, track);
+    _queuedUpNextCount = (_queuedUpNextCount + 1).clamp(0, _tracks.length);
     queue.add(_tracks.map(_toMediaItem).toList());
-    await _player.addAudioSource(_toAudioSource(track));
+    if (hasLoadedAudio) {
+      await _player.insertAudioSource(insertIdx, _toAudioSource(track));
+    }
   }
 
   Future<void> insertNextInQueue(AudioTrack track) async {
@@ -748,11 +849,18 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       await playTrackList([track]);
       return;
     }
-    final currentIdx = _player.currentIndex ?? 0;
+    final currentIdx =
+        (_pendingIndex ?? _stoppedIndex ?? _player.currentIndex ?? 0).clamp(
+          0,
+          _tracks.length - 1,
+        );
     final insertIdx = (currentIdx + 1).clamp(0, _tracks.length);
     _tracks = List<AudioTrack>.from(_tracks)..insert(insertIdx, track);
+    _queuedUpNextCount = (_queuedUpNextCount + 1).clamp(0, _tracks.length);
     queue.add(_tracks.map(_toMediaItem).toList());
-    await _player.insertAudioSource(insertIdx, _toAudioSource(track));
+    if (hasLoadedAudio) {
+      await _player.insertAudioSource(insertIdx, _toAudioSource(track));
+    }
   }
 
   Future<void> reorderQueue(int oldIndex, int newIndex) async {
@@ -776,11 +884,19 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   @override
   Future<void> removeQueueItemAt(int index) async {
     if (index < 0 || index >= _tracks.length) return;
+    final currentIdx =
+        _pendingIndex ?? _stoppedIndex ?? _player.currentIndex ?? 0;
+    if (index > currentIdx && index <= currentIdx + _queuedUpNextCount) {
+      _queuedUpNextCount = (_queuedUpNextCount - 1).clamp(0, _tracks.length);
+    }
     final updated = List<AudioTrack>.from(_tracks)..removeAt(index);
     _tracks = updated;
     queue.add(_tracks.map(_toMediaItem).toList());
-    await _player.removeAudioSourceAt(index);
+    if (hasLoadedAudio) {
+      await _player.removeAudioSourceAt(index);
+    }
     if (_tracks.isEmpty) {
+      _queuedUpNextCount = 0;
       mediaItem.add(null);
       await stop();
     }
@@ -799,10 +915,10 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   @override
   Future<void> play() async {
+    _pausedByInterruption = false;
     final taskRemoval = _taskRemoval;
     if (taskRemoval != null) await taskRemoval;
     if (_tracks.isEmpty) return;
-    _pausedByInterruption = false;
     _desiredPlaying = true;
     // Source loading applies the latest play/pause intent when it finishes.
     if (_suppressIndexEvents) return;
@@ -844,13 +960,13 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void> pause() {
     _playStartWatch?.cancel();
     _playStartAttempt++;
-    _pausedByInterruption = false;
     _desiredPlaying = false;
     return _player.pause().timeout(_startupCommandTimeout);
   }
 
   @override
   Future<void> stop() async {
+    _pausedByInterruption = false;
     _playStartWatch?.cancel();
     _playStartAttempt++;
     if (_tracks.isNotEmpty) {

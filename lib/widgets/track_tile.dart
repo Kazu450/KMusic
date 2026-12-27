@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/audio_track.dart';
 import '../theme/app_tokens.dart';
 import 'artwork_box.dart';
-import 'swipe_track_action.dart';
+import 'swipe_to_queue_tile.dart';
 
 /// Compact Spotify-inspired track row with monochrome typography, unboxed
 /// audio metadata, and an emerald left indicator bar when active.
@@ -14,24 +14,22 @@ class TrackTile extends StatelessWidget {
     required this.onTap,
     this.onLongPress,
     this.onMoreTap,
+    this.onSwipeQueue,
     this.isActive = false,
     this.isPlaying = false,
     this.selectionMode = false,
     this.isSelected = false,
-    this.enableSwipeActions = true,
-    this.swipeKey,
   });
 
   final AudioTrack track;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final VoidCallback? onMoreTap;
+  final VoidCallback? onSwipeQueue;
   final bool isActive;
   final bool isPlaying;
   final bool selectionMode;
   final bool isSelected;
-  final bool enableSwipeActions;
-  final Key? swipeKey;
 
   @override
   Widget build(BuildContext context) {
@@ -139,13 +137,11 @@ class TrackTile extends StatelessWidget {
       ),
     );
 
-    if (!enableSwipeActions || selectionMode) {
-      return tile;
-    }
-
-    return SwipeTrackAction(
-      swipeKey: swipeKey ?? ValueKey('track_tile_${track.id}'),
-      track: track,
+    final onSwipeQueue = this.onSwipeQueue;
+    if (onSwipeQueue == null) return tile;
+    return SwipeToQueueTile(
+      enabled: !selectionMode,
+      onQueue: onSwipeQueue,
       child: tile,
     );
   }

@@ -11,6 +11,7 @@ import '../theme/app_tokens.dart';
 import 'empty_state_view.dart';
 import 'error_state_card.dart';
 import 'loading_status.dart';
+import 'skeleton_list.dart';
 
 enum LyricsLoadState { loading, empty, error, data }
 
@@ -432,24 +433,63 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
   }
 
   Widget _buildSkeleton(KazuPalette p) {
-    return ListView.separated(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 24),
-      itemCount: 8,
-      separatorBuilder: (_, _) => const SizedBox(height: 18),
-      itemBuilder: (_, idx) {
-        final width = idx.isEven ? 240.0 : 185.0;
-        return Align(
-          alignment: idx.isEven ? Alignment.centerLeft : Alignment.centerRight,
-          child: Container(
-            height: 20,
-            width: width,
-            decoration: BoxDecoration(
-              color: p.subtle.withValues(alpha: 0.7),
-              borderRadius: BorderRadius.circular(6),
-            ),
-          ),
-        );
-      },
+    const lineFractions = <double?>[
+      0.74,
+      0.56,
+      0.84,
+      0.42,
+      null,
+      0.68,
+      0.80,
+      0.50,
+      0.64,
+      null,
+      0.72,
+      0.46,
+    ];
+    final tone = p.isDark
+        ? Colors.white.withValues(alpha: 0.14)
+        : p.subtle.withValues(alpha: 0.85);
+
+    return ExcludeSemantics(
+      child: ShimmerSweep(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final maxW = (constraints.maxWidth - 24).clamp(120.0, 560.0);
+            return ListView.separated(
+              physics: const NeverScrollableScrollPhysics(),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 28),
+              itemCount: lineFractions.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 18),
+              itemBuilder: (_, idx) {
+                final frac = lineFractions[idx];
+                if (frac == null) {
+                  return const SizedBox(height: 14);
+                }
+                return Align(
+                  alignment: Alignment.centerLeft,
+                  child: SizedBox(
+                    height: 15,
+                    width: maxW * frac,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [
+                            tone,
+                            tone,
+                            tone.withValues(alpha: 0.35),
+                          ],
+                          stops: const [0.0, 0.84, 1.0],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            );
+          },
+        ),
+      ),
     );
   }
 

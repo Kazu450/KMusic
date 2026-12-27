@@ -15,7 +15,8 @@ import '../widgets/edit_metadata_sheet.dart';
 import '../widgets/loading_status.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/multi_select_bar.dart';
-import '../widgets/swipe_track_action.dart';
+import '../widgets/playback_buttons.dart';
+import '../widgets/swipe_to_queue_tile.dart';
 import '../widgets/track_actions_sheet.dart';
 import 'album_detail_screen.dart';
 
@@ -193,8 +194,9 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
             );
           }
         } catch (_) {
-          if (context.mounted)
+          if (context.mounted) {
             showCleanToast(context, 'Could not fetch the artist portrait');
+          }
         } finally {
           if (mounted) setState(() => _fetchingArtistPhoto = false);
         }
@@ -500,40 +502,17 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                       const SizedBox(height: 8),
                     Row(
                       children: [
-                        OutlinedButton.icon(
+                        ShuffleButton(
+                          active: isArtistShuffled,
                           onPressed: () =>
                               controller.toggleContextShuffle(artistContextKey),
-                          style: isArtistShuffled
-                              ? OutlinedButton.styleFrom(
-                                  backgroundColor: p.brandAccent.withValues(
-                                    alpha: 0.14,
-                                  ),
-                                  foregroundColor: p.brandAccent,
-                                  side: BorderSide(color: p.brandAccent),
-                                )
-                              : null,
-                          icon: const Icon(Icons.shuffle_rounded, size: 18),
-                          label: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Text('Shuffle'),
-                              if (isArtistShuffled) ...[
-                                const SizedBox(width: 6),
-                                Container(
-                                  width: 5,
-                                  height: 5,
-                                  decoration: BoxDecoration(
-                                    color: p.brandAccent,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
                         ),
                         const Spacer(),
-                        InkWell(
-                          onTap: tracks.isEmpty
+                        CircularPlayPauseButton(
+                          isPlaying: isArtistPlaying,
+                          size: 52,
+                          iconSize: 28,
+                          onPressed: tracks.isEmpty
                               ? null
                               : () {
                                   if (isArtistPlaying) {
@@ -550,26 +529,6 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                                     );
                                   }
                                 },
-                          borderRadius: BorderRadius.circular(
-                            KazuPalette.radiusControl,
-                          ),
-                          child: Container(
-                            width: 52,
-                            height: 48,
-                            decoration: BoxDecoration(
-                              color: p.brandAccent,
-                              borderRadius: BorderRadius.circular(
-                                KazuPalette.radiusControl,
-                              ),
-                            ),
-                            child: Icon(
-                              isArtistPlaying
-                                  ? Icons.pause_rounded
-                                  : Icons.play_arrow_rounded,
-                              color: p.onAccent,
-                              size: 28,
-                            ),
-                          ),
                         ),
                       ],
                     ),
@@ -638,22 +597,24 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                   final active = track.id == currentTrackId;
                   final selected = _selectedIds.contains(track.id);
                   final highlighted = _isSelecting ? selected : active;
-                  return SwipeTrackAction(
-                    swipeKey: ValueKey('artist_track_${track.id}_$idx'),
-                    track: track,
+                  return SwipeToQueueTile(
                     enabled: !_isSelecting,
+                    onQueue: () => queueTrackWithToast(
+                      context,
+                      controller,
+                      track,
+                    ),
                     child: InkWell(
-                    onTap: () {
+                      onTap: () {
                       if (_isSelecting) {
                         _toggleSelection(track.id);
                       } else {
-                        controller.playTracks(
-                          tracks,
-                          initialIndex: idx,
+                        controller.playSmartRadio(
+                          track,
+                          pool: liveArtist.tracks,
                           source: PlaybackSource(
                             label: 'PLAYING FROM ARTIST',
                             title: liveArtist.name,
-                            contextKey: artistContextKey,
                           ),
                         );
                       }
@@ -788,8 +749,8 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                         ],
                       ),
                     ),
-                  ),
-                );
+                    ),
+                  );
                 },
               ),
             ),

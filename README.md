@@ -5,7 +5,9 @@ KMusic is an Android player for the music files you keep on your phone. Scan fol
 - Play FLAC, WAV, MP3, and more. Turn on audio specs to see the file format, sample rate, and bitrate when available.
 - Find synced lyrics and animated album artwork when available. You can also import or paste lyrics and choose your own artwork.
 - Use Rewind to see your listening time and top songs, artists, albums, and genres by month, year, or all time.
-- Edit track and album details and customize how Now Playing looks.
+- Switch between Standard and Immersive in Now Playing. Immersive blends tall animated artwork into the player when available.
+- Choose which folders to scan, arrange your library in a custom order, and swipe a song to add it to the queue.
+- Edit track and album details, set a release type, or let KMusic detect it. Find more releases by the same artist on the album page.
 
 ## Screenshots
 

@@ -6,8 +6,9 @@ import '../models/audio_track.dart';
 import '../screens/now_playing_screen.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
+import 'animated_artwork_canvas.dart';
 import 'artwork_box.dart';
-import 'loading_status.dart';
+import 'playback_buttons.dart';
 
 class MiniPlayer extends StatelessWidget {
   const MiniPlayer({
@@ -114,21 +115,15 @@ class MiniPlayer extends StatelessWidget {
                           ),
                           tooltip: 'Favorite',
                         ),
-                      IconButton(
+                      const SizedBox(width: 2),
+                      CircularPlayPauseButton(
+                        isPlaying: isPlaying,
+                        isLoading: isLoading,
                         onPressed: onPlayPause,
-                        icon: isLoading
-                            ? BusyIndicator(label: 'Loading audio', color: p.textPrimary)
-                            : Icon(
-                                isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                                color: p.textPrimary,
-                                size: 24,
-                              ),
-                        constraints: const BoxConstraints(
-                          minWidth: 42,
-                          minHeight: 42,
-                        ),
-                        tooltip: isLoading ? 'Loading audio' : (isPlaying ? 'Pause' : 'Play'),
+                        size: 36,
+                        iconSize: 21,
                       ),
+                      const SizedBox(width: 2),
                       IconButton(
                         onPressed: onNext,
                         icon: Icon(
@@ -199,10 +194,14 @@ class DockedMiniPlayer extends StatelessWidget {
             durationListenable: controller.durationNotifier,
             isFavorite: controller.isFavorite(currentTrack.id),
             onToggleFavorite: () => controller.toggleFavorite(currentTrack.id),
-            onTap: () => Navigator.push(
-              context,
-              NowPlayingScreen.route(),
-            ),
+            onTap: () {
+              if (controller.animatedCanvasEnabled) {
+                AnimatedCanvasCache.prewarmLocal(
+                  controller.currentPreferredCanvasPath,
+                );
+              }
+              Navigator.push(context, NowPlayingScreen.route());
+            },
             onPlayPause: controller.togglePlayPause,
             onNext: controller.skipNext,
           ),

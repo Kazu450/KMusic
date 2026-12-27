@@ -10,8 +10,6 @@ void showCleanToast(BuildContext context, String message) {
       SnackBar(
         content: Text(
           message,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             color: p.toastText,
             fontSize: 13,

@@ -4,6 +4,7 @@ const specialReleaseTypes = <String, String>{
   'compilation': 'Compilation',
   'soundtrack': 'Soundtrack',
   'dj-mix': 'DJ Mix',
+  'mixtape/street': 'Mixtape',
   'demo': 'Demo',
   'interview': 'Interview',
   'spokenword': 'Spoken Word',

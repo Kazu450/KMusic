@@ -347,6 +347,15 @@ Future<AlbumMetadataEditResult?> showEditAlbumMetadataSheet(
                                             parsedYear <= 2100)
                                         ? parsedYear
                                         : null;
+                                    if (rawYear.isNotEmpty &&
+                                        validYear == null) {
+                                      setSheetState(() {
+                                        saving = false;
+                                        saveError =
+                                            'Enter a 4-digit year between 1900 and 2100';
+                                      });
+                                      return;
+                                    }
                                     final yearChanged =
                                         validYear != currentReleaseYear ||
                                         (rawYear.isEmpty &&
@@ -1003,6 +1012,15 @@ Future<void> showEditTrackMetadataSheet(
                                             parsedYear <= 2100)
                                         ? parsedYear
                                         : null;
+                                    if (yearText.isNotEmpty &&
+                                        validYear == null) {
+                                      setSheetState(() {
+                                        saving = false;
+                                        inlineNotice =
+                                            'Enter a 4-digit year between 1900 and 2100';
+                                      });
+                                      return;
+                                    }
                                     final result = await controller
                                         .updateTrackMetadata(
                                           trackId: track.id,

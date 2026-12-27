@@ -33,7 +33,7 @@ void main() {
     for (final (primary, secondary, expected) in [
       ('Album', '"Live"', 'Live'),
       ('Album', '"Soundtrack"', 'Soundtrack'),
-      ('Album', '"Mixtape/Street"', 'Album'),
+      ('Album', '"Mixtape/Street"', 'Mixtape'),
       ('Broadcast', '', 'Broadcast'),
     ]) {
       final result = CatalogScanService.parseMusicBrainzReleaseGroupResponse(
@@ -435,12 +435,12 @@ void main() {
           }
           if (request.url.host == 'music.apple.com') {
             return http.Response(
-              '<html><head><meta property="og:image" content="https://is1-ssl.mzstatic.com/image/thumb/Features/123/400x400bb.jpg"></head></html>',
+              '<html><head><meta property="og:image" content="https://is1-ssl.mzstatic.com/image/thumb/Features/123/1200x630cw.png"></head></html>',
               200,
             );
           }
           if (request.url.host == 'is1-ssl.mzstatic.com') {
-            expect(request.url.path, contains('1000x1000cc.jpg'));
+            expect(request.url.path, contains('1000x1000bb.jpg'));
             return http.Response.bytes(fakeJpeg, 200);
           }
           return http.Response('{}', 404);
@@ -925,46 +925,185 @@ motion.mp4
       },
     );
 
-    test('selects 3:4 tall motion variant when preferTall is enabled and 1:1 when disabled',
-        () {
-      const html = '''
-        <script>
-          {"sq":"https://mvod.itunes.apple.com/test/1x1_square.m3u8",
-           "tall":"https://mvod.itunes.apple.com/test/3x4_tall.m3u8"}
-        </script>
-      ''';
-      final squareOrder = CatalogScanService.extractAppleMusicMotionPlaylistUrls(
-        html,
-        preferTall: false,
-      );
-      final tallOrder = CatalogScanService.extractAppleMusicMotionPlaylistUrls(
-        html,
-        preferTall: true,
-      );
-      expect(squareOrder.first, contains('1x1_square'));
-      expect(tallOrder.first, contains('3x4_tall'));
+    test(
+      'rejects wrong artist, wrong variant, wrong release type, and wrong year for animated artwork',
+      () {
+        // 1. Different artist with identical album title must be rejected.
+        final wrongArtistBody = jsonEncode({
+          'resultCount': 1,
+          'results': [
+            {
+              'collectionName': 'Midnight',
+              'artistName': 'Famous Artist B',
+              'trackCount': 12,
+              'releaseDate': '2022-10-21T07:00:00Z',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/midnight/999001',
+            },
+          ],
+        });
+        expect(
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            wrongArtistBody,
+            album: 'Midnight',
+            artist: 'Indie Artist A',
+            releaseType: 'Album',
+            releaseYear: 2022,
+          ),
+          isEmpty,
+        );
 
-      const master = '''
-#EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=1080x1080
-https://mvod.itunes.apple.com/test/square_1080.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=2800000,CODECS="avc1.64001f",RESOLUTION=1080x1440
-https://mvod.itunes.apple.com/test/tall_1080x1440.m3u8
-''';
-      final sqRanked = CatalogScanService.rankMotionVariantUrls(
-        master,
-        preferTall: false,
-      );
-      final tallRanked = CatalogScanService.rankMotionVariantUrls(
-        master,
-        preferTall: true,
-      );
-      expect(sqRanked.first, contains('square_1080'));
-      expect(tallRanked.first, contains('tall_1080x1440'));
-    });
+        // 2. Variant / re-recording / substring title mismatch must be rejected.
+        final variantsBody = jsonEncode({
+          'resultCount': 4,
+          'results': [
+            {
+              'collectionName': "Fearless (Taylor's Version)",
+              'artistName': 'Taylor Swift',
+              'trackCount': 26,
+              'releaseDate': '2021-04-09T07:00:00Z',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/fearless-taylors-version/1552791073',
+            },
+            {
+              'collectionName': 'Fearless (Live)',
+              'artistName': 'Taylor Swift',
+              'trackCount': 13,
+              'releaseDate': '2008-11-11T07:00:00Z',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/fearless-live/1552791074',
+            },
+            {
+              'collectionName': 'Fearless Remixes',
+              'artistName': 'Taylor Swift',
+              'trackCount': 13,
+              'releaseDate': '2008-11-11T07:00:00Z',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/fearless-remixes/1552791075',
+            },
+            {
+              'collectionName': 'Fearless Nights',
+              'artistName': 'Taylor Swift',
+              'trackCount': 13,
+              'releaseDate': '2008-11-11T07:00:00Z',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/fearless-nights/1552791076',
+            },
+          ],
+        });
+        expect(
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            variantsBody,
+            album: 'Fearless',
+            artist: 'Taylor Swift',
+            releaseType: 'Album',
+            releaseYear: 2008,
+            localTrackCount: 13,
+            expectedTrackTotal: 13,
+          ),
+          isEmpty,
+        );
+
+        // 3. Single must NOT inherit full Album's animated cover (and vice versa).
+        final singleVsAlbumBody = jsonEncode({
+          'resultCount': 2,
+          'results': [
+            {
+              'collectionName': 'Blinding Lights',
+              'artistName': 'The Weeknd',
+              'trackCount': 14,
+              'releaseDate': '2020-03-20T07:00:00Z',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/blinding-lights-lp/111001',
+            },
+            {
+              'collectionName': 'Blinding Lights - Single',
+              'artistName': 'The Weeknd',
+              'trackCount': 1,
+              'releaseDate': '2019-11-29T07:00:00Z',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/blinding-lights-single/111002',
+            },
+          ],
+        });
+        expect(
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            singleVsAlbumBody,
+            album: 'Blinding Lights',
+            artist: 'The Weeknd',
+            releaseType: 'Single',
+            localTrackCount: 1,
+            expectedTrackTotal: 1,
+          ),
+          ['https://music.apple.com/us/album/blinding-lights-single/111002'],
+        );
+        expect(
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            singleVsAlbumBody,
+            album: 'Blinding Lights',
+            artist: 'The Weeknd',
+            releaseType: 'Album',
+            localTrackCount: 12,
+            expectedTrackTotal: 14,
+          ),
+          ['https://music.apple.com/us/album/blinding-lights-lp/111001'],
+        );
+
+        // 4. Song fallback must NOT return a different album's collection URL.
+        final songFallbackBody = jsonEncode({
+          'resultCount': 1,
+          'results': [
+            {
+              'trackName': 'Blinding Lights',
+              'collectionName': 'After Hours',
+              'artistName': 'The Weeknd',
+              'trackCount': 14,
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/after-hours/1499385848',
+            },
+          ],
+        });
+        expect(
+          CatalogScanService.parseItunesSongResponse(
+            songFallbackBody,
+            trackTitle: 'Blinding Lights',
+            artist: 'The Weeknd',
+            album: 'Blinding Lights',
+            releaseType: 'Single',
+          ),
+          isNull,
+        );
+
+        // 5. Wrong release year rejected when no tracklist verification exists.
+        final wrongYearBody = jsonEncode({
+          'resultCount': 1,
+          'results': [
+            {
+              'collectionName': 'Echoes',
+              'artistName': 'Same Artist',
+              'trackCount': 10,
+              'releaseDate': '2024-05-01T07:00:00Z',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/echoes/555001',
+            },
+          ],
+        });
+        expect(
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            wrongYearBody,
+            album: 'Echoes',
+            artist: 'Same Artist',
+            releaseType: 'Album',
+            releaseYear: 2012,
+            allowReissueYearDrift: false,
+          ),
+          isEmpty,
+        );
+      },
+    );
 
     test(
-      'scans opaque UUID motionDetailTall 3:4 stream instead of square when tallArtwork is enabled',
+      'ignores related-shelf motion videos on structured Apple Music pages without primary animated art',
       () async {
         final setup = await makeStorage();
         addTearDown(() async {
@@ -973,11 +1112,509 @@ https://mvod.itunes.apple.com/test/tall_1080x1440.m3u8
           }
         });
 
-        await setup.storage.saveTallArtwork(true);
-        await setup.storage.saveAnimatedArtworkQuality(1080);
+        final structuredNoPrimaryMotionHtml =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1444221395',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': 'Kiss Land',
+                            'subtitleLinks': [
+                              {'title': 'The Weeknd'},
+                            ],
+                            'quaternaryTitle': 'R&B/Soul · 2013',
+                            'trackCount': 10,
+                            'videoArtwork': null,
+                            'tallVideoArtwork': null,
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'track-list - 1444221395',
+                        'itemKind': 'trackLockup',
+                        'items': [
+                          {'title': 'Professional'},
+                          {'title': 'The Town'},
+                          {'title': 'Adaptation'},
+                        ],
+                      },
+                      {
+                        'id': 'more-by-artist - more-by-artist',
+                        'itemKind': 'squareLockup',
+                        'items': [
+                          {
+                            'title': 'After Hours',
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/other/after_hours_square.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
 
-        final fakeMp4 = List<int>.filled(8192, 0x42);
-        String? requestedMp4Path;
+        expect(
+          CatalogScanService.extractAppleMusicMotionPlaylistUrls(
+            structuredNoPrimaryMotionHtml,
+          ),
+          isEmpty,
+        );
+
+        // Seed a stale v5 false-positive cache with local files on disk and
+        // confirm v6 re-scan deletes the stale files and clears the cache.
+        final dir = await setup.storage.canvasCacheDir;
+        final staleM3u8 = File('${dir.path}/am_stale_1080.m3u8');
+        final staleMp4 = File('${dir.path}/am_stale_1080.mp4');
+        await staleM3u8.writeAsString('#EXTM3U\nam_stale_1080.mp4\n');
+        await staleMp4.writeAsBytes(List<int>.filled(1024, 1));
+        await setup.storage.saveCatalogScanCache({
+          'albums': {
+            CatalogScanService.albumKey('Kiss Land', 'The Weeknd'):
+                AlbumScanResult(
+                  releaseType: 'Album',
+                  source: 'itunes',
+                  scannedAt: DateTime(2025, 1, 1),
+                  collectionViewUrl:
+                      'https://music.apple.com/us/album/wrong-deluxe/999999',
+                  animatedArtworkPath: staleM3u8.path,
+                  animatedArtworkStreamUrl:
+                      'https://mvod.itunes.apple.com/wrong/stream.m3u8',
+                  animatedArtworkChecked: true,
+                  animatedArtworkVersion: 5,
+                ).toJson(),
+          },
+          'artists': {},
+        });
+
+        final client = MockClient((request) async {
+          if (request.url.host == 'itunes.apple.com') {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'collectionName': 'Kiss Land',
+                    'artistName': 'The Weeknd',
+                    'trackCount': 10,
+                    'releaseDate': '2013-09-10T07:00:00Z',
+                    'collectionViewUrl':
+                        'https://music.apple.com/us/album/kiss-land/1444221395',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.path.contains('1444221395')) {
+            return http.Response(structuredNoPrimaryMotionHtml, 200);
+          }
+          fail('Should never fetch stale v5 URL: ${request.url}');
+        });
+
+        final service = CatalogScanService(setup.storage, client: client);
+        final res = await service.scanAppleMusicAnimatedArtwork(
+          album: 'Kiss Land',
+          artist: 'The Weeknd',
+          releaseType: 'Album',
+          releaseYear: 2013,
+          localTrackCount: 10,
+          trackTitles: const ['Professional', 'The Town', 'Adaptation'],
+        );
+        expect(res, isNull);
+        expect(staleM3u8.existsSync(), isFalse);
+        expect(staleMp4.existsSync(), isFalse);
+        final cached = service.getCachedAlbum('Kiss Land', 'The Weeknd')!;
+        expect(cached.animatedArtworkPath, isNull);
+        expect(cached.animatedArtworkStreamUrl, isNull);
+        expect(cached.collectionViewUrl, isNull);
+        expect(
+          cached.animatedArtworkVersion,
+          CatalogScanService.currentAnimatedArtworkVersion,
+        );
+      },
+    );
+
+    test(
+      'verifies structured Apple Music page tracklist and extracts only primary header motion art',
+      () async {
+        final setup = await makeStorage();
+        addTearDown(() async {
+          if (await setup.dir.exists()) {
+            await setup.dir.delete(recursive: true);
+          }
+        });
+
+        final structuredWithMotionHtml =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1499385848',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': 'After Hours',
+                            'subtitleLinks': [
+                              {'title': 'The Weeknd'},
+                            ],
+                            'quaternaryTitle': 'R&B/Soul · 2020',
+                            'trackCount': 14,
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/primary/after_hours_sq.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'track-list - 1499385848',
+                        'itemKind': 'trackLockup',
+                        'items': [
+                          {'title': 'Alone Again'},
+                          {'title': 'Heartless'},
+                          {'title': 'Blinding Lights'},
+                        ],
+                      },
+                      {
+                        'id': 'you-might-also-like - you-might-also-like',
+                        'itemKind': 'squareLockup',
+                        'items': [
+                          {
+                            'title': 'Dawn FM',
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/related/dawn_fm_sq.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        final parsed = CatalogScanService.parseAppleMusicAlbumPage(
+          structuredWithMotionHtml,
+        );
+        expect(parsed.isStructuredPage, isTrue);
+        expect(parsed.motionPlaylistUrls, [
+          'https://mvod.itunes.apple.com/primary/after_hours_sq.m3u8',
+        ]);
+
+        // Matching tracklist passes verification.
+        expect(
+          CatalogScanService.verifyAppleMusicAlbumPage(
+            parsed,
+            album: 'After Hours',
+            artist: 'The Weeknd',
+            releaseType: 'Album',
+            releaseYear: 2020,
+            localTrackCount: 14,
+            trackTitles: const ['Alone Again', 'Blinding Lights'],
+          ),
+          isTrue,
+        );
+
+        // Completely different tracklist fails verification even with same title/artist.
+        expect(
+          CatalogScanService.verifyAppleMusicAlbumPage(
+            parsed,
+            album: 'After Hours',
+            artist: 'The Weeknd',
+            releaseType: 'Album',
+            releaseYear: 2020,
+            localTrackCount: 14,
+            trackTitles: const ['Completely Different Track', 'Another Unrelated Track'],
+          ),
+          isFalse,
+        );
+
+        // findCachedAlbumForMotion does not cross-match substring artist names ("Jo" vs "Joji").
+        await setup.storage.saveCatalogScanCache({
+          'albums': {
+            CatalogScanService.albumKey('Nectar', 'Joji'): AlbumScanResult(
+              releaseType: 'Album',
+              source: 'itunes',
+              scannedAt: DateTime(2026, 1, 1),
+              animatedArtworkStreamUrl:
+                  'https://mvod.itunes.apple.com/joji/nectar.m3u8',
+              animatedArtworkChecked: true,
+              animatedArtworkVersion:
+                  CatalogScanService.currentAnimatedArtworkVersion,
+            ).toJson(),
+          },
+          'artists': {},
+        });
+        final service = CatalogScanService(setup.storage);
+        await service.loadCache();
+        expect(service.findCachedAlbumForMotion('Nectar', 'Jo'), isNull);
+        expect(
+          service.findCachedAlbumForMotion('Nectar', 'Joji')?.animatedArtworkStreamUrl,
+          'https://mvod.itunes.apple.com/joji/nectar.m3u8',
+        );
+      },
+    );
+
+    test(
+      'decodes UTF-8 Apple Music HTML without charset header (e.g. Man’s Best Friend curly apostrophe)',
+      () async {
+        final setup = await makeStorage();
+        addTearDown(() async {
+          if (await setup.dir.exists()) {
+            await setup.dir.delete(recursive: true);
+          }
+        });
+
+        final fakeMp4 = List<int>.filled(8192, 0x44);
+        final utf8Html =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1819861154',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': 'Man\u2019s Best Friend',
+                            'subtitleLinks': [
+                              {'title': 'Sabrina Carpenter'},
+                            ],
+                            'quaternaryTitle': 'Pop \u00b7 2025',
+                            'trackCount': 12,
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/mbf/sq.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'track-list - 1819861154',
+                        'itemKind': 'trackLockup',
+                        'items': [
+                          {'title': 'Manchild'},
+                          {'title': 'Tears'},
+                          {'title': 'My Man on Willpower'},
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        final client = MockClient((request) async {
+          if (request.url.host == 'itunes.apple.com') {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({
+                  'resultCount': 1,
+                  'results': [
+                    {
+                      'collectionName': 'Man\u2019s Best Friend',
+                      'artistName': 'Sabrina Carpenter',
+                      'trackCount': 12,
+                      'releaseDate': '2025-08-29T07:00:00Z',
+                      'collectionExplicitness': 'explicit',
+                      'collectionViewUrl':
+                          'https://music.apple.com/us/album/mans-best-friend/1819861154',
+                    },
+                  ],
+                }),
+              ),
+              200,
+              headers: const {'content-type': 'text/javascript'},
+            );
+          }
+          if (request.url.host == 'music.apple.com') {
+            // Mirror Apple Music's real response header (text/html without charset).
+            return http.Response.bytes(
+              utf8.encode(utf8Html),
+              200,
+              headers: const {'content-type': 'text/html'},
+            );
+          }
+          if (request.url.path == '/mbf/sq.m3u8') {
+            return http.Response('''
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=768x768
+https://mvod.itunes.apple.com/mbf/768.m3u8
+''', 200);
+          }
+          if (request.url.path == '/mbf/768.m3u8') {
+            return http.Response('''
+#EXTM3U
+#EXT-X-MAP:URI="mbf.mp4",BYTERANGE="896@0"
+#EXT-X-BYTERANGE:4000@896
+mbf.mp4
+#EXT-X-ENDLIST
+''', 200);
+          }
+          if (request.url.path == '/mbf/mbf.mp4') {
+            return http.Response.bytes(fakeMp4, 200);
+          }
+          return http.Response('{}', 404);
+        });
+
+        final service = CatalogScanService(setup.storage, client: client);
+        final path = await service.scanAppleMusicAnimatedArtwork(
+          album: "Man's Best Friend",
+          artist: 'Sabrina Carpenter',
+          releaseType: 'Album',
+          releaseYear: 2025,
+          localTrackCount: 12,
+          trackTitles: const ['Manchild', 'Tears'],
+        );
+        expect(path, isNotNull);
+        expect(File(path!).existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'follows verified explicit twin in other-versions when Clean edition lacks motion art (e.g. UTOPIA)',
+      () async {
+        final setup = await makeStorage();
+        addTearDown(() async {
+          if (await setup.dir.exists()) {
+            await setup.dir.delete(recursive: true);
+          }
+        });
+
+        final fakeMp4 = List<int>.filled(8192, 0x66);
+        final cleanHtml =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1708274558',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': 'UTOPIA',
+                            'subtitleLinks': [
+                              {'title': 'Travis Scott'},
+                            ],
+                            'quaternaryTitle': 'Hip-Hop/Rap · 2023',
+                            'trackCount': 19,
+                            'videoArtwork': null,
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'track-list - 1708274558',
+                        'itemKind': 'trackLockup',
+                        'items': [
+                          {'title': 'HYAENA'},
+                          {'title': 'FE!N'},
+                        ],
+                      },
+                      {
+                        'id': 'other-versions - other-versions',
+                        'itemKind': 'squareLockup',
+                        'items': [
+                          {
+                            'titleLinks': [
+                              {'title': 'UTOPIA (Deluxe)'},
+                            ],
+                            'trackCount': 24,
+                            'showExplicitBadge': true,
+                            'contentDescriptor': {
+                              'url':
+                                  'https://music.apple.com/us/album/utopia-deluxe/9999999',
+                            },
+                          },
+                          {
+                            'titleLinks': [
+                              {'title': 'UTOPIA'},
+                            ],
+                            'trackCount': 19,
+                            'showExplicitBadge': true,
+                            'contentDescriptor': {
+                              'url':
+                                  'https://music.apple.com/us/album/utopia/1699712635',
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+        final explicitHtml =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1699712635',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': 'UTOPIA',
+                            'subtitleLinks': [
+                              {'title': 'Travis Scott'},
+                            ],
+                            'quaternaryTitle': 'Hip-Hop/Rap · 2023',
+                            'trackCount': 19,
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/utopia/sq.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'track-list - 1699712635',
+                        'itemKind': 'trackLockup',
+                        'items': [
+                          {'title': 'HYAENA'},
+                          {'title': 'FE!N'},
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
         final client = MockClient((request) async {
           if (request.url.host == 'itunes.apple.com' &&
               request.url.queryParameters['entity'] == 'album') {
@@ -986,58 +1623,48 @@ https://mvod.itunes.apple.com/test/tall_1080x1440.m3u8
                 'resultCount': 1,
                 'results': [
                   {
-                    'collectionName': 'Blonde',
-                    'artistName': 'Frank Ocean',
-                    'trackCount': 17,
-                    'primaryGenreName': 'R&B/Soul',
+                    'collectionName': 'UTOPIA',
+                    'artistName': 'Travis Scott',
+                    'trackCount': 19,
+                    'releaseDate': '2023-07-28T07:00:00Z',
+                    'collectionExplicitness': 'cleaned',
                     'collectionViewUrl':
-                        'https://music.apple.com/us/album/blonde/1146195596',
+                        'https://music.apple.com/us/album/utopia/1708274558?uo=4',
                   },
                 ],
               }),
               200,
             );
           }
-          if (request.url.host == 'music.apple.com') {
-            return http.Response(
-              '<html><script>{"motionDetailSquare":{"video":"https://mvod.itunes.apple.com/uuid/aaaa1111.m3u8"},"motionDetailTall":{"video":"https://mvod.itunes.apple.com/uuid/bbbb2222.m3u8"}}</script></html>',
-              200,
-            );
+          if (request.url.host == 'itunes.apple.com') {
+            return http.Response(jsonEncode({'resultCount': 0, 'results': []}), 200);
           }
-          if (request.url.path == '/uuid/aaaa1111.m3u8') {
+          if (request.url.path.contains('1708274558')) {
+            return http.Response.bytes(utf8.encode(cleanHtml), 200);
+          }
+          if (request.url.path.contains('1699712635')) {
+            return http.Response.bytes(utf8.encode(explicitHtml), 200);
+          }
+          if (request.url.path.contains('9999999')) {
+            fail('Must never follow Deluxe edition in other-versions');
+          }
+          if (request.url.path == '/utopia/sq.m3u8') {
             return http.Response('''
 #EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=1080x1080
-https://mvod.itunes.apple.com/uuid/sq_variant.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=768x768
+https://mvod.itunes.apple.com/utopia/768.m3u8
 ''', 200);
           }
-          if (request.url.path == '/uuid/bbbb2222.m3u8') {
+          if (request.url.path == '/utopia/768.m3u8') {
             return http.Response('''
 #EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2800000,CODECS="avc1.64001f",RESOLUTION=1080x1440
-https://mvod.itunes.apple.com/uuid/tall_variant.m3u8
-''', 200);
-          }
-          if (request.url.path == '/uuid/sq_variant.m3u8') {
-            return http.Response('''
-#EXTM3U
-#EXT-X-MAP:URI="sq_asset.mp4",BYTERANGE="896@0"
+#EXT-X-MAP:URI="utopia.mp4",BYTERANGE="896@0"
 #EXT-X-BYTERANGE:4000@896
-sq_asset.mp4
+utopia.mp4
 #EXT-X-ENDLIST
 ''', 200);
           }
-          if (request.url.path == '/uuid/tall_variant.m3u8') {
-            return http.Response('''
-#EXTM3U
-#EXT-X-MAP:URI="tall_asset.mp4",BYTERANGE="896@0"
-#EXT-X-BYTERANGE:4000@896
-tall_asset.mp4
-#EXT-X-ENDLIST
-''', 200);
-          }
-          if (request.url.path.endsWith('.mp4')) {
-            requestedMp4Path = request.url.path;
+          if (request.url.path == '/utopia/utopia.mp4') {
             return http.Response.bytes(fakeMp4, 200);
           }
           return http.Response('{}', 404);
@@ -1045,72 +1672,468 @@ tall_asset.mp4
 
         final service = CatalogScanService(setup.storage, client: client);
         final path = await service.scanAppleMusicAnimatedArtwork(
-          album: 'Blonde',
-          artist: 'Frank Ocean',
+          album: 'UTOPIA',
+          artist: 'Travis Scott',
+          releaseType: 'Album',
+          releaseYear: 2023,
+          localTrackCount: 19,
+          trackTitles: const ['HYAENA', 'FE!N'],
         );
-
         expect(path, isNotNull);
-        expect(path, contains('_tall.m3u8'));
-        expect(requestedMp4Path, '/uuid/tall_asset.mp4');
+        expect(File(path!).existsSync(), isTrue);
+        expect(
+          service.getCachedAlbum('UTOPIA', 'Travis Scott')?.collectionViewUrl,
+          contains('1699712635'),
+        );
       },
     );
 
     test(
-      'rejects same-name albums from different artists, wrong release years, or wrong release types',
+      'discovers explicit-only albums via entity=song album query when entity=album hides them (e.g. BRAT)',
+      () async {
+        final setup = await makeStorage();
+        addTearDown(() async {
+          if (await setup.dir.exists()) {
+            await setup.dir.delete(recursive: true);
+          }
+        });
+
+        final fakeMp4 = List<int>.filled(8192, 0x77);
+        final bratHtml =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1739079974',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': 'BRAT',
+                            'subtitleLinks': [
+                              {'title': 'Charli xcx'},
+                            ],
+                            'quaternaryTitle': 'Pop · 2024',
+                            'trackCount': 15,
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/brat/sq.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'track-list - 1739079974',
+                        'itemKind': 'trackLockup',
+                        'items': [
+                          {'title': '360'},
+                          {'title': 'Club classics'},
+                          {'title': 'Apple'},
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        final client = MockClient((request) async {
+          if (request.url.host == 'itunes.apple.com' &&
+              request.url.queryParameters['entity'] == 'album') {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'collectionName': "how i'm feeling now",
+                    'artistName': 'Charli xcx',
+                    'trackCount': 11,
+                    'collectionViewUrl':
+                        'https://music.apple.com/us/album/how-im-feeling-now/1513162098',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'itunes.apple.com' &&
+              request.url.queryParameters['entity'] == 'song') {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'trackName': 'Club classics',
+                    'collectionName': 'BRAT',
+                    'artistName': 'Charli xcx',
+                    'trackCount': 15,
+                    'releaseDate': '2024-06-07T07:00:00Z',
+                    'collectionExplicitness': 'explicit',
+                    'collectionViewUrl':
+                        'https://music.apple.com/us/album/club-classics/1739079974?i=1739080339&uo=4',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.path.contains('1739079974')) {
+            return http.Response.bytes(utf8.encode(bratHtml), 200);
+          }
+          if (request.url.path == '/brat/sq.m3u8') {
+            return http.Response('''
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=768x768
+https://mvod.itunes.apple.com/brat/768.m3u8
+''', 200);
+          }
+          if (request.url.path == '/brat/768.m3u8') {
+            return http.Response('''
+#EXTM3U
+#EXT-X-MAP:URI="brat.mp4",BYTERANGE="896@0"
+#EXT-X-BYTERANGE:4000@896
+brat.mp4
+#EXT-X-ENDLIST
+''', 200);
+          }
+          if (request.url.path == '/brat/brat.mp4') {
+            return http.Response.bytes(fakeMp4, 200);
+          }
+          return http.Response('{}', 404);
+        });
+
+        final service = CatalogScanService(setup.storage, client: client);
+        final path = await service.scanAppleMusicAnimatedArtwork(
+          album: 'BRAT',
+          artist: 'Charli xcx',
+          releaseType: 'Album',
+          releaseYear: 2024,
+          localTrackCount: 15,
+          trackTitles: const ['360', 'Apple'],
+        );
+        expect(path, isNotNull);
+        expect(File(path!).existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'extracts and caches official collab albumArtists from iTunes and MusicBrainz',
       () {
-        final body = jsonEncode({
-          'resultCount': 4,
+        final itunesBody = jsonEncode({
+          'resultCount': 1,
           'results': [
             {
-              'collectionName': '1989',
-              'artistName': 'Other Artist',
-              'trackCount': 13,
-              'releaseDate': '2014-10-27T07:00:00Z',
-              'collectionViewUrl': 'https://music.apple.com/us/album/1989/111',
-            },
-            {
-              'collectionName': "1989 (Taylor's Version)",
-              'artistName': 'Taylor Swift',
-              'trackCount': 21,
-              'releaseDate': '2023-10-27T07:00:00Z',
-              'collectionViewUrl':
-                  'https://music.apple.com/us/album/1989-taylors-version/222',
-            },
-            {
-              'collectionName': '1989 - Single',
-              'artistName': 'Taylor Swift',
-              'trackCount': 1,
-              'releaseDate': '2014-10-27T07:00:00Z',
-              'collectionViewUrl':
-                  'https://music.apple.com/us/album/1989-single/333',
-            },
-            {
-              'collectionName': '1989',
-              'artistName': 'Taylor Swift',
-              'trackCount': 13,
-              'releaseDate': '2014-10-27T07:00:00Z',
-              'collectionViewUrl': 'https://music.apple.com/us/album/1989/444',
+              'collectionName': "WE STILL DON'T TRUST YOU",
+              'artistName': 'Future & Metro Boomin',
+              'trackCount': 25,
+              'primaryGenreName': 'Hip-Hop/Rap',
+              'releaseDate': '2024-04-12T07:00:00Z',
             },
           ],
         });
+        final itunes = CatalogScanService.parseItunesAlbumResponse(
+          itunesBody,
+          album: "WE STILL DON'T TRUST YOU",
+          artist: 'Future',
+        );
+        expect(itunes, isNotNull);
+        expect(itunes!.albumArtists, ['Future', 'Metro Boomin']);
+        final restored = AlbumScanResult.fromJson(itunes.toJson());
+        expect(restored.albumArtists, ['Future', 'Metro Boomin']);
 
-        final urls = CatalogScanService.parseItunesAlbumCollectionUrls(
-          body,
-          album: '1989',
+        final mbBody = jsonEncode({
+          'release-groups': [
+            {
+              'title': "WE STILL DON'T TRUST YOU",
+              'primary-type': 'Album',
+              'first-release-date': '2024-04-12',
+              'artist-credit': [
+                {'name': 'Future'},
+                {'name': 'Metro Boomin'},
+              ],
+            },
+          ],
+        });
+        final mb = CatalogScanService.parseMusicBrainzReleaseGroupResponse(
+          mbBody,
+          album: "WE STILL DON'T TRUST YOU",
+          artist: 'Future',
+        );
+        expect(mb, isNotNull);
+        expect(mb!.albumArtists, ['Future', 'Metro Boomin']);
+      },
+    );
+
+    test(
+      'artist profile scanner uses Apple Music serialized-server-data portrait first and retries transient failures without falling back to Deezer',
+      () async {
+        final setup = await makeStorage();
+        addTearDown(() async {
+          if (await setup.dir.exists()) {
+            await setup.dir.delete(recursive: true);
+          }
+        });
+
+        final fakeJpeg = List<int>.filled(2048, 0xBB);
+        var appleAttempts = 0;
+        var deezerCalled = false;
+
+        final appleArtistHtml =
+            '''<html><head><meta property="og:image" content="https://music.apple.com/assets/meta/apple-music.png"></head><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'artist-header',
+                        'items': [
+                          {
+                            'title': 'Future',
+                            'artwork': {
+                              'dictionary': {
+                                'url':
+                                    'https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages211/v4/test/portrait.png/{w}x{h}{c}.{f}',
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        final client = MockClient((request) async {
+          if (request.url.host == 'itunes.apple.com' &&
+              request.url.queryParameters['entity'] == 'musicArtist') {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'artistName': 'Future',
+                    'primaryGenreName': 'Hip-Hop/Rap',
+                    'artistLinkUrl':
+                        'https://music.apple.com/us/artist/future/128050210?uo=4',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'music.apple.com') {
+            appleAttempts++;
+            if (appleAttempts == 1) {
+              throw const SocketException('Transient timeout');
+            }
+            return http.Response.bytes(utf8.encode(appleArtistHtml), 200);
+          }
+          if (request.url.host == 'is1-ssl.mzstatic.com') {
+            expect(request.url.path, endsWith('/1000x1000bb.jpg'));
+            return http.Response.bytes(fakeJpeg, 200);
+          }
+          if (request.url.host == 'api.deezer.com') {
+            deezerCalled = true;
+            return http.Response(
+              jsonEncode({
+                'data': [
+                  {
+                    'name': 'Future',
+                    'picture_xl': 'https://cdn.example.com/future_deezer.jpg',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response('{}', 404);
+        });
+
+        final service = CatalogScanService(setup.storage, client: client);
+        final res = await service.scanArtistProfile(artist: 'Future');
+        expect(res, isNotNull);
+        expect(res!.imageSource, 'apple_music');
+        expect(res.imageVersion, CatalogScanService.currentArtistImageVersion);
+        expect(appleAttempts, 2);
+        expect(deezerCalled, isFalse);
+      },
+    );
+
+    test(
+      'artist profile scanner falls back to Deezer only when Apple Music confirms no portrait exists',
+      () async {
+        final setup = await makeStorage();
+        addTearDown(() async {
+          if (await setup.dir.exists()) {
+            await setup.dir.delete(recursive: true);
+          }
+        });
+
+        final fakeJpeg = List<int>.filled(2048, 0xCC);
+        final noPortraitAppleHtml =
+            '''<html><head><meta property="og:image" content="https://music.apple.com/assets/meta/apple-music.png"></head><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'artist-header',
+                        'items': [
+                          {'title': 'Indie Artist', 'artwork': null},
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        final client = MockClient((request) async {
+          if (request.url.host == 'itunes.apple.com' &&
+              request.url.queryParameters['entity'] == 'musicArtist') {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'artistName': 'Indie Artist',
+                    'primaryGenreName': 'Indie',
+                    'artistLinkUrl':
+                        'https://music.apple.com/us/artist/indie-artist/999000',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'music.apple.com') {
+            return http.Response.bytes(utf8.encode(noPortraitAppleHtml), 200);
+          }
+          if (request.url.host == 'api.deezer.com') {
+            return http.Response(
+              jsonEncode({
+                'data': [
+                  {
+                    'name': 'Indie Artist',
+                    'picture_xl': 'https://cdn.example.com/indie_deezer.jpg',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (request.url.host == 'cdn.example.com') {
+            return http.Response.bytes(fakeJpeg, 200);
+          }
+          return http.Response('{}', 404);
+        });
+
+        final service = CatalogScanService(setup.storage, client: client);
+        final res = await service.scanArtistProfile(artist: 'Indie Artist');
+        expect(res, isNotNull);
+        expect(res!.imageSource, 'deezer');
+        expect(res.imagePath, isNotNull);
+        expect(File(res.imagePath!).existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'matches multi-disc Taylor\'s Version, named Deluxe editions, and discovers hidden Deluxe via other-versions bridge',
+      () async {
+        // 1. Multi-disc Taylor's Version with "(+ A Message from Taylor)" suffix
+        //    and per-disc expectedTrackTotal=16 vs Apple Music trackCount=31.
+        final redTvBody = jsonEncode({
+          'resultCount': 2,
+          'results': [
+            {
+              'collectionName':
+                  'Red (Taylor’s Version) (+ A Message from Taylor)',
+              'artistName': 'Taylor Swift',
+              'trackCount': 31,
+              'releaseDate': '2021-11-12T08:00:00Z',
+              'collectionExplicitness': 'explicit',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/red-taylors-version-a-message-from-taylor/1590368448?uo=4',
+            },
+            {
+              'collectionName': 'Red',
+              'artistName': 'Taylor Swift',
+              'trackCount': 16,
+              'releaseDate': '2012-10-22T07:00:00Z',
+              'collectionExplicitness': 'notExplicit',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/red/1440935340?uo=4',
+            },
+          ],
+        });
+        final redUrls = CatalogScanService.parseItunesAlbumCollectionUrls(
+          redTvBody,
+          album: "Red (Taylor's Version)",
           artist: 'Taylor Swift',
-          releaseYear: 2014,
           releaseType: 'Album',
-          trackCount: 13,
+          releaseYear: 2021,
+          localTrackCount: 16,
+          expectedTrackTotal: 16,
+        );
+        expect(redUrls, [
+          'https://music.apple.com/us/album/red-taylors-version-a-message-from-taylor/1590368448?uo=4',
+        ]);
+
+        // 2. Named Deluxe edition ("SOS Deluxe: LANA") matches local "SOS (Deluxe)"
+        //    but NEVER matches non-Deluxe "SOS".
+        final sosBody = jsonEncode({
+          'resultCount': 2,
+          'results': [
+            {
+              'collectionName': 'SOS Deluxe: LANA',
+              'artistName': 'SZA',
+              'trackCount': 42,
+              'releaseDate': '2024-12-20T08:00:00Z',
+              'collectionExplicitness': 'explicit',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/sos-deluxe-lana/1794644675?uo=4',
+            },
+            {
+              'collectionName': 'SOS',
+              'artistName': 'SZA',
+              'trackCount': 23,
+              'releaseDate': '2022-12-09T08:00:00Z',
+              'collectionExplicitness': 'explicit',
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/sos/1658650093?uo=4',
+            },
+          ],
+        });
+        expect(
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            sosBody,
+            album: 'SOS (Deluxe)',
+            artist: 'SZA',
+            releaseType: 'Album',
+            expectedTrackTotal: 23,
+          ),
+          ['https://music.apple.com/us/album/sos-deluxe-lana/1794644675?uo=4'],
+        );
+        expect(
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            sosBody,
+            album: 'SOS',
+            artist: 'SZA',
+            releaseType: 'Album',
+            expectedTrackTotal: 23,
+          ),
+          ['https://music.apple.com/us/album/sos/1658650093?uo=4'],
         );
 
-        expect(urls, hasLength(1));
-        expect(urls.single, endsWith('/444'));
-      },
-    );
-
-    test(
-      'clearAlbumAnimatedArtwork persists disabled state across layout and quality switches',
-      () async {
+        // 3. Explicit-only Deluxe edition hidden from iTunes search is
+        //    discovered via the standard edition's `other-versions` bridge and
+        //    uses ONLY the Deluxe edition's own animated artwork.
         final setup = await makeStorage();
         addTearDown(() async {
           if (await setup.dir.exists()) {
@@ -1118,100 +2141,381 @@ tall_asset.mp4
           }
         });
 
-        await setup.storage.saveTallArtwork(false);
-        await setup.storage.saveAnimatedArtworkQuality(1080);
+        final standardBridgeHtml =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1752214909',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': "Short n' Sweet",
+                            'subtitleLinks': [
+                              {'title': 'Sabrina Carpenter'},
+                            ],
+                            'quaternaryTitle': 'Pop · 2024',
+                            'trackCount': 12,
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/std/master.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'other-versions - 1752214909',
+                        'items': [
+                          {
+                            'title': "Short n' Sweet (Deluxe)",
+                            'showExplicitBadge': true,
+                            'trackCount': 17,
+                            'contentDescriptor': {
+                              'url':
+                                  'https://music.apple.com/us/album/short-n-sweet-deluxe/1795512297',
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
 
-        final service = CatalogScanService(
-          setup.storage,
-          client: MockClient((_) async => http.Response('', 500)),
+        final deluxePageHtml =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1795512297',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': "Short n' Sweet (Deluxe)",
+                            'subtitleLinks': [
+                              {'title': 'Sabrina Carpenter'},
+                            ],
+                            'quaternaryTitle': 'Pop · 2025',
+                            'trackCount': 17,
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/dlx/master.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'track-list - 1795512297',
+                        'itemKind': 'trackLockup',
+                        'items': [
+                          {'title': 'Taste'},
+                          {'title': '15 Minutes'},
+                          {'title': 'Busy Woman'},
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        const dlxMasterM3u8 = '''#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1080x1080,CODECS="avc1.640028"
+dlx_1080.m3u8
+''';
+        const dlxVariantM3u8 = '''#EXTM3U
+#EXT-X-MAP:URI="dlx_1080.mp4",BYTERANGE="512@0"
+#EXTINF:5.000,
+#EXT-X-BYTERANGE:1024@512
+dlx_1080.mp4
+#EXT-X-ENDLIST
+''';
+
+        final client = MockClient((request) async {
+          if (request.url.host == 'itunes.apple.com') {
+            if (request.url.queryParameters['entity'] == 'album') {
+              return http.Response(
+                jsonEncode({
+                  'resultCount': 1,
+                  'results': [
+                    {
+                      'collectionName': "Short n' Sweet",
+                      'artistName': 'Sabrina Carpenter',
+                      'trackCount': 12,
+                      'releaseDate': '2024-08-23T07:00:00Z',
+                      'collectionExplicitness': 'cleaned',
+                      'collectionViewUrl':
+                          'https://music.apple.com/us/album/short-n-sweet/1752214909?uo=4',
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            return http.Response(jsonEncode({'resultCount': 0, 'results': []}), 200);
+          }
+          if (request.url.toString().contains('/1752214909')) {
+            return http.Response.bytes(utf8.encode(standardBridgeHtml), 200);
+          }
+          if (request.url.toString().contains('/1795512297')) {
+            return http.Response.bytes(utf8.encode(deluxePageHtml), 200);
+          }
+          if (request.url.toString() ==
+              'https://mvod.itunes.apple.com/dlx/master.m3u8') {
+            return http.Response(dlxMasterM3u8, 200);
+          }
+          if (request.url.toString() ==
+              'https://mvod.itunes.apple.com/dlx/dlx_1080.m3u8') {
+            return http.Response(dlxVariantM3u8, 200);
+          }
+          if (request.url.toString() ==
+              'https://mvod.itunes.apple.com/dlx/dlx_1080.mp4') {
+            return http.Response.bytes(List<int>.filled(2048, 7), 200);
+          }
+          return http.Response('{}', 404);
+        });
+
+        final service = CatalogScanService(setup.storage, client: client);
+        final path = await service.scanAppleMusicAnimatedArtwork(
+          album: "Short n' Sweet (Deluxe)",
+          artist: 'Sabrina Carpenter',
+          releaseType: 'Album',
+          releaseYear: 2025,
+          localTrackCount: 17,
+          expectedTrackTotal: 17,
+          trackTitles: const ['Taste', '15 Minutes', 'Busy Woman'],
         );
-
-        await service.clearAlbumAnimatedArtwork('Blonde', 'Frank Ocean');
-
-        final cached = service.getCachedAlbum('Blonde', 'Frank Ocean');
-        expect(cached, isNotNull);
-        expect(cached!.animatedArtworkDisabled, isTrue);
-
-        // Switching layout (Standard <-> Minimal) or quality must NOT trigger a refresh.
+        expect(path, isNotNull);
+        final cached = service.getCachedAlbum(
+          "Short n' Sweet (Deluxe)",
+          'Sabrina Carpenter',
+        );
         expect(
-          CatalogScanService.needsAnimatedArtworkRefresh(
-            cached,
-            quality: 1080,
-            tall: false,
-          ),
-          isFalse,
+          cached?.animatedArtworkStreamUrl,
+          'https://mvod.itunes.apple.com/dlx/dlx_1080.m3u8',
         );
         expect(
-          CatalogScanService.needsAnimatedArtworkRefresh(
-            cached,
-            quality: 1080,
-            tall: true,
-          ),
-          isFalse,
+          cached?.collectionViewUrl,
+          'https://music.apple.com/us/album/short-n-sweet-deluxe/1795512297',
         );
-        expect(
-          CatalogScanService.needsAnimatedArtworkRefresh(
-            cached,
-            quality: 720,
-            tall: true,
-          ),
-          isFalse,
-        );
-
-        // Background/auto scan respects the disabled flag.
-        await setup.storage.saveTallArtwork(true);
-        final autoRescan = await service.scanAppleMusicAnimatedArtwork(
-          album: 'Blonde',
-          artist: 'Frank Ocean',
-          forceRefresh: true,
-        );
-        expect(autoRescan, isNull);
       },
     );
 
     test(
-      'pruneUnusedAnimatedArtworkBundles and clearAllAnimatedArtworkCache free am_* files without touching custom canvases or disabled flags',
+      'extracts, ranks, and caches official Apple Music 3:4 tall animated artwork alongside square',
       () async {
-        final setup = await makeStorage();
-        addTearDown(() async {
-          if (await setup.dir.exists()) {
-            await setup.dir.delete(recursive: true);
-          }
-        });
-
-        final service = CatalogScanService(
-          setup.storage,
-          client: MockClient((_) async => http.Response('', 500)),
-        );
-
-        final canvasDir = await setup.storage.canvasCacheDir;
-        final sqFile = File('${canvasDir.path}/am_abc123_1080.mp4')
-          ..writeAsBytesSync(List<int>.filled(4096, 1));
-        final tallFile = File('${canvasDir.path}/am_abc123_1080_tall.mp4')
-          ..writeAsBytesSync(List<int>.filled(8192, 2));
-        final customFile = File('${canvasDir.path}/custom_album_1.mp4')
-          ..writeAsBytesSync(List<int>.filled(2048, 3));
-
-        // Switching to tall 1080p prunes square am_* file, keeps tall + custom.
-        final pruned = await service.pruneUnusedAnimatedArtworkBundles(
+        const tallMasterM3u8 = '''#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=486x648,CODECS="avc1.64001f"
+tall_480.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=664x886,CODECS="avc1.64001f"
+tall_720.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1080x1440,CODECS="hvc1.2.20000000.L123.B0"
+tall_1080_hevc.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1080x1440,CODECS="avc1.640028"
+tall_1080_avc.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=14000000,RESOLUTION=2048x2732,CODECS="hvc1.2.20000000.H150.B0"
+tall_4k.m3u8
+''';
+        final base = Uri.parse('https://mvod.itunes.apple.com/tall/master.m3u8');
+        final ranked1080 = CatalogScanService.rankMotionVariantUrls(
+          tallMasterM3u8,
+          baseUri: base,
           quality: 1080,
-          tall: true,
+          preferTall: true,
         );
-        expect(pruned, 4096);
-        expect(sqFile.existsSync(), isFalse);
-        expect(tallFile.existsSync(), isTrue);
-        expect(customFile.existsSync(), isTrue);
-
-        // Disabled album stays disabled even after clearing cache.
-        await service.clearAlbumAnimatedArtwork('Blonde', 'Frank Ocean');
-        final freed = await service.clearAllAnimatedArtworkCache();
-        expect(freed, 8192);
-        expect(tallFile.existsSync(), isFalse);
-        expect(customFile.existsSync(), isTrue);
         expect(
-          service.getCachedAlbum('Blonde', 'Frank Ocean')?.animatedArtworkDisabled,
-          isTrue,
+          ranked1080.first,
+          'https://mvod.itunes.apple.com/tall/tall_1080_avc.m3u8',
         );
+        expect(
+          ranked1080.any((u) => u.contains('tall_4k')),
+          isFalse,
+        );
+
+        final ranked720 = CatalogScanService.rankMotionVariantUrls(
+          tallMasterM3u8,
+          baseUri: base,
+          quality: 720,
+          preferTall: true,
+        );
+        expect(
+          ranked720.first,
+          'https://mvod.itunes.apple.com/tall/tall_720.m3u8',
+        );
+
+        final ranked480 = CatalogScanService.rankMotionVariantUrls(
+          tallMasterM3u8,
+          baseUri: base,
+          quality: 480,
+          preferTall: true,
+        );
+        expect(
+          ranked480.first,
+          'https://mvod.itunes.apple.com/tall/tall_480.m3u8',
+        );
+
+        final setup = await makeStorage();
+        addTearDown(() async {
+          if (await setup.dir.exists()) {
+            await setup.dir.delete(recursive: true);
+          }
+        });
+
+        final albumPageHtml =
+            '''<html><script id="serialized-server-data" type="application/json">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id': 'album-detail-header-section - 1750307020',
+                        'itemKind': 'containerDetailHeaderLockup',
+                        'items': [
+                          {
+                            'title': "Short n' Sweet",
+                            'subtitleLinks': [
+                              {'title': 'Sabrina Carpenter'},
+                            ],
+                            'quaternaryTitle': 'Pop · 2024',
+                            'trackCount': 12,
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionDetailSquare': {
+                                  'previewFrame': {'bgColor': '201008'},
+                                  'video':
+                                      'https://mvod.itunes.apple.com/sq/master.m3u8',
+                                },
+                              },
+                            },
+                            'tallVideoArtwork': {
+                              'dictionary': {
+                                'motionDetailTall': {
+                                  'previewFrame': {'bgColor': '1a0904'},
+                                  'video':
+                                      'https://mvod.itunes.apple.com/tall/master.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'track-list - 1750307020',
+                        'itemKind': 'trackLockup',
+                        'items': [
+                          {'title': 'Taste'},
+                          {'title': 'Please Please Please'},
+                          {'title': 'Espresso'},
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        const sqMasterM3u8 = '''#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1080x1080,CODECS="avc1.640028"
+sq_1080.m3u8
+''';
+        const sqVariantM3u8 = '''#EXTM3U
+#EXT-X-MAP:URI="sq_1080.mp4",BYTERANGE="512@0"
+#EXTINF:5.000,
+#EXT-X-BYTERANGE:1024@512
+sq_1080.mp4
+#EXT-X-ENDLIST
+''';
+        const tallVariantM3u8 = '''#EXTM3U
+#EXT-X-MAP:URI="tall_1080_avc.mp4",BYTERANGE="512@0"
+#EXTINF:5.000,
+#EXT-X-BYTERANGE:1024@512
+tall_1080_avc.mp4
+#EXT-X-ENDLIST
+''';
+
+        final client = MockClient((request) async {
+          if (request.url.host == 'itunes.apple.com') {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'collectionName': "Short n' Sweet",
+                    'artistName': 'Sabrina Carpenter',
+                    'trackCount': 12,
+                    'releaseDate': '2024-08-23T07:00:00Z',
+                    'collectionExplicitness': 'explicit',
+                    'collectionViewUrl':
+                        'https://music.apple.com/us/album/short-n-sweet/1750307020?uo=4',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          final u = request.url.toString();
+          if (u.contains('/1750307020')) {
+            return http.Response.bytes(utf8.encode(albumPageHtml), 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/sq/master.m3u8') {
+            return http.Response(sqMasterM3u8, 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/sq/sq_1080.m3u8') {
+            return http.Response(sqVariantM3u8, 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/sq/sq_1080.mp4') {
+            return http.Response.bytes(List<int>.filled(5000, 1), 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/tall/master.m3u8') {
+            return http.Response(tallMasterM3u8, 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/tall/tall_1080_avc.m3u8') {
+            return http.Response(tallVariantM3u8, 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/tall/tall_1080_avc.mp4') {
+            return http.Response.bytes(List<int>.filled(6000, 2), 200);
+          }
+          return http.Response('{}', 404);
+        });
+
+        final service = CatalogScanService(setup.storage, client: client);
+        final path = await service.scanAppleMusicAnimatedArtwork(
+          album: "Short n' Sweet",
+          artist: 'Sabrina Carpenter',
+          releaseType: 'Album',
+          releaseYear: 2024,
+          localTrackCount: 12,
+          expectedTrackTotal: 12,
+          trackTitles: const ['Taste', 'Please Please Please', 'Espresso'],
+        );
+        expect(path, isNotNull);
+        final cached = service.getCachedAlbum(
+          "Short n' Sweet",
+          'Sabrina Carpenter',
+        );
+        expect(cached?.animatedArtworkPath, isNotNull);
+        expect(File(cached!.animatedArtworkPath!).existsSync(), isTrue);
+        expect(cached.tallAnimatedArtworkPath, isNotNull);
+        expect(File(cached.tallAnimatedArtworkPath!).existsSync(), isTrue);
+        expect(cached.tallAnimatedArtworkPath, contains('am_tall_'));
+        expect(
+          cached.tallAnimatedArtworkStreamUrl,
+          'https://mvod.itunes.apple.com/tall/tall_1080_avc.m3u8',
+        );
+        expect(cached.tallAnimatedArtworkBgColor, '1a0904');
       },
     );
   });

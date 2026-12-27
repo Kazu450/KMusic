@@ -15,7 +15,8 @@ import '../widgets/clean_toast.dart';
 import '../widgets/empty_state_view.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/multi_select_bar.dart';
-import '../widgets/swipe_track_action.dart';
+import '../widgets/playback_buttons.dart';
+import '../widgets/swipe_to_queue_tile.dart';
 import '../widgets/track_actions_sheet.dart';
 
 class PlaylistDetailScreen extends StatefulWidget {
@@ -386,44 +387,17 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                             const SizedBox(height: 16),
                             Row(
                               children: [
-                                OutlinedButton.icon(
+                                ShuffleButton(
+                                  active: isPlaylistShuffled,
                                   onPressed: () => controller
                                       .toggleContextShuffle(playlistContextKey),
-                                  style: isPlaylistShuffled
-                                      ? OutlinedButton.styleFrom(
-                                          backgroundColor: p.brandAccent
-                                              .withValues(alpha: 0.14),
-                                          foregroundColor: p.brandAccent,
-                                          side: BorderSide(
-                                            color: p.brandAccent,
-                                          ),
-                                        )
-                                      : null,
-                                  icon: const Icon(
-                                    Icons.shuffle_rounded,
-                                    size: 18,
-                                  ),
-                                  label: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Text('Shuffle'),
-                                      if (isPlaylistShuffled) ...[
-                                        const SizedBox(width: 6),
-                                        Container(
-                                          width: 5,
-                                          height: 5,
-                                          decoration: BoxDecoration(
-                                            color: p.brandAccent,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                      ],
-                                    ],
-                                  ),
                                 ),
                                 const Spacer(),
-                                InkWell(
-                                  onTap: tracks.isEmpty
+                                CircularPlayPauseButton(
+                                  isPlaying: isPlaylistPlaying,
+                                  size: 52,
+                                  iconSize: 28,
+                                  onPressed: tracks.isEmpty
                                       ? null
                                       : () {
                                           if (isPlaylistPlaying) {
@@ -440,26 +414,6 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                                             );
                                           }
                                         },
-                                  borderRadius: BorderRadius.circular(
-                                    KazuPalette.radiusControl,
-                                  ),
-                                  child: Container(
-                                    width: 52,
-                                    height: 48,
-                                    decoration: BoxDecoration(
-                                      color: p.brandAccent,
-                                      borderRadius: BorderRadius.circular(
-                                        KazuPalette.radiusControl,
-                                      ),
-                                    ),
-                                    child: Icon(
-                                      isPlaylistPlaying
-                                          ? Icons.pause_rounded
-                                          : Icons.play_arrow_rounded,
-                                      color: p.onAccent,
-                                      size: 28,
-                                    ),
-                                  ),
                                 ),
                               ],
                             ),
@@ -516,12 +470,15 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                         final active = track.id == currentId;
                         final selected = _selectedIds.contains(track.id);
                         final highlighted = _isSelecting ? selected : active;
-                        return SwipeTrackAction(
-                          swipeKey: ValueKey('playlist_track_${track.id}_$idx'),
-                          track: track,
+                        return SwipeToQueueTile(
                           enabled: !_isSelecting,
+                          onQueue: () => queueTrackWithToast(
+                            context,
+                            controller,
+                            track,
+                          ),
                           child: InkWell(
-                          onTap: () {
+                            onTap: () {
                             if (_isSelecting) {
                               _toggleSelection(track.id);
                             } else {
@@ -643,8 +600,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                               ],
                             ),
                           ),
-                        ),
-                      );
+                          ),
+                        );
                       },
                     ),
                   ),

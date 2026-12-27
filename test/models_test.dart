@@ -1,9 +1,11 @@
 import 'dart:math';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazu_music/models/audio_track.dart';
 import 'package:kazu_music/models/eq_preset.dart';
 import 'package:kazu_music/models/playlist.dart';
+import 'package:kazu_music/services/artwork_palette_service.dart';
 import 'package:kazu_music/state/music_controller.dart';
 
 void main() {
@@ -542,32 +544,375 @@ void main() {
       expect(spaced[1].id, 'rnb3');
     });
 
-    test('clearEmbeddedArtistCredit updates nowPlayingArtistCredit even when artist matches',
-        () {
-      final track = AudioTrack(
-        id: 'credit-1',
-        filePath: '/music/credit.flac',
-        title: 'Rich Flex',
-        artist: 'Drake',
-        performers: const ['Drake', '21 Savage'],
-        embeddedArtistCredit: 'Drake & 21 Savage',
-        album: 'Her Loss',
-        durationMs: 239000,
+    test('AlbumGroup prefers embedded file year over online auto-scan date', () {
+      final trackWithYear = AudioTrack(
+        id: 'y1',
+        filePath: '/music/y1.flac',
+        title: 'Song 1',
+        artist: 'Artist',
+        album: 'My Album',
+        year: 2018,
+        durationMs: 200000,
         format: 'FLAC',
-        fileSizeBytes: 24000000,
+        fileSizeBytes: 1000,
         folderPath: '/music',
-        dateAdded: DateTime(2026),
+        dateAdded: DateTime(2026, 1, 1),
       );
-
-      expect(track.nowPlayingArtistCredit, 'Drake & 21 Savage');
-
-      final edited = track.copyWith(
-        artist: 'Drake',
-        performers: const [],
-        clearEmbeddedArtistCredit: true,
+      final group = AlbumGroup(
+        name: 'My Album',
+        artist: 'Artist',
+        tracks: [trackWithYear],
+        releaseDate: DateTime(2023, 5, 10),
       );
-      expect(edited.nowPlayingArtistCredit, 'Drake');
-      expect(edited.displayArtists, 'Drake');
+      expect(group.releaseYear, 2018);
+
+      final manualOverride = AlbumGroup(
+        name: 'My Album',
+        artist: 'Artist',
+        tracks: [trackWithYear],
+        customReleaseYear: 2017,
+        releaseDate: DateTime(2023, 5, 10),
+      );
+      expect(manualOverride.releaseYear, 2017);
+
+      final fallbackOnline = AlbumGroup(
+        name: 'My Album',
+        artist: 'Artist',
+        tracks: [trackWithYear.copyWith(clearYear: true)],
+        releaseDate: DateTime(2023, 5, 10),
+      );
+      expect(fallbackOnline.releaseYear, 2023);
     });
+
+    test(
+      'AlbumGroup.albumArtists does not promote featured guests on partial collab albums',
+      () {
+        AudioTrack makeTrack({
+          required String id,
+          required String title,
+          required List<String> albumArtists,
+        }) => AudioTrack(
+          id: id,
+          filePath: '/music/$id.flac',
+          title: title,
+          artist: 'Future',
+          performers: const ['Future', 'Metro Boomin', 'The Weeknd'],
+          albumArtists: albumArtists,
+          album: "WE STILL DON'T TRUST YOU",
+          durationMs: 250000,
+          format: 'FLAC',
+          fileSizeBytes: 85000000,
+          folderPath: '/music/wsdt',
+          dateAdded: DateTime(2026, 1, 1),
+        );
+
+        // 1. Embedded ALBUMARTIST tags take priority and exclude featured guest.
+        final embeddedTracks = [
+          makeTrack(
+            id: '1',
+            title: "We Still Don't Trust You",
+            albumArtists: const ['Future', 'Metro Boomin'],
+          ),
+          makeTrack(
+            id: '2',
+            title: 'All to Myself',
+            albumArtists: const ['Future', 'Metro Boomin'],
+          ),
+          makeTrack(
+            id: '3',
+            title: 'Always Be My Fault',
+            albumArtists: const ['Future', 'Metro Boomin'],
+          ),
+        ];
+        final withEmbedded = AlbumGroup(
+          name: "WE STILL DON'T TRUST YOU",
+          artist: 'Future',
+          tracks: embeddedTracks,
+          detectedAlbumArtists: const ['Some Online Override'],
+        );
+        expect(withEmbedded.albumArtists, ['Future', 'Metro Boomin']);
+        expect(withEmbedded.displayArtist, 'Future, Metro Boomin');
+        expect(
+          withEmbedded.artistIds,
+          containsAll([
+            AudioTrack.legacyArtistId('Future'),
+            AudioTrack.legacyArtistId('Metro Boomin'),
+          ]),
+        );
+        expect(
+          withEmbedded.artistIds,
+          isNot(contains(AudioTrack.legacyArtistId('The Weeknd'))),
+        );
+
+        // 2. When files lack ALBUMARTIST, verified catalog albumArtists apply.
+        final untaggedTracks = [
+          makeTrack(id: '1', title: "We Still Don't Trust You", albumArtists: const []),
+          makeTrack(id: '2', title: 'All to Myself', albumArtists: const []),
+          makeTrack(id: '3', title: 'Always Be My Fault', albumArtists: const []),
+        ];
+        final withCatalog = AlbumGroup(
+          name: "WE STILL DON'T TRUST YOU",
+          artist: 'Future',
+          tracks: untaggedTracks,
+          detectedAlbumArtists: const ['Future', 'Metro Boomin'],
+        );
+        expect(withCatalog.albumArtists, ['Future', 'Metro Boomin']);
+        expect(
+          withCatalog.artistIds,
+          isNot(contains(AudioTrack.legacyArtistId('The Weeknd'))),
+        );
+
+        // 3. Offline with no ALBUMARTIST and no scan must NOT promote performers/guests.
+        final offlineOnly = AlbumGroup(
+          name: "WE STILL DON'T TRUST YOU",
+          artist: 'Future',
+          tracks: untaggedTracks,
+        );
+        expect(offlineOnly.albumArtists, ['Future']);
+        expect(
+          offlineOnly.albumArtists,
+          isNot(contains('The Weeknd')),
+        );
+
+        // 4. Single-artist ALBUMARTIST ("Future") is enriched with verified
+        // collab partner ("Metro Boomin") when that partner is also on the
+        // local tracks, while still excluding featured guest ("The Weeknd").
+        final singleTagTracks = [
+          makeTrack(
+            id: '1',
+            title: "We Still Don't Trust You",
+            albumArtists: const ['Future'],
+          ),
+          makeTrack(
+            id: '2',
+            title: 'All to Myself',
+            albumArtists: const ['Future'],
+          ),
+          makeTrack(
+            id: '3',
+            title: 'Always Be My Fault',
+            albumArtists: const ['Future'],
+          ),
+        ];
+        final enrichedCollab = AlbumGroup(
+          name: "WE STILL DON'T TRUST YOU",
+          artist: 'Future',
+          tracks: singleTagTracks,
+          detectedAlbumArtists: const ['Future', 'Metro Boomin'],
+        );
+        expect(enrichedCollab.albumArtists, ['Future', 'Metro Boomin']);
+        expect(
+          enrichedCollab.artistIds,
+          containsAll([
+            AudioTrack.legacyArtistId('Future'),
+            AudioTrack.legacyArtistId('Metro Boomin'),
+          ]),
+        );
+        expect(
+          enrichedCollab.artistIds,
+          isNot(contains(AudioTrack.legacyArtistId('The Weeknd'))),
+        );
+
+        // User-edited custom ALBUMARTIST is NOT overridden by catalog scan.
+        final customEdited = AlbumGroup(
+          name: "WE STILL DON'T TRUST YOU",
+          artist: 'Custom Name',
+          tracks: [
+            makeTrack(
+              id: '1',
+              title: "We Still Don't Trust You",
+              albumArtists: const ['Custom Name'],
+            ),
+          ],
+          detectedAlbumArtists: const ['Future', 'Metro Boomin'],
+        );
+        expect(customEdited.albumArtists, ['Custom Name']);
+
+        // 5. AudioTrack JSON round-trips albumArtists cleanly.
+        final restored = AudioTrack.fromJson(embeddedTracks.first.toJson());
+        expect(restored.albumArtists, ['Future', 'Metro Boomin']);
+      },
+    );
+
+    test(
+      'buildRandomQueue puts seed first, shuffles remaining playable tracks, and scopes to pool',
+      () {
+        AudioTrack makeTrack(String id, String artist, {String path = '/m'}) =>
+            AudioTrack(
+              id: id,
+              filePath: path.isEmpty ? '' : '$path/$id.flac',
+              title: 'Song $id',
+              artist: artist,
+              album: 'Album $artist',
+              durationMs: 180000,
+              format: 'FLAC',
+              fileSizeBytes: 10000000,
+              folderPath: '/m',
+              dateAdded: DateTime(2026, 12, 26),
+            );
+
+        final artistTracks = [
+          makeTrack('a1', 'Artist A'),
+          makeTrack('a2', 'Artist A'),
+          makeTrack('a3', 'Artist A'),
+          makeTrack('a4', 'Artist A'),
+          makeTrack('a5', 'Artist A'),
+          makeTrack('a6', 'Artist A'),
+        ];
+        final otherTracks = [
+          makeTrack('b1', 'Artist B'),
+          makeTrack('b2', 'Artist B'),
+          makeTrack('empty', 'Artist A', path: ''),
+        ];
+
+        // Scoped to artist pool: excludes other artists, unplayable tracks, and duplicates.
+        final q1 = MusicController.buildRandomQueue(
+          artistTracks[2],
+          [...artistTracks, artistTracks[1], otherTracks.last],
+          random: Random(1),
+        );
+        final q2 = MusicController.buildRandomQueue(
+          artistTracks[2],
+          artistTracks,
+          random: Random(42),
+        );
+
+        expect(q1.first.id, 'a3');
+        expect(q2.first.id, 'a3');
+        expect(q1.map((t) => t.id).toSet(), {'a1', 'a2', 'a3', 'a4', 'a5', 'a6'});
+        expect(q1.length, 6);
+        expect(q1.every((t) => t.artist == 'Artist A'), isTrue);
+        expect(q1.map((t) => t.id).toList(), isNot(equals(q2.map((t) => t.id).toList())));
+
+        // Full library pool includes all playable tracks from all artists.
+        final full = MusicController.buildRandomQueue(
+          artistTracks[0],
+          [...artistTracks, ...otherTracks],
+          random: Random(7),
+        );
+        expect(full.first.id, 'a1');
+        expect(full.length, 8);
+        expect(full.any((t) => t.id == 'b1'), isTrue);
+        expect(full.any((t) => t.id == 'empty'), isFalse);
+      },
+    );
+
+    test(
+      'ArtworkPaletteService preserves exact dark blue/black colors without violet shift and reads true bottom edge RGB',
+      () {
+        // Near-black #010001 must stay near-black (not explode to violet via HSL).
+        expect(
+          ArtworkPaletteService.ensureReadableDarkSingleColor(
+            const Color(0xFF010001),
+          ),
+          const Color(0xFF010001),
+        );
+        // Dark blue #04081E stays byte-for-byte exact.
+        expect(
+          ArtworkPaletteService.ensureReadableDarkSingleColor(
+            const Color(0xFF04081E),
+          ),
+          const Color(0xFF04081E),
+        );
+        // Pure white scales linearly to neutral gray readable behind white text.
+        final whiteScaled = ArtworkPaletteService.ensureReadableDarkSingleColor(
+          const Color(0xFFFFFFFF),
+        );
+        expect(whiteScaled.computeLuminance(), lessThanOrEqualTo(0.145));
+        expect((whiteScaled.r - whiteScaled.g).abs(), lessThan(0.01));
+        expect((whiteScaled.g - whiteScaled.b).abs(), lessThan(0.01));
+
+        // 16x16 cover: bright violet in the upper center, dark blue (10, 24, 58)
+        // along the bottom strip. Bottom edge sampler must return exact dark blue.
+        const w = 16;
+        const h = 16;
+        final rgba = List<int>.filled(w * h * 4, 0);
+        for (var y = 0; y < h; y++) {
+          for (var x = 0; x < w; x++) {
+            final i = (y * w + x) * 4;
+            final isBottom = y >= 11;
+            rgba[i] = isBottom ? 10 : 180; // R
+            rgba[i + 1] = isBottom ? 24 : 40; // G
+            rgba[i + 2] = isBottom ? 58 : 220; // B
+            rgba[i + 3] = 255; // A
+          }
+        }
+        final edge = ArtworkPaletteService.dominantBottomEdgeColorFromRgba(
+          rgba,
+          w,
+          h,
+        );
+        expect((edge.r * 255).round(), 10);
+        expect((edge.g * 255).round(), 24);
+        expect((edge.b * 255).round(), 58);
+      },
+    );
+
+    test(
+      'edgeBlendPaletteFromRgba extracts distinct left/center/right bottom tones and deepens smoothly toward black',
+      () {
+        // 30x40 tall frame: bright sky blue across top 75%, distinct warm dark
+        // left (26, 20, 18), warm brown center (92, 72, 62), and olive right
+        // (64, 70, 54) along the bottom strip.
+        const w = 30;
+        const h = 40;
+        final rgba = List<int>.filled(w * h * 4, 0);
+        for (var y = 0; y < h; y++) {
+          for (var x = 0; x < w; x++) {
+            final i = (y * w + x) * 4;
+            if (y < 30) {
+              rgba[i] = 110;
+              rgba[i + 1] = 180;
+              rgba[i + 2] = 235;
+            } else if (x < 10) {
+              rgba[i] = 26;
+              rgba[i + 1] = 20;
+              rgba[i + 2] = 18;
+            } else if (x < 20) {
+              rgba[i] = 92;
+              rgba[i + 1] = 72;
+              rgba[i + 2] = 62;
+            } else {
+              rgba[i] = 64;
+              rgba[i + 1] = 70;
+              rgba[i + 2] = 54;
+            }
+            rgba[i + 3] = 255;
+          }
+        }
+
+        final palette = ArtworkPaletteService.edgeBlendPaletteFromRgba(
+          rgba,
+          w,
+          h,
+        );
+        // Must ignore the blue sky top and preserve left/center/right differences.
+        expect(palette.centerEdge.b, lessThan(palette.centerEdge.r));
+        expect(palette.leftEdge.computeLuminance(),
+            lessThan(palette.centerEdge.computeLuminance()));
+        expect(palette.rightEdge.g, greaterThan(palette.rightEdge.b));
+
+        // Vertical cascade must smoothly darken from centerEdge -> mid -> deep -> bottom.
+        expect(
+          palette.midColor.computeLuminance(),
+          lessThan(palette.centerEdge.computeLuminance()),
+        );
+        expect(
+          palette.deepColor.computeLuminance(),
+          lessThan(palette.midColor.computeLuminance()),
+        );
+        expect(
+          palette.bottomColor.computeLuminance(),
+          lessThan(palette.deepColor.computeLuminance()),
+        );
+        // Smooth interpolation works cleanly.
+        final half = EdgeBlendPalette.lerp(
+          palette,
+          EdgeBlendPalette.fallback,
+          0.5,
+        );
+        expect(half.midColor, isNot(palette.midColor));
+      },
+    );
   });
 }

@@ -108,6 +108,7 @@ class StorageService {
   static const _keyAlbumReleaseTypePrefix = 'kazu_album_release_type_';
   static const _keyAlbumReleaseYearPrefix = 'kazu_album_release_year_';
   static const _keyPlayerBgStyle = 'kazu_player_bg_style';
+  static const _keyNowPlayingLayout = 'kazu_now_playing_layout';
   static const _keyColorMiniPlayer = 'kazu_album_color_mini_player';
   static const _keyShowPlayerSpecs = 'kazu_show_player_specs';
   static const _keyCollectionViewPrefix = 'kazu_collection_view_';
@@ -125,7 +126,7 @@ class StorageService {
   static const _keyUserBannerPath = 'kazu_user_banner_path';
   static const _keyOnboardingCompleted = 'kazu_onboarding_completed';
   static const _keyTagSchemaVersion = 'kazu_tag_schema_version';
-  static const int currentTagSchemaVersion = 5;
+  static const int currentTagSchemaVersion = 7;
 
   static Future<StorageService> create() async {
     final prefs = await SharedPreferences.getInstance();
@@ -196,25 +197,6 @@ class StorageService {
       await dir.create(recursive: true);
     }
     return dir;
-  }
-
-  /// Total disk usage in bytes of downloaded animated artwork (`am_*`) files.
-  Future<int> animatedArtworkCacheBytes() async {
-    try {
-      final dir = Directory(p.join(_appDocDir.path, 'canvas_cache'));
-      if (!await dir.exists()) return 0;
-      var total = 0;
-      await for (final entity in dir.list()) {
-        if (entity is File && p.basename(entity.path).startsWith('am_')) {
-          try {
-            total += await entity.length();
-          } catch (_) {}
-        }
-      }
-      return total;
-    } catch (_) {
-      return 0;
-    }
   }
 
   Future<Directory> get artistCacheDir async {
@@ -373,6 +355,17 @@ class StorageService {
 
   Future<void> savePlayerBackgroundStyle(PlayerBackgroundStyle style) =>
       _prefs.setString(_keyPlayerBgStyle, style.name);
+
+  NowPlayingLayout loadNowPlayingLayout() {
+    final raw = _prefs.getString(_keyNowPlayingLayout);
+    return NowPlayingLayout.values.firstWhere(
+      (s) => s.name == raw,
+      orElse: () => NowPlayingLayout.classic,
+    );
+  }
+
+  Future<void> saveNowPlayingLayout(NowPlayingLayout layout) =>
+      _prefs.setString(_keyNowPlayingLayout, layout.name);
 
   bool loadColorMiniPlayer() => _prefs.getBool(_keyColorMiniPlayer) ?? true;
   Future<void> saveColorMiniPlayer(bool enabled) =>
