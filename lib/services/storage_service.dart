@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/audio_track.dart';
 import '../models/listening_history.dart';
 import '../models/playlist.dart';
+import '../models/release_type.dart';
 import '../theme/app_tokens.dart';
 
 Future<void> _saveTracksSnapshot(String path, List<AudioTrack> tracks) =>
@@ -82,6 +83,45 @@ class RecentSearchItem {
 }
 
 class StorageService {
+  static const cacheLimits = <int, String>{
+    100: '100 MB',
+    250: '250 MB',
+    500: '500 MB',
+    1024: '1 GB',
+    2048: '2 GB',
+    5120: '5 GB',
+    10240: '10 GB',
+    0: 'Unlimited',
+  };
+  static const _cacheLimitKey = 'kmusic_cache_limit_mb';
+  int get cacheLimitMb {
+    final value = _prefs.getInt(_cacheLimitKey);
+    return cacheLimits.containsKey(value) ? value! : 1024;
+  }
+
+  Future<void> saveCacheLimit(int value) async {
+    if (!cacheLimits.containsKey(value)) throw ArgumentError.value(value);
+    await _prefs.setInt(_cacheLimitKey, value);
+  }
+
+  void Function()? onDownloadCached;
+
+  Future<bool> trimDownloads(Set<String> activePaths) async {
+    final limit = cacheLimitMb;
+    if (limit == 0) return false;
+    final root = _appDocDir.path;
+    final protected = {
+      ...activePaths,
+      for (final key in _prefs.getKeys())
+        if (key.startsWith(_keyCanvasPrefix) ||
+            key.startsWith(_keyArtistPhotoPrefix))
+          if (_prefs.get(key) case final String path) path,
+    };
+    return Isolate.run(
+      () => trimMediaCache(root, limit * 1024 * 1024, protected),
+    );
+  }
+
   static const recentSearchLimit = 25;
   StorageService(this._prefs, this._appDocDir);
 
@@ -360,7 +400,7 @@ class StorageService {
     final raw = _prefs.getString(_keyNowPlayingLayout);
     return NowPlayingLayout.values.firstWhere(
       (s) => s.name == raw,
-      orElse: () => NowPlayingLayout.classic,
+      orElse: () => NowPlayingLayout.immersive,
     );
   }
 
@@ -622,8 +662,9 @@ class StorageService {
     }
   }
 
-  String? loadCustomAlbumReleaseType(String albumKey) =>
-      _prefs.getString('$_keyAlbumReleaseTypePrefix$albumKey');
+  String? loadCustomAlbumReleaseType(String albumKey) => normalizeReleaseType(
+    _prefs.getString('$_keyAlbumReleaseTypePrefix$albumKey'),
+  );
 
   Future<void> saveCustomAlbumReleaseType(
     String albumKey,
@@ -791,4 +832,61 @@ class StorageService {
       return null;
     }
   }
+}
+
+// Only generated downloads are disposable. Keep HLS manifests with their videos.
+bool trimMediaCache(String root, int budget, Set<String> protected) {
+  final motion = RegExp(r'^am_(?:tall_)?[0-9a-f-]+(?:_\d+)?\.(mp4|m3u8)$');
+  final groups = <String, List<File>>{};
+  final sizes = <String, int>{};
+  final dates = <String, DateTime>{};
+  var total = 0;
+  for (final folder in ['canvas_cache', 'artist_cache', 'lyrics_cache']) {
+    final dir = Directory(p.join(root, folder));
+    if (!dir.existsSync()) continue;
+    for (final file in dir.listSync(followLinks: false).whereType<File>()) {
+      final name = p.basename(file.path);
+      if (folder == 'canvas_cache' && !motion.hasMatch(name)) continue;
+      if (folder == 'artist_cache' &&
+          !RegExp(r'^[0-9a-f-]+(?:_v\d+)?\.(jpg|png)$').hasMatch(name))
+        continue;
+      if (folder == 'lyrics_cache' &&
+          (name.contains('.user.') ||
+              !['.ttml', '.lrc', '.txt'].contains(p.extension(name))))
+        continue;
+      final stat = file.statSync();
+      if (stat.type != FileSystemEntityType.file) continue;
+      final key = folder == 'canvas_cache'
+          ? p.withoutExtension(file.path)
+          : file.path;
+      (groups[key] ??= []).add(file);
+      total += stat.size;
+      sizes[key] = (sizes[key] ?? 0) + stat.size;
+      if (dates[key] == null || dates[key]!.isBefore(stat.modified)) {
+        dates[key] = stat.modified;
+      }
+    }
+  }
+  if (total <= budget) return false;
+  final preserved = protected.map(p.normalize).toSet();
+  final oldest = groups.keys.toList()
+    ..sort((a, b) => dates[a]!.compareTo(dates[b]!));
+  var removed = false;
+  for (final key in oldest) {
+    if (total <= budget) break;
+    final files = groups[key]!;
+    if (files.any((file) => preserved.contains(p.normalize(file.path))))
+      continue;
+    try {
+      for (final file in files) {
+        file.deleteSync();
+        removed = true;
+      }
+      total -= sizes[key]!;
+    } on FileSystemException {
+      // A download may have been replaced or removed during cleanup.
+      continue;
+    }
+  }
+  return removed;
 }

@@ -9,6 +9,35 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test(
+    'cache budget removes paired downloads and protects user files',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final dir = await Directory.systemTemp.createTemp('kmusic_cache');
+      addTearDown(() => dir.delete(recursive: true));
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs, dir);
+      expect(storage.cacheLimitMb, 1024);
+      final canvas = await storage.canvasCacheDir;
+      final lyrics = await storage.lyricsCacheDir;
+      final video = File('${canvas.path}/am_tall_123abc_720.mp4');
+      final manifest = File('${canvas.path}/am_tall_123abc_720.m3u8');
+      final custom = File('${canvas.path}/my_cover_123.mp4');
+      final pasted = File('${lyrics.path}/song.user.lrc');
+      for (final file in [video, manifest, custom, pasted]) {
+        await file.writeAsString('data');
+      }
+      await storage.saveCacheLimit(0);
+      expect(StorageService(prefs, dir).cacheLimitMb, 0);
+      expect(await storage.trimDownloads({}), isFalse);
+      expect(trimMediaCache(dir.path, 1, {manifest.path}), isFalse);
+      expect(trimMediaCache(dir.path, 1, {}), isTrue);
+      expect(video.existsSync(), isFalse);
+      expect(manifest.existsSync(), isFalse);
+      expect(custom.existsSync(), isTrue);
+      expect(pasted.existsSync(), isTrue);
+    },
+  );
   test('legacy listening history survives compressed updates', () async {
     SharedPreferences.setMockInitialValues({});
     final directory = await Directory.systemTemp.createTemp('kmusic_history');

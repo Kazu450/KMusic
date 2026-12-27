@@ -364,11 +364,7 @@ Future<void> writeStreamingId3(
   }
 }
 
-Uint8List? _extractPreservedId3Frames(
-  Uint8List body,
-  int version,
-  int flags,
-) {
+Uint8List? _extractPreservedId3Frames(Uint8List body, int version, int flags) {
   var pos = 0;
   if ((flags & 0x40) != 0) {
     if (body.length < 4) return null;
@@ -723,7 +719,8 @@ String? embeddedReleaseType(ParserTag tags) {
     RiffMetadata() => tags.unknowns['IKRT'],
     _ => null,
   };
-  return releaseTypeOptions.contains(value) ? value : null;
+  final normalized = normalizeReleaseType(value);
+  return releaseTypeOptions.contains(normalized) ? normalized : null;
 }
 
 void setEmbeddedReleaseType(ParserTag tags, String? value) {

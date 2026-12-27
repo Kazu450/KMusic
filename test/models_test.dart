@@ -9,6 +9,20 @@ import 'package:kazu_music/services/artwork_palette_service.dart';
 import 'package:kazu_music/state/music_controller.dart';
 
 void main() {
+  test('light animated covers keep a tinted gradient under controls', () {
+    for (final blue in [255, 216]) {
+      final palette = ArtworkPaletteService.edgeBlendPaletteFromRgba(
+        [255, 248, blue, 255], 1, 1,
+      );
+      expect(palette.midColor.computeLuminance(), inInclusiveRange(0.22, 0.32));
+      expect(palette.deepColor.computeLuminance(), inInclusiveRange(0.13, 0.21));
+      expect(palette.bottomColor.computeLuminance(), inInclusiveRange(0.06, 0.12));
+      if (blue == 216) {
+        expect(palette.bottomColor.r, greaterThan(palette.bottomColor.b));
+      }
+    }
+  });
+
   group('AudioTrack', () {
     test('formats duration, spec line, and file size cleanly', () {
       final track = AudioTrack(

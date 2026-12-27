@@ -13,7 +13,7 @@ import 'storage_service.dart';
 
 class LyricsService {
   LyricsService(this._storage, {http.Client? client})
-      : _client = client ?? http.Client();
+    : _client = client ?? http.Client();
 
   final StorageService _storage;
   final http.Client _client;
@@ -119,6 +119,7 @@ class LyricsService {
         if (parsed != null) {
           if (isTtmlDurationCompatible(ttml, parsed, track.durationMs)) {
             await ttmlCache.writeAsString(ttml);
+            _storage.onDownloadCached?.call();
             await _deleteIfExists(lrcCache);
             await _deleteIfExists(txtCache);
             return parsed;
@@ -154,6 +155,7 @@ class LyricsService {
     if (mismatchedTtmlFallback != null) {
       if (mismatchedTtmlRaw != null) {
         await ttmlCache.writeAsString(mismatchedTtmlRaw);
+        _storage.onDownloadCached?.call();
       }
       return mismatchedTtmlFallback;
     }
@@ -273,7 +275,8 @@ class LyricsService {
     final cacheDir = await _storage.lyricsCacheDir;
     await clearCustomLyricsForTrack(track);
 
-    final looksTtml = trimmed.contains('<tt') ||
+    final looksTtml =
+        trimmed.contains('<tt') ||
         (trimmed.contains('<p') && trimmed.contains('begin='));
     final cacheExt = looksTtml ? 'ttml' : (doc.isSynced ? 'lrc' : 'txt');
     await File(p.join(cacheDir.path, '${track.id}.user.$cacheExt'))
@@ -404,8 +407,12 @@ class LyricsService {
   /// Uses the main artist when the tag lists several ("A; B", "A & B").
   static String primaryArtist(String artist) {
     final first = artist
-        .split(RegExp(r'\s*(?:;|/|,|&|\sx\s|\sfeat\.?\s|\sft\.?\s|\swith\s)\s*',
-            caseSensitive: false))
+        .split(
+          RegExp(
+            r'\s*(?:;|/|,|&|\sx\s|\sfeat\.?\s|\sft\.?\s|\swith\s)\s*',
+            caseSensitive: false,
+          ),
+        )
         .first
         .trim();
     return first.isEmpty ? artist.trim() : first;
@@ -417,7 +424,9 @@ class LyricsService {
     final artist = track.artist == 'Unknown Artist' ? '' : track.artist.trim();
     if (artist.isEmpty) return null;
     final album = track.album == 'Unknown Album' ? '' : track.album.trim();
-    final durValue = track.durationMs > 0 ? '${(track.durationMs / 1000).round()}' : null;
+    final durValue = track.durationMs > 0
+        ? '${(track.durationMs / 1000).round()}'
+        : null;
     final albumValue = album.isNotEmpty ? album : null;
 
     final title = cleanTitle(track.title);
@@ -456,10 +465,12 @@ class LyricsService {
     Directory cacheDir, {
     int? maxDurationDiffSec,
   }) async {
-    final durationSec =
-        track.durationMs > 0 ? (track.durationMs / 1000).round() : null;
-    final cleanArtist =
-        track.artist == 'Unknown Artist' ? '' : track.artist.trim();
+    final durationSec = track.durationMs > 0
+        ? (track.durationMs / 1000).round()
+        : null;
+    final cleanArtist = track.artist == 'Unknown Artist'
+        ? ''
+        : track.artist.trim();
     final mainArtist = primaryArtist(cleanArtist);
     final cleanedTitle = cleanTitle(track.title);
     final cleanAlbum = track.album == 'Unknown Album' ? '' : track.album.trim();
@@ -509,8 +520,9 @@ class LyricsService {
         }
       }
 
-      final query =
-          mainArtist.isNotEmpty ? '$cleanedTitle $mainArtist' : cleanedTitle;
+      final query = mainArtist.isNotEmpty
+          ? '$cleanedTitle $mainArtist'
+          : cleanedTitle;
       final searchRes = await _client
           .get(
             Uri.https('lrclib.net', '/api/search', {'q': query}),
@@ -557,7 +569,9 @@ class LyricsService {
   }) {
     final normTitle = _normMatch(cleanTitle(title));
     final normArtist = _normMatch(primaryArtist(artist));
-    final normAlbum = album != null && album.isNotEmpty ? _normMatch(album) : '';
+    final normAlbum = album != null && album.isNotEmpty
+        ? _normMatch(album)
+        : '';
 
     Map<String, dynamic>? best;
     var bestScore = -100000;
@@ -599,7 +613,9 @@ class LyricsService {
         }
       }
 
-      final candTitle = _normMatch(cleanTitle(map['trackName'] as String? ?? ''));
+      final candTitle = _normMatch(
+        cleanTitle(map['trackName'] as String? ?? ''),
+      );
       if (normTitle.isNotEmpty && candTitle.isNotEmpty) {
         if (candTitle == normTitle) {
           score += 140;
@@ -609,8 +625,9 @@ class LyricsService {
         }
       }
 
-      final candArtist =
-          _normMatch(primaryArtist(map['artistName'] as String? ?? ''));
+      final candArtist = _normMatch(
+        primaryArtist(map['artistName'] as String? ?? ''),
+      );
       if (normArtist.isNotEmpty && candArtist.isNotEmpty) {
         if (candArtist == normArtist) {
           score += 120;
@@ -648,6 +665,7 @@ class LyricsService {
       final parsed = parseLrc(synced, source: 'LRCLIB');
       if (parsed != null) {
         await File(p.join(cacheDir.path, '$trackId.lrc')).writeAsString(synced);
+        _storage.onDownloadCached?.call();
         return parsed;
       }
     }
@@ -657,6 +675,7 @@ class LyricsService {
       final parsed = parsePlainText(plain, source: 'LRCLIB');
       if (parsed != null) {
         await File(p.join(cacheDir.path, '$trackId.txt')).writeAsString(plain);
+        _storage.onDownloadCached?.call();
         return parsed;
       }
     }
@@ -678,10 +697,7 @@ class LyricsService {
     return parsePlainText(trimmed, source: source);
   }
 
-  static LyricsDocument? parsePlainText(
-    String raw, {
-    String source = 'Plain',
-  }) {
+  static LyricsDocument? parsePlainText(String raw, {String source = 'Plain'}) {
     final cleanLines = raw
         .replaceAll('\r\n', '\n')
         .split('\n')
@@ -795,8 +811,8 @@ class LyricsService {
           );
         } else if (split.bgText != null) {
           final totalMs = (lineEnd - entry.start).inMilliseconds;
-          final mainEnd = entry.start +
-              Duration(milliseconds: (totalMs * 0.65).round());
+          final mainEnd =
+              entry.start + Duration(milliseconds: (totalMs * 0.65).round());
           lines.add(
             LyricLine(
               start: entry.start,
@@ -875,12 +891,20 @@ class LyricsService {
 
       final mainWords = <LyricWord>[];
       final bgWords = <LyricWord>[];
-      final firstCue = pBegin ??
-          para.descendants.whereType<XmlElement>()
+      final firstCue =
+          pBegin ??
+          para.descendants
+              .whereType<XmlElement>()
               .map((span) => _parseTtmlTime(_attr(span, 'begin')))
               .whereType<Duration>()
               .firstOrNull;
-      final hasSpans = _collectTtmlWords(para, mainWords, bgWords, firstCue, pEnd);
+      final hasSpans = _collectTtmlWords(
+        para,
+        mainWords,
+        bgWords,
+        firstCue,
+        pEnd,
+      );
       final normalizedBg = _normalizeBgWords(bgWords);
 
       if (hasSpans && (mainWords.isNotEmpty || normalizedBg.isNotEmpty)) {
@@ -974,9 +998,9 @@ class LyricsService {
       final nextTarget = role == 'x-bg' ? bgWords : targetWords;
       final start = _parseTtmlTime(_attr(child, 'begin')) ?? fallbackStart;
       final end = _parseTtmlTime(_attr(child, 'end')) ?? fallbackEnd;
-      final hasChildSpans = child.children
-          .whereType<XmlElement>()
-          .any((e) => e.name.local == 'span');
+      final hasChildSpans = child.children.whereType<XmlElement>().any(
+        (e) => e.name.local == 'span',
+      );
 
       if (hasChildSpans) {
         if (_collectTtmlWords(child, nextTarget, bgWords, start, end)) {
@@ -1047,11 +1071,7 @@ class LyricsService {
         words.removeAt(0);
         continue;
       }
-      words[0] = LyricWord(
-        text: firstText,
-        start: first.start,
-        end: first.end,
-      );
+      words[0] = LyricWord(text: firstText, start: first.start, end: first.end);
       break;
     }
 
@@ -1080,7 +1100,7 @@ class LyricsService {
   }
 
   static ({String mainText, String? bgText, bool isBgOnly})
-      _splitBackgroundFromText(String raw) {
+  _splitBackgroundFromText(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) {
       return (mainText: '', bgText: null, isBgOnly: false);
@@ -1102,11 +1122,7 @@ class LyricsService {
       final mainPart = trimmed.substring(0, trailingDouble.start).trim();
       final bgInner = trailingDouble.group(1)!.trim();
       if (mainPart.isNotEmpty && bgInner.isNotEmpty) {
-        return (
-          mainText: mainPart,
-          bgText: '($bgInner)',
-          isBgOnly: false,
-        );
+        return (mainText: mainPart, bgText: '($bgInner)', isBgOnly: false);
       }
     }
 
@@ -1151,17 +1167,20 @@ class LyricsService {
     final prefix = rawContent.substring(0, matches.first.start);
     if (prefix.trim().isNotEmpty) {
       final firstStart = _parseLrcTimestamp(matches.first, offsetMs);
-      words.add(LyricWord(
-        text: prefix,
-        start: lineStart,
-        end: firstStart > lineStart ? firstStart : lineStart,
-      ));
+      words.add(
+        LyricWord(
+          text: prefix,
+          start: lineStart,
+          end: firstStart > lineStart ? firstStart : lineStart,
+        ),
+      );
     }
     for (var i = 0; i < matches.length; i++) {
       final current = matches[i];
       final wStart = _parseLrcTimestamp(current, offsetMs);
-      final textEnd =
-          i + 1 < matches.length ? matches[i + 1].start : rawContent.length;
+      final textEnd = i + 1 < matches.length
+          ? matches[i + 1].start
+          : rawContent.length;
       final token = rawContent.substring(current.end, textEnd);
       if (token.isEmpty) continue;
 
@@ -1173,8 +1192,9 @@ class LyricsService {
         LyricWord(
           text: token,
           start: wStart,
-          end:
-              wEnd > wStart ? wEnd : wStart + const Duration(milliseconds: 350),
+          end: wEnd > wStart
+              ? wEnd
+              : wStart + const Duration(milliseconds: 350),
         ),
       );
     }
@@ -1189,14 +1209,18 @@ class LyricsService {
     Duration end,
   ) {
     if (text.trim().isEmpty) return const [];
-    final tokens =
-        RegExp(r'\S+\s*').allMatches(text).map((m) => m.group(0)!).toList();
+    final tokens = RegExp(r'\S+\s*')
+        .allMatches(text)
+        .map((m) => m.group(0)!)
+        .toList();
     if (tokens.isEmpty) return const [];
 
     final totalMs = (end - start).inMilliseconds.clamp(400, 12000);
     final activeMs = (totalMs * 0.88).round();
-    final totalChars =
-        tokens.fold<int>(0, (sum, t) => sum + t.trim().length.clamp(1, 30));
+    final totalChars = tokens.fold<int>(
+      0,
+      (sum, t) => sum + t.trim().length.clamp(1, 30),
+    );
     if (totalChars <= 0) return const [];
 
     final words = <LyricWord>[];
@@ -1204,14 +1228,17 @@ class LyricsService {
     for (final token in tokens) {
       final weight = token.trim().length.clamp(1, 30) / totalChars;
       cursorMs += activeMs * weight;
-      final wStart = start + Duration(milliseconds: (cursorMs - activeMs * weight).round());
+      final wStart =
+          start +
+          Duration(milliseconds: (cursorMs - activeMs * weight).round());
       final wEnd = start + Duration(milliseconds: cursorMs.round());
       words.add(
         LyricWord(
           text: token,
           start: wStart,
-          end:
-              wEnd > wStart ? wEnd : wStart + const Duration(milliseconds: 120),
+          end: wEnd > wStart
+              ? wEnd
+              : wStart + const Duration(milliseconds: 120),
         ),
       );
     }

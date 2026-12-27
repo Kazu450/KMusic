@@ -66,6 +66,7 @@ class MusicController extends ChangeNotifier {
        _paletteService = paletteService ?? ArtworkPaletteService(),
        _catalogScanService =
            catalogScanService ?? CatalogScanService(_storage) {
+    _storage.onDownloadCached = _scheduleCacheTrim;
     _bindStreams();
   }
 
@@ -94,7 +95,7 @@ class MusicController extends ChangeNotifier {
   List<String> _watchedFolders = [];
 
   bool _isAmoledDark = true;
-  NowPlayingLayout _nowPlayingLayout = NowPlayingLayout.classic;
+  NowPlayingLayout _nowPlayingLayout = NowPlayingLayout.immersive;
   bool _showPlayerAudioSpecs = true;
   bool _colorMiniPlayer = true;
   String? _miniPlayerTintTrackId;
@@ -253,6 +254,48 @@ class MusicController extends ChangeNotifier {
   Future<void> setTallArtwork(bool enabled) async {
     await _storage.saveTallArtwork(enabled);
     notifyListeners();
+  }
+
+  Timer? _cacheTimer;
+  bool _trimming = false;
+  int get cacheLimitMb => _storage.cacheLimitMb;
+
+  Future<void> setCacheLimit(int value) async {
+    await _storage.saveCacheLimit(value);
+    notifyListeners();
+    await _trimDownloads();
+  }
+
+  void _scheduleCacheTrim() {
+    if (_disposed || cacheLimitMb == 0) return;
+    _cacheTimer ??= Timer(const Duration(seconds: 4), () {
+      _cacheTimer = null;
+      unawaited(_trimDownloads());
+    });
+  }
+
+  Future<void> _trimDownloads() async {
+    if (_disposed || cacheLimitMb == 0) return;
+    if (_trimming) {
+      _scheduleCacheTrim();
+      return;
+    }
+    _trimming = true;
+    try {
+      final removed = await _storage.trimDownloads({
+        ?_customCanvasPath,
+        ?_tallCanvasPath,
+      });
+      if (removed && !_disposed) {
+        _invalidateFileCaches();
+        _invalidateCatalogViews();
+        notifyListeners();
+      }
+    } on FileSystemException {
+      // Retry when the next download completes.
+    } finally {
+      _trimming = false;
+    }
   }
 
   int get animatedArtworkQuality => _storage.loadAnimatedArtworkQuality();
@@ -1679,6 +1722,7 @@ class MusicController extends ChangeNotifier {
           StorageService.currentTagSchemaVersion) {
         unawaited(_migrateLibraryTrackTags());
       }
+      unawaited(_trimDownloads());
       unawaited(autoScanCatalog());
     }
   }
@@ -5395,6 +5439,8 @@ class MusicController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _cacheTimer?.cancel();
+    _storage.onDownloadCached = null;
     _audioDispatchToken++;
     _activationToken++;
     _audioDispatchTimer?.cancel();

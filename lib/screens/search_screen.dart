@@ -260,7 +260,7 @@ class SearchScreenState extends State<SearchScreen> {
               resolvedArt;
         }
 
-        return Padding(
+        final row = Padding(
           padding: const EdgeInsets.only(bottom: 6),
           child: InkWell(
             onTap: () => _openRecentSearch(context, controller, item),
@@ -351,6 +351,16 @@ class SearchScreenState extends State<SearchScreen> {
               ),
             ),
           ),
+        );
+        if (item.type != RecentSearchType.track) return row;
+        final track = controller.allTracks
+            .where((track) => track.id == item.id)
+            .firstOrNull;
+        if (track == null) return row;
+        return SwipeToQueueTile(
+          key: ValueKey(item.id),
+          onQueue: () => queueTrackWithToast(context, controller, track),
+          child: row,
         );
       },
     );
@@ -589,11 +599,8 @@ class SearchScreenState extends State<SearchScreen> {
                       track: track,
                       isActive: track.id == currentId,
                       isPlaying: controller.isPlaying,
-                      onSwipeQueue: () => queueTrackWithToast(
-                        context,
-                        controller,
-                        track,
-                      ),
+                      onSwipeQueue: () =>
+                          queueTrackWithToast(context, controller, track),
                       onTap: () {
                         _focusNode.unfocus();
                         controller.addRecentSearch(

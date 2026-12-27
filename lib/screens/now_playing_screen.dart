@@ -376,6 +376,23 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     );
   }
 
+  Widget _addToPlaylist(
+    BuildContext context,
+    AudioTrack track,
+    KazuPalette p,
+  ) => IconButton(
+    onPressed: () => pickPlaylistForTrack(context, track),
+    icon: Icon(Icons.playlist_add_rounded, color: p.iconIdle),
+    tooltip: 'Add to playlist',
+  );
+  Widget _trackOptions(BuildContext context, AudioTrack track, KazuPalette p) =>
+      IconButton(
+        onPressed: () =>
+            showTrackActionsSheet(context, track, showSleepTimer: true),
+        icon: Icon(Icons.more_horiz_rounded, size: 22, color: p.iconActive),
+        tooltip: 'Track options',
+      );
+
   Widget _buildHeader(
     BuildContext context,
     KazuPalette p,
@@ -441,12 +458,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             ),
           ),
         ),
-        IconButton(
-          onPressed: () =>
-              showTrackActionsSheet(context, track, showSleepTimer: true),
-          icon: Icon(Icons.more_horiz_rounded, size: 22, color: p.iconActive),
-          tooltip: 'Track options',
-        ),
+        _trackOptions(context, track, p),
       ],
     );
   }
@@ -602,11 +614,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             ],
           ),
         ),
-        IconButton(
-          onPressed: () => pickPlaylistForTrack(context, track),
-          icon: Icon(Icons.playlist_add_rounded, color: p.iconIdle),
-          tooltip: 'Add to playlist',
-        ),
+        _addToPlaylist(context, track, p),
         IconButton(
           onPressed: () async {
             await controller.toggleFavorite(track.id);
@@ -1069,25 +1077,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   return Stack(
                     fit: StackFit.expand,
                     children: [
-                      if (isWide)
-                        DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                animatedPalette.midColor,
-                                animatedPalette.deepColor,
-                                animatedPalette.bottomColor,
-                              ],
-                            ),
-                          ),
-                        )
-                      else
-                        FullArtMultiColorBackdrop(
-                          palette: animatedPalette,
-                          heroHeight: heroHeight,
-                        ),
+                      FullArtMultiColorBackdrop(
+                        palette: animatedPalette,
+                        heroHeight: isWide ? 0 : heroHeight,
+                      ),
                       isWide
                           ? _buildFullArtWideView(
                               context,
@@ -1113,21 +1106,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               );
             },
           ),
-          if (!_showLyrics)
-            Positioned(
-              top: padding.top + 4,
-              right: padding.right + 12,
-              child: IconButton.filled(
-                style: IconButton.styleFrom(
-                  backgroundColor: Colors.black45,
-                  foregroundColor: Colors.white,
-                ),
-                onPressed: () =>
-                    showTrackActionsSheet(context, track, showSleepTimer: true),
-                icon: const Icon(Icons.more_horiz_rounded, size: 22),
-                tooltip: 'Track options',
-              ),
-            ),
           _buildFullArtLyricsView(context, p, track, controller, padding),
         ],
       ),
@@ -1321,6 +1299,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     MusicController controller, {
     bool compact = false,
     bool expandVertical = true,
+    bool immersive = false,
   }) {
     final isFav = controller.isFavorite(track.id);
     return [
@@ -1373,11 +1352,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               ],
             ),
           ),
-          IconButton(
-            onPressed: () => pickPlaylistForTrack(context, track),
-            icon: Icon(Icons.playlist_add_rounded, color: p.iconIdle),
-            tooltip: 'Add to playlist',
-          ),
+          if (!immersive) _addToPlaylist(context, track, p),
           IconButton(
             onPressed: () async {
               await controller.toggleFavorite(track.id);
@@ -1394,6 +1369,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             ),
             tooltip: 'Favorite',
           ),
+          if (immersive) _trackOptions(context, track, p),
         ],
       ),
       SizedBox(height: compact ? 10 : 16),
@@ -1435,6 +1411,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           controller,
           compact: compact,
           expandVertical: expandVertical,
+          immersive: true,
         ),
       ),
     );

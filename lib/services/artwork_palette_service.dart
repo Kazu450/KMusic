@@ -53,10 +53,15 @@ class EdgeBlendPalette {
     required Color rawRight,
     required Color rawMain,
   }) {
+    // Use the original luminance before limiting highlights, so pale covers
+    // retain their tint all the way through the controls.
+    final light = Curves.easeInOut.transform(
+      ((rawMain.computeLuminance() - 0.18) / 0.42).clamp(0.0, 1.0),
+    );
     Color shapeEdge(Color c) =>
         ArtworkPaletteService.ensureReadableDarkSingleColor(
           c,
-          maxLuminance: 0.135,
+          maxLuminance: 0.135 + 0.245 * light,
         );
 
     final mainEdge = shapeEdge(rawMain);
@@ -64,14 +69,11 @@ class EdgeBlendPalette {
     final centerEdge = shapeEdge(Color.lerp(rawCenter, rawMain, 0.22)!);
     final rightEdge = shapeEdge(Color.lerp(rawRight, rawMain, 0.22)!);
 
-    // Adaptive depth scaling: preserve vibrancy on already-dark blues/reds
-    // while giving brighter beige/sand/white bottoms rich contrast under
-    // pure white typography and controls.
-    final lum = mainEdge.computeLuminance();
-    final brightMix = (lum / 0.08).clamp(0.0, 1.0);
-    final midScale = 0.72 - (brightMix * 0.20);
-    final deepScale = 0.46 - (brightMix * 0.16);
-    final bottomScale = 0.20 - (brightMix * 0.08);
+    final brightMix = (mainEdge.computeLuminance() / 0.08).clamp(0.0, 1.0);
+    double scale(double dark, double pale) => dark + (pale - dark) * light;
+    final midScale = scale(0.72 - brightMix * 0.20, 0.86);
+    final deepScale = scale(0.46 - brightMix * 0.16, 0.69);
+    final bottomScale = scale(0.20 - brightMix * 0.08, 0.52);
 
     final midColor = Color.lerp(Colors.black, mainEdge, midScale)!;
     final deepColor = Color.lerp(Colors.black, mainEdge, deepScale)!;

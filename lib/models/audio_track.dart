@@ -459,7 +459,7 @@ class AudioTrack {
       trackTotal: json['trackTotal'] as int?,
       year: (json['year'] as num?)?.toInt(),
       genre: json['genre'] as String?,
-      releaseType: json['releaseType'] as String?,
+      releaseType: normalizeReleaseType(json['releaseType'] as String?),
       performers: rawPerformers
           .map((e) => e.toString().trim())
           .where((e) => e.isNotEmpty)
@@ -540,9 +540,7 @@ class AlbumGroup {
         ids.add(track.primaryArtistId);
       }
       for (final credit in track.artistCredits) {
-        if (headerNames.contains(
-          AudioTrack.normalizeArtistName(credit.name),
-        )) {
+        if (headerNames.contains(AudioTrack.normalizeArtistName(credit.name))) {
           ids.add(credit.id);
         }
       }
@@ -669,7 +667,10 @@ class AlbumGroup {
       }
     }
 
-    for (final part in AudioTrack.extractAllArtists(artist: artist, title: '')) {
+    for (final part in AudioTrack.extractAllArtists(
+      artist: artist,
+      title: '',
+    )) {
       addUnique(part);
     }
 
@@ -722,7 +723,7 @@ class AlbumGroup {
   /// 5. Verified catalog scan metadata (`detectedReleaseType`).
   /// 6. Embedded `trackTotal` / `trackNumber` / local track count fallback.
   String get releaseType {
-    final manual = customReleaseType?.trim();
+    final manual = normalizeReleaseType(customReleaseType?.trim());
     if (manual != null && manual.isNotEmpty) {
       return manual;
     }
@@ -750,7 +751,7 @@ class AlbumGroup {
 
     // Never let a mismatched online scan downgrade an album with 7+ local
     // tracks into an EP or Single (unless the user sets customReleaseType).
-    final detected = detectedReleaseType?.trim();
+    final detected = normalizeReleaseType(detectedReleaseType?.trim());
     if (specialReleaseTypes.containsValue(detected)) return detected!;
 
     if (localCount >= 7) {

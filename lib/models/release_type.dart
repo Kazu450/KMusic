@@ -4,7 +4,6 @@ const specialReleaseTypes = <String, String>{
   'compilation': 'Compilation',
   'soundtrack': 'Soundtrack',
   'dj-mix': 'DJ Mix',
-  'mixtape/street': 'Mixtape',
   'demo': 'Demo',
   'interview': 'Interview',
   'spokenword': 'Spoken Word',
@@ -19,3 +18,11 @@ final releaseTypeOptions = <String>[
   'Single',
   ...specialReleaseTypes.values,
 ];
+
+bool isMixtape(String? value) => switch (value?.trim().toLowerCase()) {
+  'mixtape' || 'mixtape/street' => true,
+  _ => false,
+};
+
+String? normalizeReleaseType(String? value) =>
+    isMixtape(value) ? 'Album' : value;

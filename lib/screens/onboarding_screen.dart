@@ -206,10 +206,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     if (MediaQuery.disableAnimationsOf(context)) {
       _layoutMorphController.value = target;
     } else {
-      _layoutMorphController.animateTo(
-        target,
-        curve: Curves.easeOutCubic,
-      );
+      _layoutMorphController.animateTo(target, curve: Curves.easeOutCubic);
     }
     await controller.setNowPlayingLayout(layout);
   }
@@ -492,10 +489,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                           layoutBuilder: (currentChild, previousChildren) {
                             return Stack(
                               alignment: Alignment.topCenter,
-                              children: [
-                                ...previousChildren,
-                                ?currentChild,
-                              ],
+                              children: [...previousChildren, ?currentChild],
                             );
                           },
                           transitionBuilder: (child, animation) {
@@ -613,25 +607,17 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           delayMs: 170,
           child: Text(
             'Your local library, stripped of clutter — lossless playback, motion covers, and lyrics in sync.',
-            style: TextStyle(
-              fontSize: 14.5,
-              color: p.textMuted,
-              height: 1.55,
-            ),
+            style: TextStyle(fontSize: 14.5, color: p.textMuted, height: 1.55),
           ),
         ),
         const SizedBox(height: 30),
-        _EditorialReveal(
-          delayMs: 220,
-          child: _HairlineRule(color: p.border),
-        ),
+        _EditorialReveal(delayMs: 220, child: _HairlineRule(color: p.border)),
         _EditorialReveal(
           delayMs: 260,
           child: const _EditorialFeatureRow(
             indexLabel: '01',
             title: 'Hi-Res Local Audio',
-            subtitle:
-                'Play FLAC, WAV, MP3, M4A, OGG, AAC, and OPUS with live audio specs right below the seek bar.',
+            subtitle: 'Play FLAC, WAV, MP3, M4A, OGG, AAC, and OPUS with live audio specs right below the seek bar.',
           ),
         ),
         _HairlineRule(color: p.border),
@@ -640,8 +626,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           child: const _EditorialFeatureRow(
             indexLabel: '02',
             title: 'Immersive Player & Synced Lyrics',
-            subtitle:
-                'Official tall animated covers, word-by-word lyrics, and built-in lyric editing.',
+            subtitle: 'Official tall animated covers, word-by-word lyrics, and built-in lyric editing.',
           ),
         ),
         _HairlineRule(color: p.border),
@@ -650,8 +635,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           child: const _EditorialFeatureRow(
             indexLabel: '03',
             title: 'Rewind & On-File Edits',
-            subtitle:
-                'See your top tracks, artists, and albums — and save tag changes directly to your audio files.',
+            subtitle: 'See your top tracks, artists, and albums — and save tag changes directly to your audio files.',
           ),
         ),
       ],
@@ -659,6 +643,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   }
 
   Widget _buildStyleStep(KazuPalette p, MusicController controller) {
+    const layouts = [NowPlayingLayout.immersive, NowPlayingLayout.classic];
     final selected = controller.nowPlayingLayout;
 
     return Column(
@@ -694,12 +679,8 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         _EditorialReveal(
           delayMs: 110,
           child: Text(
-            'Both styles adapt color to every cover. You can switch anytime in Settings.',
-            style: TextStyle(
-              fontSize: 14,
-              color: p.textMuted,
-              height: 1.5,
-            ),
+            'Immersive is the default. You can switch styles anytime in Settings.',
+            style: TextStyle(fontSize: 14, color: p.textMuted, height: 1.5),
           ),
         ),
         const SizedBox(height: 16),
@@ -730,12 +711,12 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         ),
         const SizedBox(height: 14),
         _HairlineRule(color: p.border),
-        ...List.generate(NowPlayingLayout.values.length, (i) {
-          final layout = NowPlayingLayout.values[i];
+        ...List.generate(layouts.length, (i) {
+          final layout = layouts[i];
           final isSelected = layout == selected;
           final detail = layout == NowPlayingLayout.classic
-              ? 'Framed square cover, crisp top header, and full transport controls.'
-              : 'Edge-to-edge official tall animated covers dissolving smoothly into controls.';
+              ? 'A framed square cover with a header above it and playback controls below.'
+              : 'Tall animated artwork blends into the controls when available. Other covers stay square.';
           return Column(
             children: [
               _EditorialReveal(
@@ -747,8 +728,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                   onTap: () => _selectNowPlayingLayout(controller, layout),
                 ),
               ),
-              if (i < NowPlayingLayout.values.length - 1)
-                _HairlineRule(color: p.border),
+              if (i < layouts.length - 1) _HairlineRule(color: p.border),
             ],
           );
         }),
@@ -791,11 +771,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           delayMs: 110,
           child: Text(
             'Used strictly on your device to discover local songs, show lock-screen controls, and write tag edits.',
-            style: TextStyle(
-              fontSize: 14,
-              color: p.textMuted,
-              height: 1.5,
-            ),
+            style: TextStyle(fontSize: 14, color: p.textMuted, height: 1.5),
           ),
         ),
         const SizedBox(height: 28),
@@ -875,11 +851,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
           delayMs: 110,
           child: Text(
             'Scan your device, link custom folders, or import specific tracks right away.',
-            style: TextStyle(
-              fontSize: 14,
-              color: p.textMuted,
-              height: 1.5,
-            ),
+            style: TextStyle(fontSize: 14, color: p.textMuted, height: 1.5),
           ),
         ),
         AnimatedSize(
@@ -907,10 +879,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                       if (trackCount > 0 && folderCount > 0)
                         Text(
                           '·',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            color: p.iconIdle,
-                          ),
+                          style: TextStyle(fontSize: 13.5, color: p.iconIdle),
                         ),
                       if (folderCount > 0)
                         Text(
@@ -1386,10 +1355,7 @@ class _UnboxedActionFooter extends StatelessWidget {
                     layoutBuilder: (currentChild, previousChildren) {
                       return Stack(
                         alignment: Alignment.centerLeft,
-                        children: [
-                          ...previousChildren,
-                          ?currentChild,
-                        ],
+                        children: [...previousChildren, ?currentChild],
                       );
                     },
                     child: Text(
@@ -1547,11 +1513,20 @@ class _HarmonicRibbonPainter extends CustomPainter {
     canvas.drawLine(Offset(0, midY), Offset(size.width, midY), basePaint);
 
     // Three layered harmonic sine ribbons with smooth edge envelopes.
-    const layers = <({double freq, double amp, double speed, double width, double opacity})>[
-      (freq: 1.8, amp: 24.0, speed: 1.0, width: 1.35, opacity: 0.88),
-      (freq: 2.6, amp: 15.0, speed: -1.4, width: 1.0, opacity: 0.45),
-      (freq: 3.4, amp: 9.0, speed: 2.0, width: 0.85, opacity: 0.26),
-    ];
+    const layers =
+        <
+          ({
+            double freq,
+            double amp,
+            double speed,
+            double width,
+            double opacity,
+          })
+        >[
+          (freq: 1.8, amp: 24.0, speed: 1.0, width: 1.35, opacity: 0.88),
+          (freq: 2.6, amp: 15.0, speed: -1.4, width: 1.0, opacity: 0.45),
+          (freq: 3.4, amp: 9.0, speed: 2.0, width: 0.85, opacity: 0.26),
+        ];
 
     const steps = 96;
     for (final layer in layers) {

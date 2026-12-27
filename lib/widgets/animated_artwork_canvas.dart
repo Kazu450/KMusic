@@ -61,10 +61,7 @@ VideoPlayerController _createCanvasVideoController(String source) {
       videoPlayerOptions: options,
     );
   }
-  return VideoPlayerController.file(
-    File(source),
-    videoPlayerOptions: options,
-  );
+  return VideoPlayerController.file(File(source), videoPlayerOptions: options);
 }
 
 /// Strictly bounded paused video controller cache (never plays in the
@@ -77,6 +74,7 @@ VideoPlayerController _createCanvasVideoController(String source) {
 ///   instant; immediately disposed as soon as Now Playing closes.
 class AnimatedCanvasCache {
   static String? _parkedSource;
+  static bool _parkedFromPlayer = false;
   static VideoPlayerController? _parkedController;
   static Timer? _parkedIdleTimer;
 
@@ -166,7 +164,20 @@ class AnimatedCanvasCache {
     return null;
   }
 
-  static void park(String source, VideoPlayerController controller) {
+  static void park(
+    String source,
+    VideoPlayerController controller, {
+    required bool fromPlayer,
+  }) {
+    // A covered album must not evict the song waiting in the mini player.
+    if (!fromPlayer &&
+        _parkedFromPlayer &&
+        _parkedController != null &&
+        _parkedSource != source &&
+        !_parkedController!.value.hasError) {
+      unawaited(controller.dispose());
+      return;
+    }
     if (!controller.value.isInitialized || controller.value.hasError) {
       unawaited(controller.dispose());
       return;
@@ -174,6 +185,7 @@ class AnimatedCanvasCache {
     _parkedIdleTimer?.cancel();
     _parkedIdleTimer = null;
     final old = _parkedController;
+    _parkedFromPlayer = fromPlayer;
     _parkedSource = source;
     _parkedController = controller;
     if (old != null && !identical(old, controller)) {
@@ -430,7 +442,11 @@ class _VideoCanvasState extends State<_VideoCanvas>
     if (old == null) return;
     old.removeListener(_onControllerTick);
     if (allowPark && oldSource != null) {
-      AnimatedCanvasCache.park(oldSource, old);
+      AnimatedCanvasCache.park(
+        oldSource,
+        old,
+        fromPlayer: widget.keepWarmOnDispose,
+      );
     } else {
       unawaited(old.dispose());
     }
@@ -524,10 +540,7 @@ class _VideoCanvasState extends State<_VideoCanvas>
         await _tryCandidate(index + 1);
         return;
       }
-      await Future.wait([
-        controller.setLooping(true),
-        controller.setVolume(0),
-      ]);
+      await Future.wait([controller.setLooping(true), controller.setVolume(0)]);
       if (!mounted || token != _initToken) {
         unawaited(controller.dispose());
         return;
@@ -1083,7 +1096,10 @@ class _AmbientBlurPainter extends CustomPainter {
       Paint()..color = colors.first.withValues(alpha: colors.first.a * 0.18),
     );
     if (!isDark) {
-      canvas.drawRect(rect, Paint()..color = canvasColor.withValues(alpha: 0.52));
+      canvas.drawRect(
+        rect,
+        Paint()..color = canvasColor.withValues(alpha: 0.52),
+      );
     }
     final brightness = colors.first.computeLuminance();
     canvas.drawRect(
@@ -1164,10 +1180,7 @@ class AnimatedAlbumCanvas extends StatelessWidget {
             clipBehavior: Clip.antiAlias,
             child: Stack(
               fit: StackFit.expand,
-              children: [
-                _staticArtwork(context, p, hasArt),
-                ?motion,
-              ],
+              children: [_staticArtwork(context, p, hasArt), ?motion],
             ),
           ),
         ),
@@ -1387,9 +1400,7 @@ class _CurvedArtworkBlendPainter extends CustomPainter {
       math.pow(cx / rx, 2) + math.pow(cy / ry, 2),
     );
     final rawStopStart = ((clampedStart * size.height) - cy) / ry;
-    final stopStart = rawStopStart
-        .clamp(topCornerDist + 0.02, 0.94)
-        .toDouble();
+    final stopStart = rawStopStart.clamp(topCornerDist + 0.02, 0.94).toDouble();
 
     const steps = 28;
     final colors = <Color>[
@@ -1492,9 +1503,7 @@ class _MultiColorArtworkBlendPainter extends CustomPainter {
       math.pow(cx / rx, 2) + math.pow(cy / ry, 2),
     );
     final rawStopStart = ((clampedStart * size.height) - cy) / ry;
-    final stopStart = rawStopStart
-        .clamp(topCornerDist + 0.02, 0.94)
-        .toDouble();
+    final stopStart = rawStopStart.clamp(topCornerDist + 0.02, 0.94).toDouble();
 
     // Compute the highest vertical point touched by the gentle outer-edge arc
     // so saveLayer only allocates the lower ~28-32% strip.
@@ -1586,10 +1595,7 @@ class _MultiColorArtworkBlendPainter extends CustomPainter {
       oldDelegate.curveTightness != curveTightness;
 }
 
-/// Full-screen lower backdrop for Full Art Now Playing that continues the
-/// exact horizontal left/center/right seam colors from [heroHeight] and glides
-/// smoothly down through [EdgeBlendPalette.midColor], [deepColor], and
-/// [bottomColor].
+/// Extends the artwork edge colors behind the playback controls.
 class FullArtMultiColorBackdrop extends StatelessWidget {
   const FullArtMultiColorBackdrop({
     super.key,
@@ -1653,33 +1659,6 @@ class _FullArtMultiColorBackdropPainter extends CustomPainter {
           const [0.0, 0.5, 1.0],
         ),
     );
-
-    // 2. Multi-stop vertical cascade deepening smoothly behind title -> seek
-    //    bar -> transport -> velvety tinted near-black at the bottom edge.
-    final midToDeep = Color.lerp(palette.midColor, palette.deepColor, 0.5)!;
-    final deepToBottom = Color.lerp(
-      palette.deepColor,
-      palette.bottomColor,
-      0.5,
-    )!;
-    canvas.drawRect(
-      lowerRect,
-      Paint()
-        ..shader = ui.Gradient.linear(
-          Offset(0, seamY),
-          Offset(0, size.height),
-          [
-            palette.midColor.withValues(alpha: 0.0),
-            palette.midColor.withValues(alpha: 0.55),
-            palette.midColor.withValues(alpha: 0.88),
-            midToDeep.withValues(alpha: 0.96),
-            palette.deepColor,
-            deepToBottom,
-            palette.bottomColor,
-          ],
-          const [0.0, 0.14, 0.28, 0.45, 0.62, 0.82, 1.0],
-        ),
-    );
   }
 
   @override
@@ -1709,8 +1688,7 @@ class _EdgeBlendPaletteTween extends Tween<EdgeBlendPalette> {
   _EdgeBlendPaletteTween({super.begin});
 
   @override
-  EdgeBlendPalette lerp(double t) =>
-      EdgeBlendPalette.lerp(begin!, end!, t);
+  EdgeBlendPalette lerp(double t) => EdgeBlendPalette.lerp(begin!, end!, t);
 }
 
 class _AnimatedEdgeBlendPaletteState
@@ -1719,14 +1697,12 @@ class _AnimatedEdgeBlendPaletteState
 
   @override
   void forEachTween(TweenVisitor<dynamic> visitor) {
-    _tween =
-        visitor(
-              _tween,
-              widget.palette,
-              (dynamic value) =>
-                  _EdgeBlendPaletteTween(begin: value as EdgeBlendPalette),
-            )
-            as _EdgeBlendPaletteTween?;
+    _tween = visitor(
+      _tween,
+      widget.palette,
+      (dynamic value) =>
+          _EdgeBlendPaletteTween(begin: value as EdgeBlendPalette),
+    ) as _EdgeBlendPaletteTween?;
   }
 
   @override

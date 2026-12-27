@@ -136,7 +136,8 @@ class AlbumScanResult {
   factory AlbumScanResult.fromJson(Map<String, dynamic> json) {
     final rawAlbumArtists = json['albumArtists'] as List<dynamic>? ?? const [];
     return AlbumScanResult(
-      releaseType: json['releaseType'] as String? ?? 'Album',
+      releaseType:
+          normalizeReleaseType(json['releaseType'] as String?) ?? 'Album',
       releaseTypeScanVersion: json['releaseTypeScanVersion'] as int? ?? 0,
       genre: json['genre'] as String?,
       albumArtists: rawAlbumArtists
@@ -197,14 +198,18 @@ class ArtistGenreResult {
 
   factory ArtistGenreResult.fromJson(Map<String, dynamic> json) {
     final raw = json['genres'] as List<dynamic>? ?? const [];
+    final retiredPhoto =
+        json['imageSource'] == 'theaudiodb' ||
+        (json['imageVersion'] as int? ?? 0) <
+            CatalogScanService.currentArtistImageVersion;
     return ArtistGenreResult(
       genres: raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(),
       source: json['source'] as String? ?? 'cache',
       scannedAt:
           DateTime.tryParse(json['scannedAt'] as String? ?? '') ??
           DateTime.now(),
-      imagePath: json['imagePath'] as String?,
-      imageSource: json['imageSource'] as String?,
+      imagePath: retiredPhoto ? null : json['imagePath'] as String?,
+      imageSource: retiredPhoto ? null : json['imageSource'] as String?,
       imageVersion: json['imageVersion'] as int? ?? 0,
     );
   }
@@ -226,7 +231,7 @@ class CatalogScanService {
 
   static const int currentReleaseTypeScanVersion = 2;
   static const int currentAnimatedArtworkVersion = 9;
-  static const int currentArtistImageVersion = 2;
+  static const int currentArtistImageVersion = 3;
 
   /// Decodes HTTP responses as UTF-8 regardless of whether the server omits
   /// `charset=utf-8` (Apple Music album HTML sends `Content-Type: text/html`,
@@ -406,7 +411,8 @@ class CatalogScanService {
     final localPath = cached.animatedArtworkPath;
     if (localPath != null && localPath.isNotEmpty) {
       final f = File(localPath);
-      if (!f.existsSync()) return true;
+      if (!f.existsSync())
+        return cached.animatedArtworkStreamUrl?.isNotEmpty != true;
       // Older caches stored a raw fragmented HLS .mp4 without a sibling .m3u8.
       if (localPath.toLowerCase().endsWith('.mp4') &&
           p.basename(localPath).startsWith('am_')) {
@@ -511,9 +517,9 @@ class CatalogScanService {
               res.animatedArtworkStreamUrl!.isNotEmpty);
       if (!hasMotion) continue;
       final cachedArtist = entry.key.substring(prefix.length);
-      final cachedParts = allArtistSearchCandidates(
-        cachedArtist,
-      ).map(normalizeKey).toSet();
+      final cachedParts = allArtistSearchCandidates(cachedArtist)
+          .map(normalizeKey)
+          .toSet();
       if (cachedArtist == normalizeKey(artist) ||
           cachedParts.intersection(artistSet).isNotEmpty) {
         return res;
@@ -1069,8 +1075,7 @@ class CatalogScanService {
               )
               .toList()
             ..sort(
-              (a, b) =>
-                  (b.isExplicit ? 1 : 0).compareTo(a.isExplicit ? 1 : 0),
+              (a, b) => (b.isExplicit ? 1 : 0).compareTo(a.isExplicit ? 1 : 0),
             );
       var offset = 1;
       for (final twin in twins.take(2)) {
@@ -1228,7 +1233,11 @@ class CatalogScanService {
         candidateQueue.isEmpty &&
         itunes.bridgeUrls.isNotEmpty) {
       await runBridgeDiscovery(-1);
-      for (var idx = 0; idx < candidateQueue.length && fetchedCount < 5; idx++) {
+      for (
+        var idx = 0;
+        idx < candidateQueue.length && fetchedCount < 5;
+        idx++
+      ) {
         final found = await inspectCandidateUrl(
           candidateQueue[idx],
           queueIdx: idx,
@@ -1399,6 +1408,7 @@ class CatalogScanService {
       );
       final m3u8File = File(p.join(dir.path, '$stem.m3u8'));
       await m3u8File.writeAsString(rewrittenM3u8, flush: true);
+      _storage.onDownloadCached?.call();
       return m3u8File.path;
     } catch (_) {
       return null;
@@ -1449,7 +1459,7 @@ class CatalogScanService {
   }
 
   /// Auto-searches artist profile portraits — strictly preferring Apple Music
-  /// first and falling back to Deezer / TheAudioDB ONLY when Apple Music
+  /// first and falling back to Deezer ONLY when Apple Music
   /// genuinely has no profile picture available — plus artist genres.
   Future<ArtistGenreResult?> scanArtistProfile({
     required String artist,
@@ -1471,8 +1481,7 @@ class CatalogScanService {
         existing!.imagePath!.isNotEmpty &&
         File(existing.imagePath!).existsSync();
     final needsPortraitRefresh =
-        existing != null &&
-        existing.imageVersion < currentArtistImageVersion;
+        existing != null && existing.imageVersion < currentArtistImageVersion;
     if (!forceRefresh &&
         existing != null &&
         hasValidExistingImage &&
@@ -1502,7 +1511,8 @@ class CatalogScanService {
     // 1A. When we know a local album or song by this artist, query iTunes
     // `entity=song` first to pinpoint the exact Apple Music artist page URL
     // (critical for homonym artists like Future, Joji, NIKI, IVE).
-    final contextHint = (sampleAlbum?.trim().isNotEmpty == true &&
+    final contextHint =
+        (sampleAlbum?.trim().isNotEmpty == true &&
             sampleAlbum!.trim().toLowerCase() != 'unknown album')
         ? sampleAlbum.trim()
         : (sampleTrackTitle?.trim() ?? '');
@@ -1616,6 +1626,7 @@ class CatalogScanService {
 
         final appleImgUrls = extractAppleMusicArtistImageCandidates(
           _decodeBody(pageRes),
+          artist: cleanArtist,
         );
         if (appleImgUrls.isEmpty) {
           applePagesConfirmedNoPhoto = true;
@@ -1635,7 +1646,7 @@ class CatalogScanService {
         applePagesConfirmedNoPhoto = true;
       }
 
-      // Only fall back to Deezer / TheAudioDB when Apple Music was cleanly
+      // Only fall back to Deezer when Apple Music was cleanly
       // checked and genuinely has NO profile picture available (never because
       // of a transient network failure on Apple Music).
       final canUseFallback =
@@ -1673,36 +1684,6 @@ class CatalogScanService {
             }
           }
         } catch (_) {}
-
-        // Source C (Fallback): TheAudioDB public artist photo
-        if (nextImagePath == null) {
-          try {
-            final audioDbUri = Uri.https(
-              'www.theaudiodb.com',
-              '/api/v1/json/2/search.php',
-              {'s': cleanArtist},
-            );
-            final res = await _client
-                .get(audioDbUri, headers: const {'User-Agent': _userAgent})
-                .timeout(_timeout);
-            if (res.statusCode == 200) {
-              final adbUrl = parseAudioDbArtistImageUrl(
-                _decodeBody(res),
-                artist: cleanArtist,
-              );
-              if (adbUrl != null) {
-                final downloaded = await _downloadArtistPortrait(
-                  adbUrl,
-                  cleanArtist,
-                );
-                if (downloaded != null) {
-                  nextImagePath = downloaded;
-                  nextImageSource = 'theaudiodb';
-                }
-              }
-            }
-          } catch (_) {}
-        }
       }
 
       if (nextImagePath != null) {
@@ -1746,9 +1727,13 @@ class CatalogScanService {
       final dir = await _storage.artistCacheDir;
       final ext = imageUrl.toLowerCase().contains('.png') ? 'png' : 'jpg';
       final file = File(
-        p.join(dir.path, '${_hashKey(artistKey(artist))}_v$currentArtistImageVersion.$ext'),
+        p.join(
+          dir.path,
+          '${_hashKey(artistKey(artist))}_v$currentArtistImageVersion.$ext',
+        ),
       );
       await file.writeAsBytes(res.bodyBytes, flush: true);
+      _storage.onDownloadCached?.call();
       return file.path;
     } catch (_) {
       return null;
@@ -1820,9 +1805,10 @@ class CatalogScanService {
       if (targetArtists.contains(normFull)) {
         return 45;
       }
-      final candParts = allArtistSearchCandidates(
-        raw,
-      ).map(_normalizeTitle).where((s) => s.isNotEmpty).toSet();
+      final candParts = allArtistSearchCandidates(raw)
+          .map(_normalizeTitle)
+          .where((s) => s.isNotEmpty)
+          .toSet();
       if (candParts.intersection(targetArtists).isNotEmpty) {
         if (best < 35) best = 35;
         continue;
@@ -1831,9 +1817,8 @@ class CatalogScanService {
         final shorter = normFull.length <= target.length ? normFull : target;
         final longer = normFull.length <= target.length ? target : normFull;
         if (shorter.length >= 4 &&
-            RegExp(
-              '(?:^|\\s)${RegExp.escape(shorter)}(?:\\s|\$)',
-            ).hasMatch(longer)) {
+            RegExp('(?:^|\\s)${RegExp.escape(shorter)}(?:\\s|\$)')
+                .hasMatch(longer)) {
           if (best < 20) best = 20;
         }
       }
@@ -2015,9 +2000,7 @@ class CatalogScanService {
       final artName = map['artistName'] as String? ?? '';
       final rawUrl = (map['collectionViewUrl'] as String? ?? '').trim();
       if (colName.isEmpty || rawUrl.isEmpty) continue;
-      final url = isSongSearchResult
-          ? _normalizeAppleAlbumUrl(rawUrl)
-          : rawUrl;
+      final url = isSongSearchResult ? _normalizeAppleAlbumUrl(rawUrl) : rawUrl;
 
       // 1. Strict edition matching (Deluxe, Taylor's Version, Live, Remix, etc.).
       // For `entity=song` hits, the URL slug is a song title rather than the
@@ -2561,17 +2544,18 @@ class CatalogScanService {
               .map((type) => type.toLowerCase())
               .toSet()
         : const <String>{};
-    final releaseType =
-        specialReleaseTypes.entries
-            .where((entry) => secondaryTypes.contains(entry.key))
-            .firstOrNull
-            ?.value ??
-        specialReleaseTypes[lowerType] ??
-        switch (lowerType) {
-          'single' => 'Single',
-          'ep' => 'EP',
-          _ => 'Album',
-        };
+    final releaseType = isMixtape(lowerType) || secondaryTypes.any(isMixtape)
+        ? 'Album'
+        : specialReleaseTypes.entries
+                  .where((entry) => secondaryTypes.contains(entry.key))
+                  .firstOrNull
+                  ?.value ??
+              specialReleaseTypes[lowerType] ??
+              switch (lowerType) {
+                'single' => 'Single',
+                'ep' => 'EP',
+                _ => 'Album',
+              };
     String? topGenre;
     final rawTags = best['tags'];
     if (rawTags is List && rawTags.isNotEmpty) {
@@ -2662,22 +2646,16 @@ class CatalogScanService {
   parseItunesArtistMatch(String body, {required String artist}) {
     final decoded = jsonDecode(body);
     if (decoded is! Map) {
-      return (
-        genres: const [],
-        artistLinkUrl: null,
-        artistLinkUrls: const [],
-      );
+      return (genres: const [], artistLinkUrl: null, artistLinkUrls: const []);
     }
     final rawResults = decoded['results'];
     if (rawResults is! List || rawResults.isEmpty) {
-      return (
-        genres: const [],
-        artistLinkUrl: null,
-        artistLinkUrls: const [],
-      );
+      return (genres: const [], artistLinkUrl: null, artistLinkUrls: const []);
     }
 
     final target = _normalizeTitle(artist);
+    if (target.isEmpty)
+      return (genres: const [], artistLinkUrl: null, artistLinkUrls: const []);
     final exactUrls = <String>[];
     final seenUrls = <String>{};
     String? exactGenre;
@@ -2701,25 +2679,7 @@ class CatalogScanService {
       );
     }
 
-    final partialUrls = <String>[];
-    String? partialGenre;
-    for (final item in rawResults) {
-      if (item is! Map) continue;
-      final name = _normalizeTitle(item['artistName'] as String? ?? '');
-      if (name.isEmpty) continue;
-      if (name.contains(target) || target.contains(name)) {
-        final url = (item['artistLinkUrl'] as String? ?? '').trim();
-        if (url.isNotEmpty && seenUrls.add(url.toLowerCase())) {
-          partialUrls.add(url);
-        }
-        partialGenre ??= _cleanGenre(item['primaryGenreName'] as String?);
-      }
-    }
-    return (
-      genres: partialGenre != null ? [partialGenre] : const [],
-      artistLinkUrl: partialUrls.firstOrNull,
-      artistLinkUrls: partialUrls,
-    );
+    return (genres: const [], artistLinkUrl: null, artistLinkUrls: const []);
   }
 
   static String? parseItunesSongArtistUrl(
@@ -2731,6 +2691,7 @@ class CatalogScanService {
     final rawResults = decoded['results'];
     if (rawResults is! List || rawResults.isEmpty) return null;
     final target = _normalizeTitle(artist);
+    if (target.isEmpty) return null;
     for (final item in rawResults) {
       if (item is! Map) continue;
       final name = item['artistName'] as String? ?? '';
@@ -2752,25 +2713,12 @@ class CatalogScanService {
 
     final target = _normalizeTitle(artist);
     Map<String, dynamic>? best;
-    var bestScore = -1;
-
     for (final item in data) {
       if (item is! Map) continue;
-      final map = Map<String, dynamic>.from(item);
-      final name = _normalizeTitle(map['name'] as String? ?? '');
-      if (name.isEmpty) continue;
-      var score = 0;
-      if (name == target) {
-        score = 100;
-      } else if (name.contains(target) || target.contains(name)) {
-        score = 50;
-      } else {
-        continue;
-      }
-      if (score > bestScore) {
-        bestScore = score;
-        best = map;
-      }
+      final name = _normalizeTitle(item['name'] as String? ?? '');
+      if (name.isEmpty || name != target) continue;
+      best = Map<String, dynamic>.from(item);
+      break;
     }
     if (best == null) return null;
 
@@ -2802,7 +2750,10 @@ class CatalogScanService {
   /// Extracts ranked Apple Music artist portrait URLs from both
   /// `serialized-server-data` primary artist header artwork AND `og:image`,
   /// skipping Apple's generic logo placeholder when an artist has no portrait.
-  static List<String> extractAppleMusicArtistImageCandidates(String html) {
+  static List<String> extractAppleMusicArtistImageCandidates(
+    String html, {
+    String? artist,
+  }) {
     final out = <String>[];
     final seen = <String>{};
 
@@ -2842,13 +2793,22 @@ class CatalogScanService {
         final decoded = jsonDecode(scriptMatch.group(1)!);
         final sections = _findAppleMusicSections(decoded);
         if (sections != null && sections.isNotEmpty) {
-          for (final rawSec in sections.take(2)) {
+          for (final rawSec in sections) {
             if (rawSec is! Map) continue;
-            final items = rawSec['items'];
-            if (items is! List || items.isEmpty || items.first is! Map) {
+            final sectionId = rawSec['id'].toString().toLowerCase();
+            if (!sectionId.contains('header') && !sectionId.contains('hero'))
               continue;
-            }
+            final items = rawSec['items'];
+            if (items is! List || items.isEmpty || items.first is! Map)
+              continue;
             final header = Map<String, dynamic>.from(items.first as Map);
+            final title = header['title'];
+            if (artist != null &&
+                title is String &&
+                title.trim().isNotEmpty &&
+                _normalizeTitle(title) != _normalizeTitle(artist)) {
+              return const [];
+            }
             for (final artKey in const [
               'artwork',
               'heroArtwork',
@@ -2911,32 +2871,6 @@ class CatalogScanService {
   static String? extractAppleMusicArtistImage(String html) =>
       extractAppleMusicArtistImageCandidates(html).firstOrNull;
 
-  static String? parseAudioDbArtistImageUrl(
-    String body, {
-    required String artist,
-  }) {
-    final decoded = jsonDecode(body);
-    if (decoded is! Map) return null;
-    final artists = decoded['artists'];
-    if (artists is! List || artists.isEmpty) return null;
-
-    final target = _normalizeTitle(artist);
-    for (final item in artists) {
-      if (item is! Map) continue;
-      final name = _normalizeTitle(item['strArtist'] as String? ?? '');
-      if (name != target && !name.contains(target) && !target.contains(name)) {
-        continue;
-      }
-      for (final key in const ['strArtistThumb', 'strArtistFanart']) {
-        final url = (item[key] as String? ?? '').trim();
-        if (url.isNotEmpty && url.startsWith('http')) {
-          return url;
-        }
-      }
-    }
-    return null;
-  }
-
   static String classifyReleaseType({
     required String collectionName,
     int? trackCount,
@@ -2985,7 +2919,9 @@ class CatalogScanService {
           Map<String, dynamic>? headerItem;
           final trackTitles = <String>[];
           final otherVersions =
-              <({String title, String url, int? trackCount, bool isExplicit})>[];
+              <
+                ({String title, String url, int? trackCount, bool isExplicit})
+              >[];
           for (final rawSec in sections) {
             if (rawSec is! Map) continue;
             final sec = Map<String, dynamic>.from(rawSec);
@@ -3017,8 +2953,8 @@ class CatalogScanService {
                 if (ovTitle.isEmpty && ov['titleLinks'] is List) {
                   final links = ov['titleLinks'] as List;
                   if (links.isNotEmpty && links.first is Map) {
-                    ovTitle =
-                        ((links.first as Map)['title'] as String? ?? '').trim();
+                    ovTitle = ((links.first as Map)['title'] as String? ?? '')
+                        .trim();
                   }
                 }
                 if (ovTitle.isEmpty) {
@@ -3069,9 +3005,8 @@ class CatalogScanService {
               headerItem['releaseDate'],
             ]) {
               if (candidateText == null) continue;
-              final ym = RegExp(
-                r'\b(19\d{2}|20\d{2})\b',
-              ).firstMatch(candidateText.toString());
+              final ym = RegExp(r'\b(19\d{2}|20\d{2})\b')
+                  .firstMatch(candidateText.toString());
               if (ym != null) {
                 releaseYear = int.tryParse(ym.group(1)!);
                 break;
@@ -3117,13 +3052,10 @@ class CatalogScanService {
                       key.contains('tall') ||
                       key.contains('3x4') ||
                       key.contains('portrait');
-                  final isSqKey =
-                      key.contains('square') || key.contains('1x1');
+                  final isSqKey = key.contains('square') || key.contains('1x1');
                   collectUrls(
                     entry.value,
-                    preferSquare: isTallKey
-                        ? false
-                        : (preferSquare || isSqKey),
+                    preferSquare: isTallKey ? false : (preferSquare || isSqKey),
                     preferTall: isSqKey ? false : (preferTall || isTallKey),
                   );
                 }
@@ -3213,7 +3145,9 @@ class CatalogScanService {
       tallMotionPlaylistUrls: const <String>[],
       tallBgColor: null,
       otherVersions:
-          const <({String title, String url, int? trackCount, bool isExplicit})>[],
+          const <
+            ({String title, String url, int? trackCount, bool isExplicit})
+          >[],
     );
   }
 

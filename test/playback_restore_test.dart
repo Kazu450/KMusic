@@ -13,6 +13,7 @@ import 'package:kazu_music/screens/collection_detail_screen.dart';
 import 'package:kazu_music/screens/home_shell.dart';
 import 'package:kazu_music/screens/listening_history_screen.dart';
 import 'package:kazu_music/screens/now_playing_screen.dart';
+import 'package:kazu_music/widgets/synced_lyrics_view.dart';
 import 'package:kazu_music/screens/onboarding_screen.dart';
 import 'package:kazu_music/screens/replay_screen.dart';
 import 'package:kazu_music/services/audio_handler.dart';
@@ -581,13 +582,13 @@ void main() {
       );
       await tester.tap(find.text('Lyrics'));
       await tester.pumpAndSettle();
-      expect(find.text('LYRICS'), findsOneWidget);
+      expect(find.byType(SyncedLyricsView), findsOneWidget);
       expect(audioSpecs, findsNothing);
       await systemBack();
-      expect(find.text('LYRICS'), findsNothing);
-      expect(find.byTooltip('Close player'), findsOneWidget);
+      expect(find.byType(SyncedLyricsView), findsNothing);
+      expect(find.byType(NowPlayingScreen), findsOneWidget);
       await systemBack();
-      expect(find.byTooltip('Close player'), findsNothing);
+      expect(find.byType(NowPlayingScreen), findsNothing);
     },
   );
 
@@ -709,12 +710,12 @@ void main() {
     expect(find.text('NOW PLAYING'), findsOneWidget);
     expect(find.text('Standard'), findsOneWidget);
     expect(find.text('Immersive'), findsOneWidget);
-    expect(controller.nowPlayingLayout, NowPlayingLayout.classic);
-
-    await tester.ensureVisible(find.text('Immersive'));
-    await tester.tap(find.text('Immersive'));
-    await tester.pumpAndSettle();
     expect(controller.nowPlayingLayout, NowPlayingLayout.immersive);
+
+    await tester.ensureVisible(find.text('Standard'));
+    await tester.tap(find.text('Standard'));
+    await tester.pumpAndSettle();
+    expect(controller.nowPlayingLayout, NowPlayingLayout.classic);
 
     // Step 3: Permissions.
     await tester.tap(find.text('Continue'));

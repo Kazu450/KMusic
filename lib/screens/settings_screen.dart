@@ -59,21 +59,20 @@ class SettingsScreen extends StatelessWidget {
                   title: 'Now Playing style',
                   subtitle: controller.nowPlayingLayout.label,
                   onTap: () async {
-                    final picked =
-                        await showCleanOptionSheet<NowPlayingLayout>(
-                          context: context,
-                          title: 'Now Playing Style',
-                          selectedValue: controller.nowPlayingLayout,
-                          options: NowPlayingLayout.values
-                              .map(
-                                (s) => CleanSheetOption<NowPlayingLayout>(
-                                  value: s,
-                                  label: s.label,
-                                  subtitle: s.subtitle,
-                                ),
-                              )
-                              .toList(),
-                        );
+                    final picked = await showCleanOptionSheet<NowPlayingLayout>(
+                      context: context,
+                      title: 'Now Playing Style',
+                      selectedValue: controller.nowPlayingLayout,
+                      options: NowPlayingLayout.values
+                          .map(
+                            (s) => CleanSheetOption<NowPlayingLayout>(
+                              value: s,
+                              label: s.label,
+                              subtitle: s.subtitle,
+                            ),
+                          )
+                          .toList(),
+                    );
                     if (picked != null) {
                       await controller.setNowPlayingLayout(picked);
                     }
@@ -202,6 +201,36 @@ class SettingsScreen extends StatelessWidget {
             const SizedBox(height: 4),
             _SettingsGroup(
               children: [
+                _SettingsActionRow(
+                  title: 'Cache limit',
+                  subtitle:
+                      '${StorageService.cacheLimits[controller.cacheLimitMb]} · Downloaded animations, artist photos and lyrics',
+                  onTap: () async {
+                    final selected = await showCleanOptionSheet<int>(
+                      context: context,
+                      title: 'Cache limit',
+                      selectedValue: controller.cacheLimitMb,
+                      options: [
+                        for (final entry in StorageService.cacheLimits.entries)
+                          CleanSheetOption<int>(
+                            value: entry.key,
+                            label: entry.value,
+                            subtitle: entry.key == 1024 ? 'Default' : null,
+                          ),
+                      ],
+                    );
+                    if (selected != null &&
+                        selected != controller.cacheLimitMb) {
+                      await controller.setCacheLimit(selected);
+                    }
+                  },
+                ),
+                Divider(
+                  height: 1,
+                  indent: 16,
+                  endIndent: 16,
+                  color: p.border.withValues(alpha: 0.45),
+                ),
                 _SettingsActionRow(
                   title: 'Scan device music',
                   subtitle: controller.watchedFolders.isEmpty
@@ -444,7 +473,7 @@ class SettingsScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Version 1.2.0 · Local lossless and compressed audio player',
+                        'Version 1.3.0 · Local lossless and compressed audio player',
                         style: TextStyle(fontSize: 12, color: p.textMuted),
                       ),
                     ],
