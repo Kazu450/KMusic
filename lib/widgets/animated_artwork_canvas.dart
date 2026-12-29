@@ -77,6 +77,7 @@ VideoPlayerController _createCanvasVideoController(String source) {
 /// - Prewarm slot: holds the current or next cover until taken or idle.
 class AnimatedCanvasCache {
   static const _idleTimeout = Duration(seconds: 30);
+  static const _nonPlayerIdleTimeout = Duration(seconds: 15);
   static String? _parkedSource;
   static bool _parkedFromPlayer = false;
   static VideoPlayerController? _parkedController;
@@ -85,6 +86,7 @@ class AnimatedCanvasCache {
   static String? _prewarmSource;
   static VideoPlayerController? _prewarmController;
   static String? _prewarmingSource;
+  static Completer<void>? _cancelPrewarm;
   static Future<void>? _prewarmFuture;
   static Timer? _prewarmIdleTimer;
   static int _prewarmToken = 0;
@@ -220,7 +222,10 @@ class AnimatedCanvasCache {
     _parkedIdleTimer?.cancel();
     _parkedIdleTimer = source == _playingSource
         ? null
-        : Timer(_idleTimeout, releaseParked);
+        : Timer(
+            fromPlayer ? _idleTimeout : _nonPlayerIdleTimeout,
+            releaseParked,
+          );
     final old = _parkedController;
     _parkedFromPlayer = fromPlayer;
     _parkedSource = source;
@@ -231,10 +236,18 @@ class AnimatedCanvasCache {
     unawaited(controller.pause());
   }
 
-  /// Pre-initializes ONLY the active track's animated cover paused at
-  /// frame 0 while Now Playing is closed (0% CPU while paused), so opening
-  /// Now Playing after an automatic track advance or song tap is instant.
-  /// Automatically cleared when the app backgrounds.
+  /// Keep a matching in-flight or ready decoder, even across songs on one album.
+  static void selectSource(String? path, {required bool playing}) {
+    final source = path == null || path.isEmpty
+        ? null
+        : _resolvePreferredVideoSource(path);
+    setPlayingSource(playing ? source : null);
+    if (source == null ||
+        (source != _prewarmingSource && source != _prewarmSource)) {
+      releasePrewarm();
+    }
+  }
+
   static void prewarmForClosedPlayer(String? rawPath) {
     if (_nowPlayingOpen) return;
     if (rawPath == null || rawPath.isEmpty) return;
@@ -271,9 +284,11 @@ class AnimatedCanvasCache {
     final token = ++_prewarmToken;
     _prewarmingSource = source;
     final controller = _createCanvasVideoController(source);
+    final cancel = _cancelPrewarm = Completer<void>();
     final future = () async {
       try {
-        await controller.initialize().timeout(const Duration(seconds: 10));
+        await Future.any<void>([controller.initialize(), cancel.future])
+            .timeout(const Duration(seconds: 10));
         if (token != _prewarmToken) {
           await controller.dispose();
           return;
@@ -303,6 +318,7 @@ class AnimatedCanvasCache {
         await controller.dispose();
       } finally {
         if (token == _prewarmToken && _prewarmingSource == source) {
+          _cancelPrewarm = null;
           _prewarmingSource = null;
           _prewarmFuture = null;
         }
@@ -318,8 +334,16 @@ class AnimatedCanvasCache {
     final old = _parkedController;
     _parkedSource = null;
     _parkedController = null;
+    _parkedFromPlayer = false;
     if (old != null) {
       unawaited(old.dispose());
+    }
+  }
+
+  static void releaseNonPlayerParked({String? exceptSource}) {
+    if (!_parkedFromPlayer &&
+        (exceptSource == null || _parkedSource != exceptSource)) {
+      releaseParked();
     }
   }
 
@@ -328,6 +352,8 @@ class AnimatedCanvasCache {
     _prewarmIdleTimer?.cancel();
     _prewarmIdleTimer = null;
     _prewarmToken++;
+    _cancelPrewarm?.complete();
+    _cancelPrewarm = null;
     _prewarmingSource = null;
     _prewarmFuture = null;
     final old = _prewarmController;
@@ -355,6 +381,7 @@ class _VideoCanvas extends StatefulWidget {
     this.fallbackUrl,
     this.keepWarmOnDispose = false,
     this.releaseWhenCovered = false,
+    this.allowParkWhenCovered = true,
     this.prewarmNextPath,
     this.alignment = Alignment.center,
   });
@@ -365,6 +392,7 @@ class _VideoCanvas extends StatefulWidget {
   final String? fallbackUrl;
   final bool keepWarmOnDispose;
   final bool releaseWhenCovered;
+  final bool allowParkWhenCovered;
   final String? prewarmNextPath;
   final AlignmentGeometry alignment;
 
@@ -375,6 +403,9 @@ class _VideoCanvas extends StatefulWidget {
 class _VideoCanvasState extends State<_VideoCanvas>
     with WidgetsBindingObserver, RouteAware {
   VideoPlayerController? _controller;
+  VideoPlayerController? _pendingController;
+  Completer<void>? _pendingCancel;
+  Timer? _initTimeoutTimer;
   String? _activeSource;
   bool _failed = false;
   Timer? _recovery;
@@ -427,8 +458,11 @@ class _VideoCanvasState extends State<_VideoCanvas>
     if (widget.releaseWhenCovered) {
       _initToken++;
       // Park paused for instant handoff when Now Playing opens over Album
-      // Detail for the same album; auto-disposes when replaced or after 12s.
-      _releaseActiveControllerAsync(allowPark: _appResumed);
+      // Detail for the same album; artist video sets allowParkWhenCovered=false
+      // so its hardware decoder is disposed immediately when covered.
+      _releaseActiveControllerAsync(
+        allowPark: widget.allowParkWhenCovered && _appResumed,
+      );
       if (mounted) setState(() {});
     } else {
       _syncPlaybackState();
@@ -526,6 +560,18 @@ class _VideoCanvasState extends State<_VideoCanvas>
 
   void _releaseActiveControllerAsync({bool allowPark = false}) {
     _cancelRecovery();
+    _initTimeoutTimer?.cancel();
+    _initTimeoutTimer = null;
+    final pendingCancel = _pendingCancel;
+    _pendingCancel = null;
+    if (pendingCancel != null && !pendingCancel.isCompleted) {
+      pendingCancel.complete();
+    }
+    final pending = _pendingController;
+    _pendingController = null;
+    if (pending != null) {
+      unawaited(pending.dispose());
+    }
     final old = _controller;
     final oldSource = _activeSource;
     _controller = null;
@@ -635,11 +681,31 @@ class _VideoCanvasState extends State<_VideoCanvas>
 
     _candidateIndex = index;
     final source = _candidates[index];
+    // Free any parked non-player decoder (e.g. a covered artist hero) before
+    // allocating a new decoder for another video so hardware codec slots stay
+    // strictly bounded.
+    AnimatedCanvasCache.releaseNonPlayerParked(exceptSource: source);
     final controller = _createCanvasVideoController(source);
+    final cancel = Completer<void>();
+    _pendingController = controller;
+    _pendingCancel = cancel;
+    _initTimeoutTimer?.cancel();
+    _initTimeoutTimer = Timer(const Duration(seconds: 10), () {
+      if (!cancel.isCompleted) {
+        cancel.completeError(
+          TimeoutException('Video init timed out', const Duration(seconds: 10)),
+        );
+      }
+    });
     try {
-      await controller.initialize().timeout(const Duration(seconds: 10));
-      if (!mounted || !_appResumed || token != _initToken) {
-        unawaited(controller.dispose());
+      await Future.any<void>([controller.initialize(), cancel.future]);
+      _initTimeoutTimer?.cancel();
+      _initTimeoutTimer = null;
+      if (identical(_pendingCancel, cancel)) _pendingCancel = null;
+      final stillPending = identical(_pendingController, controller);
+      if (stillPending) _pendingController = null;
+      if (!stillPending || !mounted || !_appResumed || token != _initToken) {
+        if (stillPending) unawaited(controller.dispose());
         return;
       }
       final val = controller.value;
@@ -651,10 +717,19 @@ class _VideoCanvasState extends State<_VideoCanvas>
         await _tryCandidate(index + 1);
         return;
       }
+      _pendingController = controller;
       await Future.wait([controller.setLooping(true), controller.setVolume(0)]);
-      if (!mounted || !_appResumed || token != _initToken) {
-        unawaited(controller.dispose());
+      final stillPendingAfterSetup = identical(_pendingController, controller);
+      if (stillPendingAfterSetup) _pendingController = null;
+      if (!stillPendingAfterSetup ||
+          !mounted ||
+          !_appResumed ||
+          token != _initToken) {
+        if (stillPendingAfterSetup) unawaited(controller.dispose());
         return;
+      }
+      if (_shouldPlay) {
+        unawaited(controller.play());
       }
       controller.addListener(_onControllerTick);
       _activeSource = source;
@@ -666,7 +741,14 @@ class _VideoCanvasState extends State<_VideoCanvas>
       _syncPlaybackState();
       _maybePrewarmNext();
     } catch (_) {
-      unawaited(controller.dispose());
+      _initTimeoutTimer?.cancel();
+      _initTimeoutTimer = null;
+      if (identical(_pendingCancel, cancel)) _pendingCancel = null;
+      final stillPending = identical(_pendingController, controller);
+      if (stillPending) {
+        _pendingController = null;
+        unawaited(controller.dispose());
+      }
       if (!mounted || token != _initToken) return;
       await _tryCandidate(index + 1);
     }
@@ -1422,6 +1504,7 @@ class FullBleedAnimatedCanvas extends StatelessWidget {
     this.fallbackCanvasUrl,
     this.keepWarmOnDispose = true,
     this.releaseWhenCovered = false,
+    this.allowParkWhenCovered = true,
     this.prewarmNextPath,
     this.alignment = Alignment.topCenter,
     this.builder,
@@ -1433,6 +1516,7 @@ class FullBleedAnimatedCanvas extends StatelessWidget {
   final String? fallbackCanvasUrl;
   final bool keepWarmOnDispose;
   final bool releaseWhenCovered;
+  final bool allowParkWhenCovered;
   final String? prewarmNextPath;
   final AlignmentGeometry alignment;
 
@@ -1486,6 +1570,7 @@ class FullBleedAnimatedCanvas extends StatelessWidget {
         fallbackUrl: fallbackCanvasUrl,
         keepWarmOnDispose: keepWarmOnDispose,
         releaseWhenCovered: releaseWhenCovered,
+        allowParkWhenCovered: allowParkWhenCovered,
         prewarmNextPath: prewarmNextPath,
         alignment: alignment,
         frameBuilder: frame,

@@ -431,6 +431,15 @@ class _CategoryPage extends StatelessWidget {
                       onChanged: controller.setColorMiniPlayer,
                     ),
                   ]),
+                  section('Artist page', [
+                    _SettingsSwitchRow(
+                      title: 'Artist video profiles',
+                      subtitle:
+                          'Stream animated artist headers without saving to storage',
+                      value: controller.artistVideoProfileEnabled,
+                      onChanged: controller.setArtistVideoProfileEnabled,
+                    ),
+                  ]),
                 ],
                 _Category.lyrics => [
                   section('Display', [

@@ -6,6 +6,7 @@ import '../theme/app_tokens.dart';
 class EmptyStateView extends StatelessWidget {
   const EmptyStateView({
     super.key,
+    this.borderless = false,
     required this.title,
     required this.description,
     required this.primaryLabel,
@@ -21,6 +22,8 @@ class EmptyStateView extends StatelessWidget {
   final String? secondaryLabel;
   final VoidCallback? onSecondaryPressed;
 
+  final bool borderless;
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
@@ -34,11 +37,13 @@ class EmptyStateView extends StatelessWidget {
           width: double.infinity,
           constraints: const BoxConstraints(maxWidth: 420),
           padding: EdgeInsets.all(compact ? 18 : 24),
-          decoration: BoxDecoration(
-            color: p.surface,
-            borderRadius: BorderRadius.circular(KazuPalette.radiusCard),
-            border: Border.all(color: p.border, width: 1),
-          ),
+          decoration: borderless
+              ? null
+              : BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(KazuPalette.radiusCard),
+                  border: Border.all(color: p.border, width: 1),
+                ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -66,25 +71,35 @@ class EmptyStateView extends StatelessWidget {
                       (constraints.maxWidth < 250 ||
                           (textScaler.scale(14) > 17 &&
                               constraints.maxWidth < 300));
-                  final primaryBtn = ElevatedButton(
-                    onPressed: onPrimaryPressed,
-                    child: Text(
-                      primaryLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  );
+                  final primaryBtn = borderless
+                      ? TextButton(
+                          onPressed: onPrimaryPressed,
+                          child: Text(primaryLabel),
+                        )
+                      : ElevatedButton(
+                          onPressed: onPrimaryPressed,
+                          child: Text(
+                            primaryLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        );
                   if (!hasSecondary) {
                     return SizedBox(width: double.infinity, child: primaryBtn);
                   }
-                  final secondaryBtn = OutlinedButton(
-                    onPressed: onSecondaryPressed,
-                    child: Text(
-                      secondaryLabel!,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  );
+                  final secondaryBtn = borderless
+                      ? TextButton(
+                          onPressed: onSecondaryPressed,
+                          child: Text(secondaryLabel!),
+                        )
+                      : OutlinedButton(
+                          onPressed: onSecondaryPressed,
+                          child: Text(
+                            secondaryLabel!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        );
                   if (stackButtons) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,

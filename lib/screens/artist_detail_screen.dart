@@ -10,6 +10,7 @@ import 'package:provider/provider.dart';
 import '../models/audio_track.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
+import '../widgets/animated_artwork_canvas.dart';
 import '../widgets/artwork_box.dart';
 import '../widgets/clean_bottom_sheet.dart';
 import '../widgets/clean_toast.dart';
@@ -33,11 +34,23 @@ class ArtistDetailScreen extends StatefulWidget {
 
 class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
   final Random _random = Random();
+  final ScrollController _scrollController = ScrollController();
+  final ValueNotifier<bool> _heroVisible = ValueNotifier<bool>(true);
+  double _heroHeight = 360.0;
   List<String>? _shuffledTrackIds;
   bool _showAllTracks = false;
   bool _fetchingArtistPhoto = false;
+  bool _videoLookupScheduled = false;
   late String _artistId;
   final Set<String> _selectedIds = <String>{};
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final visible = _scrollController.offset < (_heroHeight - 24.0);
+    if (_heroVisible.value != visible) {
+      _heroVisible.value = visible;
+    }
+  }
 
   bool get _isSelecting => _selectedIds.isNotEmpty;
 
@@ -81,20 +94,51 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
   void initState() {
     super.initState();
     _artistId = widget.artist.id;
+    _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final controller = context.read<MusicController>();
       final name = widget.artist.name;
-      if (controller.customArtistPhotoFor(name, artistId: _artistId) == null &&
+      final needsPortrait =
+          controller.customArtistPhotoFor(name, artistId: _artistId) == null &&
           controller.autoFetchedArtistPhotoFor(name, artistId: _artistId) ==
-              null) {
+              null;
+      if (needsPortrait) {
+        if (controller.artistVideoProfileEnabled && controller.options.online) {
+          _videoLookupScheduled = true;
+        }
         controller.fetchArtistProfilePhoto(
           name,
           artistId: _artistId,
           forceRefresh: false,
+          includeVideoProfile: true,
         );
+      } else if (controller.artistVideoProfileEnabled &&
+          controller.options.online) {
+        _videoLookupScheduled = true;
+        controller.ensureArtistVideoProfile(name, artistId: _artistId);
       }
     });
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
+    _heroVisible.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant ArtistDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.artist.id != widget.artist.id) {
+      _artistId = widget.artist.id;
+      _shuffledTrackIds = null;
+      _selectedIds.clear();
+      _videoLookupScheduled = false;
+      _heroVisible.value = true;
+    }
   }
 
   Future<void> _openEditArtist(
@@ -153,7 +197,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
         const CleanSheetOption<String>(
           value: 'fetch_photo',
           label: 'Auto-fetch artist photo',
-          subtitle: 'Automatically find an artist portrait',
+          subtitle: 'Automatically find an artist portrait and video profile',
         ),
         if (hasCustomPhoto)
           const CleanSheetOption<String>(
@@ -186,13 +230,16 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
           final res = await controller.fetchArtistProfilePhoto(
             liveArtist.name,
             artistId: liveArtist.id,
+            includeVideoProfile: true,
           );
           if (context.mounted) {
+            final hasProfile =
+                res?.imagePath != null ||
+                res?.videoProfileStreamUrl != null ||
+                res?.videoProfileWideStreamUrl != null;
             showCleanToast(
               context,
-              res?.imagePath != null
-                  ? 'Artist portrait updated'
-                  : 'No artist portrait found',
+              hasProfile ? 'Artist profile updated' : 'No artist profile found',
             );
           }
         } catch (_) {
@@ -217,6 +264,12 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
           artistId: liveArtist.id,
           clearCustomPhoto: true,
         );
+        if (controller.artistVideoProfileEnabled && controller.options.online) {
+          controller.ensureArtistVideoProfile(
+            liveArtist.name,
+            artistId: liveArtist.id,
+          );
+        }
         if (context.mounted) {
           showCleanToast(context, 'Artist photo reset');
         }
@@ -358,43 +411,116 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
               )
             : const DockedMiniPlayer(),
         body: CustomScrollView(
+          controller: _scrollController,
           slivers: [
             SliverToBoxAdapter(
               child: Builder(
                 builder: (context) {
                   final size = MediaQuery.sizeOf(context);
-                  final heroHeight = size.width > size.height
+                  final isWideHero = size.width > size.height;
+                  final heroHeight = isWideHero
                       ? (size.height * 0.56).clamp(220.0, 380.0)
                       : size.width.clamp(280.0, 460.0);
+                  _heroHeight = heroHeight;
+                  final canStreamVideo =
+                      controller.artistVideoProfileEnabled &&
+                      controller.options.online;
+                  if (!canStreamVideo) {
+                    _videoLookupScheduled = false;
+                  } else if (!_videoLookupScheduled) {
+                    _videoLookupScheduled = true;
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted) return;
+                      controller.ensureArtistVideoProfile(
+                        liveArtist.name,
+                        artistId: liveArtist.id,
+                      );
+                    });
+                  }
+                  final videoStreamUrl = controller.artistVideoStreamUrlFor(
+                    liveArtist.name,
+                    artistId: liveArtist.id,
+                    preferWide: isWideHero,
+                  );
+                  final videoFallbackUrl = controller.artistVideoFallbackUrlFor(
+                    liveArtist.name,
+                    artistId: liveArtist.id,
+                    preferWide: isWideHero,
+                  );
+                  final staticHero = hasPhoto
+                      ? Image.file(
+                          File(artPath),
+                          fit: BoxFit.cover,
+                          alignment: Alignment.topCenter,
+                          cacheWidth:
+                              (size.width *
+                                      MediaQuery.devicePixelRatioOf(context))
+                                  .round()
+                                  .clamp(320, 1080),
+                          filterQuality: FilterQuality.medium,
+                          gaplessPlayback: true,
+                        )
+                      : Container(
+                          color: p.surface,
+                          child: Center(
+                            child: Icon(
+                              Icons.person_rounded,
+                              size: 84,
+                              color: p.iconIdle,
+                            ),
+                          ),
+                        );
                   return SizedBox(
                     height: heroHeight,
                     width: double.infinity,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        if (hasPhoto)
-                          Image.file(
-                            File(artPath),
-                            fit: BoxFit.cover,
-                            cacheWidth:
-                                (size.width *
-                                        MediaQuery.devicePixelRatioOf(context))
-                                    .round()
-                                    .clamp(320, 1080),
-                            filterQuality: FilterQuality.medium,
-                            gaplessPlayback: true,
+                        if (videoStreamUrl != null)
+                          ValueListenableBuilder<bool>(
+                            valueListenable: _heroVisible,
+                            builder: (context, heroVisible, _) =>
+                                FullBleedAnimatedCanvas(
+                                  artworkPath: hasPhoto ? artPath : null,
+                                  customCanvasPath: videoStreamUrl,
+                                  fallbackCanvasUrl: videoFallbackUrl,
+                                  isPlaying: heroVisible,
+                                  keepWarmOnDispose: false,
+                                  releaseWhenCovered: true,
+                                  allowParkWhenCovered: true,
+                                  alignment: Alignment.topCenter,
+                                  builder: (motion) => Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      staticHero,
+                                      AnimatedSwitcher(
+                                        duration: const Duration(
+                                          milliseconds: 150,
+                                        ),
+                                        layoutBuilder: (current, previous) =>
+                                            Stack(
+                                              fit: StackFit.expand,
+                                              children: [...previous, ?current],
+                                            ),
+                                        child: motion != null
+                                            ? SizedBox.expand(
+                                                key: ValueKey(videoStreamUrl),
+                                                child: RepaintBoundary(
+                                                  child: motion,
+                                                ),
+                                              )
+                                            : const SizedBox.shrink(
+                                                key: ValueKey(
+                                                  'artist-static-hero',
+                                                ),
+                                              ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                           )
                         else
-                          Container(
-                            color: p.surface,
-                            child: Center(
-                              child: Icon(
-                                Icons.person_rounded,
-                                size: 84,
-                                color: p.iconIdle,
-                              ),
-                            ),
-                          ),
+                          staticHero,
                         Positioned(
                           top: 0,
                           left: 0,

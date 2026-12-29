@@ -259,6 +259,7 @@ class StorageService {
           _keyEqEnabled,
           _keyAutoFetchLyrics,
           _keyAnimatedCanvas,
+          _keyArtistVideoProfile,
           _keyColorMiniPlayer,
           _keyShowPlayerSpecs,
           _keyPersistentQueue,
@@ -343,6 +344,7 @@ class StorageService {
   static const _keyEqBands = 'kazu_eq_bands';
   static const _keyAutoFetchLyrics = 'kazu_auto_fetch_lyrics';
   static const _keyAnimatedCanvas = 'kazu_animated_canvas';
+  static const _keyArtistVideoProfile = 'kazu_artist_video_profile';
   static const defaultAnimatedArtworkQuality = 1080;
   static const _keyCanvasPrefix = 'kazu_canvas_';
   static const _keyLyricsOffset = 'kazu_lyrics_offset_ms';
@@ -573,6 +575,11 @@ class StorageService {
       _prefs.getBool(_keyAnimatedCanvas) ?? true;
   Future<void> saveAnimatedCanvasEnabled(bool enabled) =>
       _prefs.setBool(_keyAnimatedCanvas, enabled);
+
+  bool loadArtistVideoProfileEnabled() =>
+      _prefs.getBool(_keyArtistVideoProfile) ?? true;
+  Future<void> saveArtistVideoProfileEnabled(bool enabled) =>
+      _prefs.setBool(_keyArtistVideoProfile, enabled);
 
   bool loadTallArtwork() => _prefs.getBool('kmusic_tall_artwork') ?? false;
 

@@ -23,8 +23,10 @@ import 'package:kazu_music/main.dart' show kAudioServiceConfig;
 import 'package:kazu_music/models/audio_track.dart';
 import 'package:kazu_music/models/listening_history.dart';
 import 'package:kazu_music/screens/album_detail_screen.dart';
+import 'package:kazu_music/screens/artist_detail_screen.dart';
 import 'package:kazu_music/screens/collection_detail_screen.dart';
 import 'package:kazu_music/screens/home_shell.dart';
+import 'package:kazu_music/widgets/mini_player.dart';
 import 'package:kazu_music/screens/library_screen.dart';
 import 'package:kazu_music/screens/listening_history_screen.dart';
 import 'package:kazu_music/screens/now_playing_screen.dart';
@@ -41,6 +43,7 @@ import 'package:kazu_music/theme/app_theme.dart';
 import 'package:kazu_music/theme/app_tokens.dart';
 import 'package:kazu_music/widgets/queue_sheet.dart';
 import 'package:kazu_music/widgets/track_tile.dart';
+import 'package:kazu_music/widgets/playback_buttons.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
@@ -97,6 +100,8 @@ void main() {
             source: 'itunes',
             scannedAt: now,
             imageVersion: CatalogScanService.currentArtistImageVersion,
+            videoProfileChecked: true,
+            videoProfileVersion: CatalogScanService.currentArtistVideoVersion,
           ).toJson(),
         },
       });
@@ -959,12 +964,47 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('January $previousYear Rewind'), findsOneWidget);
+    expect(find.text('Plays'), findsOneWidget);
+    expect(find.text('1 play'), findsOneWidget);
+    expect(find.textContaining('1 play'), findsOneWidget);
+    expect(find.text('Play Rewind Story'), findsOneWidget);
+    expect(find.byType(OutlinedButton), findsNothing);
+    expect(find.byType(ElevatedButton), findsNothing);
+    expect(find.byType(ClipOval), findsWidgets);
 
     await tester.tap(find.text('Year'));
     await tester.pumpAndSettle();
     expect(find.text('$previousYear Rewind'), findsOneWidget);
     expect(find.text('January'), findsNothing);
     expect(find.byTooltip('Backup & restore'), findsOneWidget);
+    await tester.binding.setSurfaceSize(const Size(400, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pump();
+    await tester.tap(find.text('Play Rewind Story'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final pages = tester.widget<PageView>(find.byType(PageView)).controller!;
+    Future<void> showSlide(int index) async {
+      pages.jumpToPage(index);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+    }
+
+    await showSlide(1);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('slide_top_artist')),
+        matching: find.byType(ClipOval),
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('1 play'), findsNothing);
+    await showSlide(2);
+    expect(find.textContaining('1 play'), findsOneWidget);
+    await showSlide(3);
+    expect(find.textContaining('1 play'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
   });
 
   testWidgets('listening history shows saved plays newest first', (
@@ -1068,6 +1108,116 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('active'), findsNothing);
     expect(find.text('0 up next'), findsOneWidget);
+  });
+
+  testWidgets('Clearing recent searches requires explicit confirmation', (
+    tester,
+  ) async {
+    final controller = (await tester.runAsync(() async {
+      final (:controller, :handler) = await setupQueue();
+      handler.finishLoad.complete();
+      await controller.initialize();
+      for (final term in ['First query', 'Second query']) {
+        await controller.addRecentSearch(
+          RecentSearchItem(type: RecentSearchType.query, id: term, title: term),
+        );
+      }
+      return controller;
+    }))!;
+    await tester.pumpWidget(
+      ChangeNotifierProvider<MusicController>.value(
+        value: controller,
+        child: MaterialApp(
+          theme: buildKazuTheme(KazuPalette.amoledDark),
+          home: const Scaffold(body: SearchScreen()),
+        ),
+      ),
+    );
+    await tester.tap(find.byType(TextField));
+    await tester.pumpAndSettle();
+    Future<void> openDialog() async {
+      await tester.tap(find.text('Clear recent searches'));
+      await tester.pumpAndSettle();
+      expect(find.text('Clear recent searches?'), findsOneWidget);
+      expect(find.textContaining('2 recent searches'), findsOneWidget);
+      expect(controller.recentSearches, hasLength(2));
+    }
+
+    await openDialog();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    await openDialog();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await openDialog();
+    await tester.tap(find.widgetWithText(TextButton, 'Clear'));
+    await tester.pumpAndSettle();
+    expect(controller.recentSearches, isEmpty);
+    expect(find.text('Clear recent searches'), findsNothing);
+  });
+
+  testWidgets('Search pill and mini-player move smoothly with the keyboard', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 820);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetViewInsets);
+    final controller = (await tester.runAsync(() async {
+      final (:controller, :handler) = await setupQueue();
+      handler.finishLoad.complete();
+      await controller.initialize();
+      return controller;
+    }))!;
+    await tester.pumpWidget(
+      ChangeNotifierProvider<MusicController>.value(
+        value: controller,
+        child: MaterialApp(
+          theme: buildKazuTheme(KazuPalette.amoledDark),
+          home: const HomeShell(),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
+    final field = find.byType(TextField);
+    final player = find.byType(MiniPlayer);
+    double bottom() => tester.getBottomLeft(player).dy;
+    final start = bottom();
+    final left = tester.getTopLeft(field).dx;
+    final borders = tester.widget<TextField>(field).decoration!;
+    for (final border in [borders.enabledBorder, borders.focusedBorder]) {
+      expect(
+        (border as OutlineInputBorder).borderRadius.topLeft.x,
+        greaterThanOrEqualTo(tester.getSize(field).height / 2),
+      );
+    }
+    await tester.tap(field);
+    await tester.pump();
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(bottom(), inExclusiveRange(500, start));
+    final midway = tester.getTopLeft(field).dx;
+    expect(midway, greaterThan(left));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(field).dx, greaterThan(midway));
+    expect(bottom(), closeTo(500, 1));
+    await tester.enterText(field, 'active');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 290);
+    await tester.pump();
+    expect(bottom(), closeTo(530, 1));
+    tester.view.resetViewInsets();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(bottom(), inExclusiveRange(530, start));
+    await tester.pumpAndSettle();
+    expect(bottom(), start);
+    expect(tester.widget<TextField>(field).controller!.text, 'active');
+    await tester.tap(find.byTooltip('Back to browse'));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(field).dx, left);
   });
 
   testWidgets(
@@ -1205,6 +1355,24 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(
+        Theme.of(tester.element(find.text('Songs'))).splashFactory,
+        same(NoSplash.splashFactory),
+      );
+      await tester.tap(find.text('Albums'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Songs'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ShuffleButton>(find.byType(ShuffleButton)).borderless,
+        isTrue,
+      );
+      expect(
+        tester
+            .widgetList<TrackTile>(find.byType(TrackTile))
+            .every((tile) => tile.borderless),
+        isTrue,
+      );
       final listFinder = find.byKey(
         const PageStorageKey<String>('library_songs_list'),
       );
@@ -1585,21 +1753,22 @@ void main() {
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = size;
 
-        Widget wrap(Widget child) => ChangeNotifierProvider<MusicController>.value(
-          value: controller,
-          child: MaterialApp(
-            theme: buildKazuTheme(KazuPalette.amoledDark),
-            home: Builder(
-              builder: (context) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(
-                  textScaler: TextScaler.linear(textScale),
-                  disableAnimations: true,
+        Widget wrap(Widget child) =>
+            ChangeNotifierProvider<MusicController>.value(
+              value: controller,
+              child: MaterialApp(
+                theme: buildKazuTheme(KazuPalette.amoledDark),
+                home: Builder(
+                  builder: (context) => MediaQuery(
+                    data: MediaQuery.of(context).copyWith(
+                      textScaler: TextScaler.linear(textScale),
+                      disableAnimations: true,
+                    ),
+                    child: child,
+                  ),
                 ),
-                child: child,
               ),
-            ),
-          ),
-        );
+            );
 
         final captured = <FlutterErrorDetails>[];
         final prevOnError = FlutterError.onError;
@@ -1811,39 +1980,174 @@ void main() {
     },
   );
 
-  test(
-    'audio service keeps foreground service alive on pause for reliable resumption',
-    () {
-      expect(kAudioServiceConfig.androidStopForegroundOnPause, isFalse);
-      expect(kAudioServiceConfig.androidNotificationOngoing, isFalse);
-    },
-  );
+  test('audio service keeps foreground service alive on pause for reliable resumption', () {
+    expect(kAudioServiceConfig.androidStopForegroundOnPause, isFalse);
+    expect(kAudioServiceConfig.androidNotificationOngoing, isFalse);
+  });
 
-  test(
-    'play resumes the last track and position after unexpected native idle reset',
-    () async {
-      const sessionChannel = MethodChannel('com.ryanheise.audio_session');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        sessionChannel,
-        (call) async => call.method == 'setActive' ? true : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(sessionChannel, null),
-      );
+  test('play resumes the last track and position after unexpected native idle reset', () async {
+    const sessionChannel = MethodChannel('com.ryanheise.audio_session');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      sessionChannel,
+      (call) async => call.method == 'setActive' ? true : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(sessionChannel, null));
 
-      final player = _LifecyclePlayer();
-      final handler = KazuAudioHandler(
-        player: player,
-        focusRequester: () async => true,
-      );
-      addTearDown(handler.disposeHandler);
+    final player = _LifecyclePlayer();
+    final handler = KazuAudioHandler(
+      player: player,
+      focusRequester: () async => true,
+    );
+    addTearDown(handler.disposeHandler);
 
-      AudioTrack mk(String id) => AudioTrack(
-        id: id,
-        filePath: '/music/$id.flac',
-        title: id,
+    AudioTrack mk(String id) => AudioTrack(
+      id: id,
+      filePath: '/music/$id.flac',
+      title: id,
+      artist: 'Artist',
+      album: 'Album',
+      durationMs: 180000,
+      format: 'FLAC',
+      fileSizeBytes: 1024,
+      folderPath: '/music',
+      dateAdded: DateTime(2026),
+    );
+
+    await handler.playTrackList(
+      [mk('first'), mk('second')],
+      initialIndex: 1,
+      autoPlay: true,
+    );
+    player.emitPosition(const Duration(seconds: 42));
+    await Future<void>.delayed(Duration.zero);
+
+    // Simulate Android resetting ExoPlayer to idle after a long lock/background period,
+    // including emitting null index and 0:00 position over the player streams.
+    player.simulateBackgroundIdleReset();
+    await Future<void>.delayed(Duration.zero);
+
+    expect(handler.hasLoadedAudio, isFalse);
+    expect(handler.currentIndex, 1);
+    expect(handler.currentTrack?.id, 'second');
+    expect(handler.livePosition, const Duration(seconds: 42));
+
+    await handler.play();
+    expect(player.loadCalls, 2);
+    expect(player.currentIndex, 1);
+    expect(player.position, const Duration(seconds: 42));
+    expect(player.playing, isTrue);
+  });
+
+  test('MusicController Play stays responsive and resumes second song at 42s after native background reset', () async {
+    const sessionChannel = MethodChannel('com.ryanheise.audio_session');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      sessionChannel,
+      (call) async => call.method == 'setActive' ? true : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(sessionChannel, null));
+
+    SharedPreferences.setMockInitialValues({});
+    final dir = await Directory.systemTemp.createTemp('km_native_reset');
+    addTearDown(() => dir.delete(recursive: true));
+    final storage = StorageService(await SharedPreferences.getInstance(), dir);
+    await storage.saveTagSchemaVersion(StorageService.currentTagSchemaVersion);
+    await storage.saveAutoFetchLyrics(false);
+    final f1 = await File('${dir.path}/first.mp3').writeAsBytes([1]);
+    final f2 = await File('${dir.path}/second.mp3').writeAsBytes([2]);
+    final t1 = AudioTrack(
+      id: 'first',
+      filePath: f1.path,
+      title: 'First',
+      artist: 'Artist',
+      album: 'Album',
+      durationMs: 180000,
+      format: 'MP3',
+      fileSizeBytes: 1,
+      folderPath: dir.path,
+      dateAdded: DateTime(2026),
+    );
+    final t2 = AudioTrack(
+      id: 'second',
+      filePath: f2.path,
+      title: 'Second',
+      artist: 'Artist',
+      album: 'Album',
+      durationMs: 180000,
+      format: 'MP3',
+      fileSizeBytes: 1,
+      folderPath: dir.path,
+      dateAdded: DateTime(2026),
+    );
+    await storage.saveTracks([t1, t2]);
+
+    final player = _LifecyclePlayer();
+    final handler = KazuAudioHandler(
+      player: player,
+      focusRequester: () async => true,
+    );
+    final controller = _LocalMusicController(storage, handler);
+    addTearDown(() async {
+      controller.dispose();
+      await handler.disposeHandler();
+      await storage.loadPlayHistory();
+    });
+
+    await controller.initialize();
+    await controller.playTracks([t1, t2], initialIndex: 1);
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    expect(controller.currentTrack?.id, 'second');
+    expect(player.playing, isTrue);
+
+    player.emitPosition(const Duration(seconds: 42));
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.positionNotifier.value, const Duration(seconds: 42));
+
+    // Background app and simulate Android resetting ExoPlayer with null index & 0:00.
+    controller.onAppBackgrounded();
+    player.simulateBackgroundIdleReset();
+    await Future<void>.delayed(Duration.zero);
+
+    expect(handler.hasLoadedAudio, isFalse);
+    expect(controller.currentTrack?.id, 'second');
+    expect(controller.positionNotifier.value, const Duration(seconds: 42));
+    expect(controller.isPlaying, isFalse);
+
+    // Reopen app and tap Play via MusicController -> resumes second song at 42s.
+    await controller.onAppResumed();
+    await controller.togglePlayPause();
+    expect(player.loadCalls, 2);
+    expect(player.currentIndex, 1);
+    expect(player.position, const Duration(seconds: 42));
+    expect(player.playing, isTrue);
+    expect(controller.currentTrack?.id, 'second');
+  });
+
+  test('transient focus interruption pauses and auto-resumes on gain without stuck loading', () async {
+    const sessionChannel = MethodChannel('com.ryanheise.audio_session');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      sessionChannel,
+      (call) async => call.method == 'setActive' ? true : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(sessionChannel, null));
+
+    final player = _LifecyclePlayer();
+    final handler = KazuAudioHandler(
+      player: player,
+      focusRequester: () async => true,
+    );
+    addTearDown(handler.disposeHandler);
+
+    await handler.playTrackList([
+      AudioTrack(
+        id: 'call-1',
+        filePath: '/music/call.flac',
+        title: 'Song',
         artist: 'Artist',
         album: 'Album',
         durationMs: 180000,
@@ -1851,177 +2155,19 @@ void main() {
         fileSizeBytes: 1024,
         folderPath: '/music',
         dateAdded: DateTime(2026),
-      );
+      ),
+    ]);
+    expect(player.playing, isTrue);
 
-      await handler.playTrackList(
-        [mk('first'), mk('second')],
-        initialIndex: 1,
-        autoPlay: true,
-      );
-      player.emitPosition(const Duration(seconds: 42));
-      await Future<void>.delayed(Duration.zero);
+    handler.handleAndroidAudioFocus(AndroidAudioFocus.lossTransient);
+    await Future<void>.delayed(Duration.zero);
+    expect(player.playing, isFalse);
 
-      // Simulate Android resetting ExoPlayer to idle after a long lock/background period,
-      // including emitting null index and 0:00 position over the player streams.
-      player.simulateBackgroundIdleReset();
-      await Future<void>.delayed(Duration.zero);
-
-      expect(handler.hasLoadedAudio, isFalse);
-      expect(handler.currentIndex, 1);
-      expect(handler.currentTrack?.id, 'second');
-      expect(handler.livePosition, const Duration(seconds: 42));
-
-      await handler.play();
-      expect(player.loadCalls, 2);
-      expect(player.currentIndex, 1);
-      expect(player.position, const Duration(seconds: 42));
-      expect(player.playing, isTrue);
-    },
-  );
-
-  test(
-    'MusicController Play stays responsive and resumes second song at 42s after native background reset',
-    () async {
-      const sessionChannel = MethodChannel('com.ryanheise.audio_session');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        sessionChannel,
-        (call) async => call.method == 'setActive' ? true : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(sessionChannel, null),
-      );
-
-      SharedPreferences.setMockInitialValues({});
-      final dir = await Directory.systemTemp.createTemp('km_native_reset');
-      addTearDown(() => dir.delete(recursive: true));
-      final storage = StorageService(
-        await SharedPreferences.getInstance(),
-        dir,
-      );
-      await storage.saveTagSchemaVersion(
-        StorageService.currentTagSchemaVersion,
-      );
-      await storage.saveAutoFetchLyrics(false);
-      final f1 = await File('${dir.path}/first.mp3').writeAsBytes([1]);
-      final f2 = await File('${dir.path}/second.mp3').writeAsBytes([2]);
-      final t1 = AudioTrack(
-        id: 'first',
-        filePath: f1.path,
-        title: 'First',
-        artist: 'Artist',
-        album: 'Album',
-        durationMs: 180000,
-        format: 'MP3',
-        fileSizeBytes: 1,
-        folderPath: dir.path,
-        dateAdded: DateTime(2026),
-      );
-      final t2 = AudioTrack(
-        id: 'second',
-        filePath: f2.path,
-        title: 'Second',
-        artist: 'Artist',
-        album: 'Album',
-        durationMs: 180000,
-        format: 'MP3',
-        fileSizeBytes: 1,
-        folderPath: dir.path,
-        dateAdded: DateTime(2026),
-      );
-      await storage.saveTracks([t1, t2]);
-
-      final player = _LifecyclePlayer();
-      final handler = KazuAudioHandler(
-        player: player,
-        focusRequester: () async => true,
-      );
-      final controller = _LocalMusicController(storage, handler);
-      addTearDown(() async {
-        controller.dispose();
-        await handler.disposeHandler();
-        await storage.loadPlayHistory();
-      });
-
-      await controller.initialize();
-      await controller.playTracks([t1, t2], initialIndex: 1);
-      await Future<void>.delayed(const Duration(milliseconds: 350));
-      expect(controller.currentTrack?.id, 'second');
-      expect(player.playing, isTrue);
-
-      player.emitPosition(const Duration(seconds: 42));
-      await Future<void>.delayed(Duration.zero);
-      expect(controller.positionNotifier.value, const Duration(seconds: 42));
-
-      // Background app and simulate Android resetting ExoPlayer with null index & 0:00.
-      controller.onAppBackgrounded();
-      player.simulateBackgroundIdleReset();
-      await Future<void>.delayed(Duration.zero);
-
-      expect(handler.hasLoadedAudio, isFalse);
-      expect(controller.currentTrack?.id, 'second');
-      expect(controller.positionNotifier.value, const Duration(seconds: 42));
-      expect(controller.isPlaying, isFalse);
-
-      // Reopen app and tap Play via MusicController -> resumes second song at 42s.
-      await controller.onAppResumed();
-      await controller.togglePlayPause();
-      expect(player.loadCalls, 2);
-      expect(player.currentIndex, 1);
-      expect(player.position, const Duration(seconds: 42));
-      expect(player.playing, isTrue);
-      expect(controller.currentTrack?.id, 'second');
-    },
-  );
-
-  test(
-    'transient focus interruption pauses and auto-resumes on gain without stuck loading',
-    () async {
-      const sessionChannel = MethodChannel('com.ryanheise.audio_session');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        sessionChannel,
-        (call) async => call.method == 'setActive' ? true : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(sessionChannel, null),
-      );
-
-      final player = _LifecyclePlayer();
-      final handler = KazuAudioHandler(
-        player: player,
-        focusRequester: () async => true,
-      );
-      addTearDown(handler.disposeHandler);
-
-      await handler.playTrackList([
-        AudioTrack(
-          id: 'call-1',
-          filePath: '/music/call.flac',
-          title: 'Song',
-          artist: 'Artist',
-          album: 'Album',
-          durationMs: 180000,
-          format: 'FLAC',
-          fileSizeBytes: 1024,
-          folderPath: '/music',
-          dateAdded: DateTime(2026),
-        ),
-      ]);
-      expect(player.playing, isTrue);
-
-      handler.handleAndroidAudioFocus(AndroidAudioFocus.lossTransient);
-      await Future<void>.delayed(Duration.zero);
-      expect(player.playing, isFalse);
-
-      handler.handleAndroidAudioFocus(AndroidAudioFocus.gain);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(player.playing, isTrue);
-      expect(player.volume, 1.0);
-    },
-  );
+    handler.handleAndroidAudioFocus(AndroidAudioFocus.gain);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(player.playing, isTrue);
+    expect(player.volume, 1.0);
+  });
 
   test(
     'Bluetooth disconnect pauses and A2DP reconnect resumes playback reliably',
@@ -2093,67 +2239,62 @@ void main() {
     },
   );
 
-  test(
-    'pausing during buffering clears loading and stalled playback recovers or exits loading',
-    () async {
-      const sessionChannel = MethodChannel('com.ryanheise.audio_session');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        sessionChannel,
-        (call) async => call.method == 'setActive' ? true : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(sessionChannel, null),
-      );
+  test('pausing during buffering clears loading and stalled playback recovers or exits loading', () async {
+    const sessionChannel = MethodChannel('com.ryanheise.audio_session');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      sessionChannel,
+      (call) async => call.method == 'setActive' ? true : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(sessionChannel, null));
 
-      final player = _LifecyclePlayer();
-      final handler = KazuAudioHandler(
-        player: player,
-        focusRequester: () async => true,
-        startupCommandTimeout: const Duration(milliseconds: 40),
-        stallRecoveryTimeout: const Duration(milliseconds: 60),
-      );
-      addTearDown(handler.disposeHandler);
+    final player = _LifecyclePlayer();
+    final handler = KazuAudioHandler(
+      player: player,
+      focusRequester: () async => true,
+      startupCommandTimeout: const Duration(milliseconds: 40),
+      stallRecoveryTimeout: const Duration(milliseconds: 60),
+    );
+    addTearDown(handler.disposeHandler);
 
-      await handler.playTrackList([
-        AudioTrack(
-          id: 'stall-1',
-          filePath: '/music/stall.flac',
-          title: 'Song',
-          artist: 'Artist',
-          album: 'Album',
-          durationMs: 180000,
-          format: 'FLAC',
-          fileSizeBytes: 1024,
-          folderPath: '/music',
-          dateAdded: DateTime(2026),
-        ),
-      ]);
-      expect(player.playing, isTrue);
+    await handler.playTrackList([
+      AudioTrack(
+        id: 'stall-1',
+        filePath: '/music/stall.flac',
+        title: 'Song',
+        artist: 'Artist',
+        album: 'Album',
+        durationMs: 180000,
+        format: 'FLAC',
+        fileSizeBytes: 1024,
+        folderPath: '/music',
+        dateAdded: DateTime(2026),
+      ),
+    ]);
+    expect(player.playing, isTrue);
 
-      // Simulate stalling in buffering while playing -> auto-recovers once.
-      player.emitState(ProcessingState.buffering);
-      await Future<void>.delayed(const Duration(milliseconds: 140));
-      expect(player.stopCalls, 1);
-      expect(player.loadCalls, 2);
-      expect(player.playing, isTrue);
+    // Simulate stalling in buffering while playing -> auto-recovers once.
+    player.emitState(ProcessingState.buffering);
+    await Future<void>.delayed(const Duration(milliseconds: 140));
+    expect(player.stopCalls, 1);
+    expect(player.loadCalls, 2);
+    expect(player.playing, isTrue);
 
-      // Pausing while buffering must immediately exit loading state (no infinite spinner).
-      player.processingState = ProcessingState.buffering;
-      player.emitEvent();
-      await handler.pause();
-      expect(handler.playbackState.value.playing, isFalse);
-      expect(
-        handler.playbackState.value.processingState,
-        isNot(AudioProcessingState.buffering),
-      );
-      expect(
-        handler.playbackState.value.processingState,
-        isNot(AudioProcessingState.loading),
-      );
-    },
-  );
+    // Pausing while buffering must immediately exit loading state (no infinite spinner).
+    player.processingState = ProcessingState.buffering;
+    player.emitEvent();
+    await handler.pause();
+    expect(handler.playbackState.value.playing, isFalse);
+    expect(
+      handler.playbackState.value.processingState,
+      isNot(AudioProcessingState.buffering),
+    );
+    expect(
+      handler.playbackState.value.processingState,
+      isNot(AudioProcessingState.loading),
+    );
+  });
 
   for (final mode in ['enabled', 'disabled', 'full']) {
     test(
@@ -2174,9 +2315,8 @@ void main() {
         await storage.saveCacheLimit(limit);
         if (mode == 'full') {
           final cache = await storage.lyricsCacheDir;
-          final filler = await File(
-            '${cache.path}/filler.bin',
-          ).open(mode: FileMode.write);
+          final filler = await File('${cache.path}/filler.bin')
+              .open(mode: FileMode.write);
           await filler.truncate(100 * 1024 * 1024);
           await filler.close();
           await storage.trimDownloads({});
@@ -2298,117 +2438,117 @@ void main() {
     );
   }
 
-  test(
-    'rapid closed-player skips only prewarm the final track and intentional scans run in background',
-    () async {
-      SharedPreferences.setMockInitialValues({});
-      final dir = await Directory.systemTemp.createTemp('km_rapid_skip');
-      addTearDown(() => dir.delete(recursive: true));
-      final storage = StorageService(
-        await SharedPreferences.getInstance(),
-        dir,
+  test('rapid closed-player skips only prewarm the final track and intentional scans run in background', () async {
+    SharedPreferences.setMockInitialValues({});
+    final dir = await Directory.systemTemp.createTemp('km_rapid_skip');
+    addTearDown(() => dir.delete(recursive: true));
+    final storage = StorageService(await SharedPreferences.getInstance(), dir);
+    await storage.saveTagSchemaVersion(StorageService.currentTagSchemaVersion);
+    await storage.saveAutoFetchLyrics(false);
+
+    final tracks = <AudioTrack>[];
+    final albumCache = <String, dynamic>{};
+    final now = DateTime.now();
+    for (var i = 1; i <= 4; i++) {
+      final audio = await File('${dir.path}/s$i.mp3').writeAsBytes([i]);
+      final video = await File('${dir.path}/v$i.mp4').writeAsBytes([i]);
+      tracks.add(
+        AudioTrack(
+          id: 't$i',
+          filePath: audio.path,
+          title: 'Song $i',
+          artist: 'Artist $i',
+          album: 'Album $i',
+          durationMs: 180000,
+          format: 'MP3',
+          fileSizeBytes: 1,
+          folderPath: dir.path,
+          dateAdded: DateTime(2026),
+        ),
       );
-      await storage.saveTagSchemaVersion(
-        StorageService.currentTagSchemaVersion,
-      );
-      await storage.saveAutoFetchLyrics(false);
+      albumCache['album $i::artist $i'] = AlbumScanResult(
+        releaseType: 'Album',
+        source: 'itunes',
+        scannedAt: now,
+        releaseTypeScanVersion:
+            CatalogScanService.currentReleaseTypeScanVersion,
+        animatedArtworkChecked: true,
+        animatedArtworkQuality: StorageService.defaultAnimatedArtworkQuality,
+        animatedArtworkVersion:
+            CatalogScanService.currentAnimatedArtworkVersion,
+        tallAnimatedArtworkPath: video.path,
+      ).toJson();
+    }
+    await storage.saveTracks(tracks);
+    await storage.saveCatalogScanCache({
+      'albums': albumCache,
+      'artists': <String, dynamic>{},
+    });
 
-      final tracks = <AudioTrack>[];
-      final albumCache = <String, dynamic>{};
-      final now = DateTime.now();
-      for (var i = 1; i <= 4; i++) {
-        final audio = await File('${dir.path}/s$i.mp3').writeAsBytes([i]);
-        final video = await File('${dir.path}/v$i.mp4').writeAsBytes([i]);
-        tracks.add(
-          AudioTrack(
-            id: 't$i',
-            filePath: audio.path,
-            title: 'Song $i',
-            artist: 'Artist $i',
-            album: 'Album $i',
-            durationMs: 180000,
-            format: 'MP3',
-            fileSizeBytes: 1,
-            folderPath: dir.path,
-            dateAdded: DateTime(2026),
-          ),
-        );
-        albumCache['album $i::artist $i'] = AlbumScanResult(
-          releaseType: 'Album',
-          source: 'itunes',
-          scannedAt: now,
-          releaseTypeScanVersion:
-              CatalogScanService.currentReleaseTypeScanVersion,
-          animatedArtworkChecked: true,
-          animatedArtworkQuality: StorageService.defaultAnimatedArtworkQuality,
-          animatedArtworkVersion:
-              CatalogScanService.currentAnimatedArtworkVersion,
-          tallAnimatedArtworkPath: video.path,
-        ).toJson();
-      }
-      await storage.saveTracks(tracks);
-      await storage.saveCatalogScanCache({
-        'albums': albumCache,
-        'artists': <String, dynamic>{},
-      });
-
-      final scanRequests = <Uri>[];
-      final catalog = CatalogScanService(
-        storage,
-        client: MockClient((req) async {
-          scanRequests.add(req.url);
-          return http.Response('{"results":[]}', 200);
-        }),
-      );
-      final originalVideo = VideoPlayerPlatform.instance;
-      final fakeVideo = _FakeCanvasVideoPlatform();
-      VideoPlayerPlatform.instance = fakeVideo;
-      final binding = TestWidgetsFlutterBinding.instance;
-      addTearDown(() async {
-        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        AnimatedCanvasCache.setNowPlayingOpen(false);
-        AnimatedCanvasCache.clearAll();
-        VideoPlayerPlatform.instance = originalVideo;
-        await fakeVideo.events.close();
-      });
-
-      final handler = _RestoringAudioHandler();
-      final controller = _BackgroundTestController(storage, handler, catalog);
-      addTearDown(() async {
-        controller.dispose();
-        await storage.loadPlayHistory();
-        await catalog.flushChanges();
-      });
-
+    final scanRequests = <Uri>[];
+    final catalog = CatalogScanService(
+      storage,
+      client: MockClient((req) async {
+        scanRequests.add(req.url);
+        return http.Response('{"results":[]}', 200);
+      }),
+    );
+    final originalVideo = VideoPlayerPlatform.instance;
+    final fakeVideo = _FakeCanvasVideoPlatform();
+    VideoPlayerPlatform.instance = fakeVideo;
+    final binding = TestWidgetsFlutterBinding.instance;
+    addTearDown(() async {
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      handler.finishLoad.complete();
-      await controller.initialize();
-      await controller.playTracks(tracks, initialIndex: 0);
-      await Future<void>.delayed(const Duration(milliseconds: 280));
-      fakeVideo.creates = 0;
+      AnimatedCanvasCache.setNowPlayingOpen(false);
+      AnimatedCanvasCache.clearAll();
+      VideoPlayerPlatform.instance = originalVideo;
+      await fakeVideo.events.close();
+    });
 
-      // Spam skipNext 3 times faster than the settle window -> only the final track prewarms!
-      await controller.skipNext();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      await controller.skipNext();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      await controller.skipNext();
-      expect(fakeVideo.creates, 0);
+    final handler = _RestoringAudioHandler();
+    final controller = _BackgroundTestController(storage, handler, catalog);
+    addTearDown(() async {
+      controller.dispose();
+      await storage.loadPlayHistory();
+      await catalog.flushChanges();
+    });
 
-      await Future<void>.delayed(const Duration(milliseconds: 320));
-      expect(controller.currentTrack?.id, 't4');
-      expect(fakeVideo.creates, 1);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    handler.finishLoad.complete();
+    await controller.initialize();
+    await controller.playTracks(tracks, initialIndex: 0);
+    await Future<void>.delayed(Duration.zero);
+    expect(fakeVideo.creates, 1, reason: 'Start before audio dispatch');
+    controller.prepareNowPlayingOpen();
+    await Future<void>.delayed(const Duration(milliseconds: 280));
+    expect(
+      fakeVideo.creates,
+      1,
+      reason: 'Opening must share the pending decoder',
+    );
+    fakeVideo.creates = 0;
 
-      // Intentional catalog scan still works even when app is backgrounded.
-      scanRequests.clear();
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      controller.onAppBackgrounded();
-      await controller.runIntentionalCatalogScan(
-        importedPaths: {tracks.first.filePath},
-      );
-      expect(scanRequests, isNotEmpty);
-    },
-  );
+    // Spam skipNext 3 times faster than the settle window -> only the final track prewarms!
+    await controller.skipNext();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await controller.skipNext();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await controller.skipNext();
+    expect(fakeVideo.creates, 0);
+
+    await Future<void>.delayed(const Duration(milliseconds: 320));
+    expect(controller.currentTrack?.id, 't4');
+    expect(fakeVideo.creates, 1);
+
+    // Intentional catalog scan still works even when app is backgrounded.
+    scanRequests.clear();
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    controller.onAppBackgrounded();
+    await controller.runIntentionalCatalogScan(
+      importedPaths: {tracks.first.filePath},
+    );
+    expect(scanRequests, isNotEmpty);
+  });
 
   test(
     'closing the app and resuming the same song keeps 1 play and exact minutes',
@@ -2447,10 +2587,7 @@ void main() {
 
       expect(controller2.playHistory, hasLength(1));
       expect(controller2.playHistory.single.listenedMs, 120000);
-      expect(
-        controller2.replayStatsFor(ReplayPeriod.allTime).totalPlays,
-        1,
-      );
+      expect(controller2.replayStatsFor(ReplayPeriod.allTime).totalPlays, 1);
       expect(
         controller2.replayStatsFor(ReplayPeriod.allTime).totalListenedMs,
         120000,
@@ -2470,47 +2607,44 @@ void main() {
     },
   );
 
-  test(
-    'abrupt close with stale queue position does not double-count minutes on resume',
-    () async {
-      final (:controller, :handler) = await setupQueue();
-      final storage = (controller as _LocalMusicController).storage;
-      handler.finishLoad.complete();
-      await controller.initialize();
+  test('abrupt close with stale queue position does not double-count minutes on resume', () async {
+    final (:controller, :handler) = await setupQueue();
+    final storage = (controller as _LocalMusicController).storage;
+    handler.finishLoad.complete();
+    await controller.initialize();
 
-      // Listen 0:00 -> 1:00 (60s), then background and simulate stale queue at 0:00.
-      handler.playing.add(true);
-      for (var s = 0; s <= 60; s++) {
-        handler.positions.add(Duration(seconds: s));
-      }
-      controller.onAppBackgrounded();
-      await Future<void>.delayed(Duration.zero);
-      await storage.saveQueueState(
-        trackIds: ['older', 'active'],
-        index: 1,
-        positionMs: 0,
-      );
-      controller.dispose();
+    // Listen 0:00 -> 1:00 (60s), then background and simulate stale queue at 0:00.
+    handler.playing.add(true);
+    for (var s = 0; s <= 60; s++) {
+      handler.positions.add(Duration(seconds: s));
+    }
+    controller.onAppBackgrounded();
+    await Future<void>.delayed(Duration.zero);
+    await storage.saveQueueState(
+      trackIds: ['older', 'active'],
+      index: 1,
+      positionMs: 0,
+    );
+    controller.dispose();
 
-      // Reopen app (restarts at 0:00) and play through 0:00 -> 2:00.
-      final handler2 = _RestoringAudioHandler()..finishLoad.complete();
-      final controller2 = _LocalMusicController(storage, handler2);
-      addTearDown(() async {
-        controller2.dispose();
-        await storage.loadPlayHistory();
-      });
-      await controller2.initialize();
+    // Reopen app (restarts at 0:00) and play through 0:00 -> 2:00.
+    final handler2 = _RestoringAudioHandler()..finishLoad.complete();
+    final controller2 = _LocalMusicController(storage, handler2);
+    addTearDown(() async {
+      controller2.dispose();
+      await storage.loadPlayHistory();
+    });
+    await controller2.initialize();
 
-      handler2.playing.add(true);
-      for (var s = 0; s <= 120; s++) {
-        handler2.positions.add(Duration(seconds: s));
-      }
-      handler2.playing.add(false);
+    handler2.playing.add(true);
+    for (var s = 0; s <= 120; s++) {
+      handler2.positions.add(Duration(seconds: s));
+    }
+    handler2.playing.add(false);
 
-      expect(controller2.playHistory, hasLength(1));
-      expect(controller2.playHistory.single.listenedMs, 120000);
-    },
-  );
+    expect(controller2.playHistory, hasLength(1));
+    expect(controller2.playHistory.single.listenedMs, 120000);
+  });
 
   testWidgets(
     'landscape Now Playing lyrics use side-by-side full-height view in Immersive and Classic',
@@ -2564,7 +2698,8 @@ void main() {
           expect(
             captured,
             isEmpty,
-            reason: 'Landscape lyrics overflow in $layout:\n${captured.join('\n')}',
+            reason:
+                'Landscape lyrics overflow in $layout:\n${captured.join('\n')}',
           );
           final lyricsFinder = find.byType(SyncedLyricsView);
           expect(lyricsFinder, findsOneWidget);
@@ -2572,10 +2707,17 @@ void main() {
           expect(
             lyricsSize.height,
             greaterThanOrEqualTo(260),
-            reason: 'Expected tall landscape lyrics pane in $layout, got $lyricsSize',
+            reason:
+                'Expected tall landscape lyrics pane in $layout, got $lyricsSize',
           );
-          expect(find.textContaining('First landscape lyric line'), findsOneWidget);
-          expect(find.textContaining('Second landscape lyric line'), findsOneWidget);
+          expect(
+            find.textContaining('First landscape lyric line'),
+            findsOneWidget,
+          );
+          expect(
+            find.textContaining('Second landscape lyric line'),
+            findsOneWidget,
+          );
         } finally {
           FlutterError.onError = prevOnError;
         }
@@ -2583,6 +2725,494 @@ void main() {
       }
     },
   );
+
+  testWidgets(
+    'Artist video profiles setting toggles in Appearance, persists, and restores from backup',
+    (tester) async {
+      final setup = (await tester.runAsync(() async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final dir = await Directory.systemTemp.createTemp('artist_vid_opt_');
+        addTearDown(() async {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+        final storage = StorageService(prefs, dir);
+        final handler = _RestoringAudioHandler();
+        handler.finishLoad.complete();
+        final controller = _LocalMusicController(storage, handler);
+        await controller.initialize();
+        return (controller: controller, storage: storage, dir: dir);
+      }))!;
+
+      expect(setup.controller.artistVideoProfileEnabled, isTrue);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<MusicController>.value(
+          value: setup.controller,
+          child: MaterialApp(
+            theme: buildKazuTheme(KazuPalette.amoledDark),
+            home: const Scaffold(body: SettingsScreen()),
+          ),
+        ),
+      );
+      await tester.ensureVisible(find.text('Appearance'));
+      await tester.tap(find.text('Appearance'));
+      await tester.pumpAndSettle();
+      expect(find.text('Artist video profiles'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('Artist video profiles'));
+      final toggleSwitch = find.descendant(
+        of: find.ancestor(
+          of: find.text('Artist video profiles'),
+          matching: find.byType(Row),
+        ),
+        matching: find.byType(Switch),
+      );
+      await tester.tap(toggleSwitch);
+      await tester.pumpAndSettle();
+
+      expect(setup.controller.artistVideoProfileEnabled, isFalse);
+      expect(setup.storage.loadArtistVideoProfileEnabled(), isFalse);
+
+      // Export portable preferences while disabled, turn back on, then restore
+      // preferences and confirm `initialize()` loads the restored `false` value.
+      final exported = setup.storage.portableSettings();
+      expect(exported['kazu_artist_video_profile'], isFalse);
+      await tester.runAsync(() async {
+        await setup.controller.setArtistVideoProfileEnabled(true);
+        expect(setup.controller.artistVideoProfileEnabled, isTrue);
+        await setup.storage.restoreSettings(exported);
+        await setup.controller.initialize();
+      });
+      expect(setup.controller.artistVideoProfileEnabled, isFalse);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'ArtistDetailScreen streams Apple Music artist video without downloading and falls back to static portrait',
+    (tester) async {
+      final originalVideo = VideoPlayerPlatform.instance;
+      final fakeVideo = _FakeCanvasVideoPlatform();
+      VideoPlayerPlatform.instance = fakeVideo;
+      addTearDown(() async {
+        AnimatedCanvasCache.clearAll();
+        VideoPlayerPlatform.instance = originalVideo;
+        await fakeVideo.events.close();
+      });
+
+      final billieHtml =
+          '''<html><script id="serialized-server-data">${jsonEncode({
+            'data': [
+              {
+                'data': {
+                  'sections': [
+                    {
+                      'id': 'artists_1065981054_default.marker.ArtistDetailHeader-ArtistDetailHeader',
+                      'itemKind': 'artistDetailHeader',
+                      'items': [
+                        {
+                          'title': 'Billie Eilish',
+                          'videoArtwork': {
+                            'dictionary': {
+                              'motionArtistSquare1x1': {'video': 'https://mvod.itunes.apple.com/artist/billie_master.m3u8'},
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          })}</script></html>''';
+      final staticOnlyHtml =
+          '''<html><script id="serialized-server-data">${jsonEncode({
+            'data': [
+              {
+                'data': {
+                  'sections': [
+                    {
+                      'id': 'artists_999_default.marker.ArtistDetailHeader-ArtistDetailHeader',
+                      'itemKind': 'artistDetailHeader',
+                      'items': [
+                        {'title': 'Static Artist', 'videoArtwork': null, 'wideVideoArtwork': null},
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          })}</script></html>''';
+
+      final mockClient = MockClient((request) async {
+        final u = request.url.toString();
+        if (u.endsWith('.mp4')) {
+          fail('ArtistDetailScreen must stream only and never fetch .mp4: $u');
+        }
+        if (request.url.host == 'itunes.apple.com') {
+          final term = (request.url.queryParameters['term'] ?? '')
+              .toLowerCase();
+          if (term.contains('billie')) {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'artistName': 'Billie Eilish',
+                    'primaryGenreName': 'Alternative',
+                    'artistLinkUrl': 'https://music.apple.com/us/artist/billie-eilish/1065981054',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (term.contains('static')) {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'artistName': 'Static Artist',
+                    'primaryGenreName': 'Indie',
+                    'artistLinkUrl':
+                        'https://music.apple.com/us/artist/static-artist/999',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+        }
+        if (u.contains('/1065981054')) {
+          return http.Response.bytes(utf8.encode(billieHtml), 200);
+        }
+        if (u.contains('/999')) {
+          return http.Response.bytes(utf8.encode(staticOnlyHtml), 200);
+        }
+        if (u == 'https://mvod.itunes.apple.com/artist/billie_master.m3u8') {
+          return http.Response('''#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3900000,VIDEO-RANGE=SDR,CODECS="avc1.640020",RESOLUTION=1080x1080
+billie_1080.m3u8
+''', 200);
+        }
+        if (u == 'https://mvod.itunes.apple.com/artist/billie_1080.m3u8') {
+          return http.Response('''#EXTM3U
+#EXT-X-MAP:URI="billie.mp4",BYTERANGE="512@0"
+#EXTINF:3.5,
+billie.mp4
+#EXT-X-ENDLIST
+''', 200);
+        }
+        return http.Response('{}', 404);
+      });
+
+      final env = (await tester.runAsync(() async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final dir = await Directory.systemTemp.createTemp('artist_detail_vid_');
+        addTearDown(() async {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+        final f1 = File('${dir.path}/b1.mp3')..writeAsStringSync('a');
+        final f2 = File('${dir.path}/s1.mp3')..writeAsStringSync('b');
+        final storage = StorageService(prefs, dir);
+        await storage.saveTagSchemaVersion(
+          StorageService.currentTagSchemaVersion,
+        );
+        await storage.saveTracks([
+          AudioTrack(
+            id: 't1',
+            title: 'Birds of a Feather',
+            artist: 'Billie Eilish',
+            album: 'HIT ME HARD AND SOFT',
+            filePath: f1.path,
+            folderPath: dir.path,
+            fileSizeBytes: 1024,
+            dateAdded: DateTime(2026),
+            durationMs: 210000,
+            format: 'MP3',
+          ),
+          AudioTrack(
+            id: 't2',
+            title: 'Quiet Song',
+            artist: 'Static Artist',
+            album: 'Stillness',
+            filePath: f2.path,
+            folderPath: dir.path,
+            fileSizeBytes: 1024,
+            dateAdded: DateTime(2026),
+            durationMs: 190000,
+            format: 'MP3',
+          ),
+        ]);
+        final catalog = CatalogScanService(storage, client: mockClient);
+        final handler = _RestoringAudioHandler();
+        handler.finishLoad.complete();
+        final controller = _BackgroundTestController(storage, handler, catalog);
+        addTearDown(controller.dispose);
+        await controller.initialize();
+        // Discover artist video profiles via the real stream-only controller
+        // path inside runAsync so disk JSON cache Isolate.run completes cleanly.
+        await controller.ensureArtistVideoProfile('Billie Eilish');
+        await controller.ensureArtistVideoProfile('Static Artist');
+        return (controller: controller, dir: dir);
+      }))!;
+
+      final billie = env.controller.artists.firstWhere(
+        (a) => a.name == 'Billie Eilish',
+      );
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        ChangeNotifierProvider<MusicController>.value(
+          value: env.controller,
+          child: MaterialApp(
+            navigatorKey: navKey,
+            navigatorObservers: [appRouteObserver],
+            theme: buildKazuTheme(KazuPalette.amoledDark),
+            home: ArtistDetailScreen(artist: billie),
+          ),
+        ),
+      );
+      await tester.pump();
+      fakeVideo.events.add(
+        VideoEvent(
+          eventType: VideoEventType.initialized,
+          duration: const Duration(seconds: 10),
+          size: const Size(1080, 1080),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(fakeVideo.creates, 1);
+      expect(
+        fakeVideo.createdUris.single,
+        'https://mvod.itunes.apple.com/artist/billie_1080.m3u8',
+      );
+      expect(find.byType(FullBleedAnimatedCanvas), findsOneWidget);
+
+      // Zero video files saved to app storage.
+      final mediaFiles = env.dir
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.mp4') || f.path.endsWith('.m3u8'))
+          .toList();
+      expect(mediaFiles, isEmpty);
+
+      // Covering ArtistDetailScreen briefly with a static route pauses & parks
+      // the decoder so returning within 15s resumes in 0ms without re-creating
+      // a new player.
+      navKey.currentState!.push(
+        MaterialPageRoute<void>(builder: (_) => const Scaffold()),
+      );
+      await tester.pumpAndSettle();
+      navKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(fakeVideo.creates, 1);
+
+      // Staying covered past the 15s non-player cap automatically disposes the
+      // parked artist decoder so memory & codec slots are freed cleanly.
+      final disposalsBeforeExpiry = fakeVideo.disposals;
+      navKey.currentState!.push(
+        MaterialPageRoute<void>(builder: (_) => const Scaffold()),
+      );
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 15));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(fakeVideo.disposals, greaterThan(disposalsBeforeExpiry));
+
+      // Popping back starts a fresh stream; turning the setting OFF while it
+      // is still initializing cancels and disposes it immediately.
+      final disposalsBeforePop = fakeVideo.disposals;
+      navKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(fakeVideo.creates, 2);
+
+      // Turning Artist video profiles OFF immediately cancels/disposes even
+      // an in-flight initializing decoder and falls back to static portrait.
+      await env.controller.setArtistVideoProfileEnabled(false);
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(find.byType(FullBleedAnimatedCanvas), findsNothing);
+      expect(fakeVideo.disposals, greaterThan(disposalsBeforePop));
+
+      // Turning back ON with Wi-Fi-only while offline blocks streaming cleanly.
+      await env.controller.setArtistVideoProfileEnabled(true);
+      await env.controller.setOption('wifi', true);
+      await tester.pump();
+      expect(find.byType(FullBleedAnimatedCanvas), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await env.controller.setOption('wifi', false);
+
+      // Artist without Apple Music video falls back cleanly to static profile
+      // without creating any video player.
+      final createsBeforeStatic = fakeVideo.creates;
+      final staticArtist = env.controller.artists.firstWhere(
+        (a) => a.name == 'Static Artist',
+      );
+      await tester.pumpWidget(
+        ChangeNotifierProvider<MusicController>.value(
+          value: env.controller,
+          child: MaterialApp(
+            theme: buildKazuTheme(KazuPalette.amoledDark),
+            home: ArtistDetailScreen(
+              key: ValueKey(staticArtist.id),
+              artist: staticArtist,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(fakeVideo.creates, createsBeforeStatic);
+      expect(find.byType(FullBleedAnimatedCanvas), findsNothing);
+      expect(find.text('Static Artist'), findsWidgets);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  test('autoScanCatalog pre-discovers artist video stream URLs without downloading media files', () async {
+    SharedPreferences.setMockInitialValues({});
+    final dir = await Directory.systemTemp.createTemp('km_artist_predisc_');
+    addTearDown(() async {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    });
+    final storage = StorageService(await SharedPreferences.getInstance(), dir);
+    await storage.saveTagSchemaVersion(StorageService.currentTagSchemaVersion);
+    final song = await File('${dir.path}/b.mp3').writeAsBytes([1]);
+    final portrait = await File('${dir.path}/billie.jpg').writeAsBytes([2]);
+    await storage.saveTracks([
+      AudioTrack(
+        id: 'b1',
+        filePath: song.path,
+        title: 'Lunch',
+        artist: 'Billie Eilish',
+        album: 'HIT ME HARD AND SOFT',
+        durationMs: 180000,
+        format: 'MP3',
+        fileSizeBytes: 1,
+        folderPath: dir.path,
+        dateAdded: DateTime(2026),
+      ),
+    ]);
+    final now = DateTime.now();
+    // Pre-existing library artist who already has a cached static portrait
+    // and genre, but hasn't had videoProfileChecked yet.
+    await storage.saveCatalogScanCache({
+      'symbolAlbumsV1': true,
+      'albums': {
+        'hit me hard and soft::billie eilish': AlbumScanResult(
+          releaseType: 'Album',
+          source: 'itunes',
+          scannedAt: now,
+          releaseTypeScanVersion:
+              CatalogScanService.currentReleaseTypeScanVersion,
+          animatedArtworkChecked: true,
+          animatedArtworkQuality: StorageService.defaultAnimatedArtworkQuality,
+          animatedArtworkVersion:
+              CatalogScanService.currentAnimatedArtworkVersion,
+        ).toJson(),
+      },
+      'artists': {
+        'billie eilish': ArtistGenreResult(
+          genres: ['Alternative'],
+          source: 'itunes',
+          scannedAt: now,
+          imagePath: portrait.path,
+          imageSource: 'apple_music',
+          imageVersion: CatalogScanService.currentArtistImageVersion,
+        ).toJson(),
+      },
+    });
+
+    final html =
+        '''<html><script id="serialized-server-data">${jsonEncode({
+          'data': [
+            {
+              'data': {
+                'sections': [
+                  {
+                    'id': 'artists_1065981054_default.marker.ArtistDetailHeader-ArtistDetailHeader',
+                    'itemKind': 'artistDetailHeader',
+                    'items': [
+                      {
+                        'title': 'Billie Eilish',
+                        'videoArtwork': {
+                          'dictionary': {
+                            'motionArtistSquare1x1': {'video': 'https://mvod.itunes.apple.com/a/master.m3u8'},
+                          },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        })}</script></html>''';
+
+    final catalog = CatalogScanService(
+      storage,
+      client: MockClient((req) async {
+        final u = req.url.toString();
+        if (u.endsWith('.mp4')) {
+          fail('Pre-discovery must never download .mp4 video bytes: $u');
+        }
+        if (req.url.host == 'itunes.apple.com') {
+          return http.Response(
+            jsonEncode({
+              'resultCount': 1,
+              'results': [
+                {
+                  'artistName': 'Billie Eilish',
+                  'primaryGenreName': 'Alternative',
+                  'artistLinkUrl': 'https://music.apple.com/us/artist/billie-eilish/1065981054',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (u.contains('/1065981054')) {
+          return http.Response.bytes(utf8.encode(html), 200);
+        }
+        if (u == 'https://mvod.itunes.apple.com/a/master.m3u8') {
+          return http.Response('''#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3900000,VIDEO-RANGE=SDR,CODECS="avc1.640020",RESOLUTION=1080x1080
+sq_1080.m3u8
+''', 200);
+        }
+        if (u == 'https://mvod.itunes.apple.com/a/sq_1080.m3u8') {
+          return http.Response(
+            '#EXTM3U\n#EXTINF:3.5,\nsq.mp4\n#EXT-X-ENDLIST\n',
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      }),
+    );
+
+    final controller = _MetadataController(storage, catalog);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    await controller.firstScan.future.timeout(const Duration(seconds: 5));
+
+    expect(
+      controller.artistVideoStreamUrlFor('Billie Eilish'),
+      'https://mvod.itunes.apple.com/a/sq_1080.m3u8',
+    );
+    final mediaFiles = dir
+        .listSync(recursive: true)
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.mp4') || f.path.endsWith('.m3u8'))
+        .toList();
+    expect(mediaFiles, isEmpty);
+  });
 }
 
 class _LifecyclePlayer extends Fake implements AudioPlayer {
@@ -2769,6 +3399,9 @@ class _LifecyclePlayer extends Fake implements AudioPlayer {
 class _FakeCanvasVideoPlatform extends VideoPlayerPlatform {
   int creates = 0;
   int disposals = 0;
+  int plays = 0;
+  int pauses = 0;
+  final List<String?> createdUris = <String?>[];
   final events = StreamController<VideoEvent>.broadcast();
 
   @override
@@ -2776,8 +3409,11 @@ class _FakeCanvasVideoPlatform extends VideoPlayerPlatform {
   @override
   Future<void> setMixWithOthers(bool mixWithOthers) async {}
   @override
-  Future<int?> createWithOptions(VideoCreationOptions options) async =>
-      ++creates;
+  Future<int?> createWithOptions(VideoCreationOptions options) async {
+    createdUris.add(options.dataSource.uri);
+    return ++creates;
+  }
+
   @override
   Stream<VideoEvent> videoEventsFor(int playerId) => events.stream;
   @override
@@ -2792,9 +3428,15 @@ class _FakeCanvasVideoPlatform extends VideoPlayerPlatform {
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async {}
   @override
-  Future<void> pause(int playerId) async {}
+  Future<void> pause(int playerId) async {
+    pauses++;
+  }
+
   @override
-  Future<void> play(int playerId) async {}
+  Future<void> play(int playerId) async {
+    plays++;
+  }
+
   @override
   Future<Duration> getPosition(int playerId) async => Duration.zero;
   @override

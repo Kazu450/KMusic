@@ -250,8 +250,23 @@ class SearchScreenState extends State<SearchScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Row(
                 children: [
-                  if (_isSearchActive)
-                    Padding(
+                  TweenAnimationBuilder<double>(
+                    tween: Tween(end: _isSearchActive ? 1.0 : 0.0),
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 230),
+                    curve: Curves.easeOutCubic,
+                    builder: (_, progress, child) {
+                      if (progress == 0) return const SizedBox.shrink();
+                      return ClipRect(
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          widthFactor: progress,
+                          child: Opacity(opacity: progress, child: child),
+                        ),
+                      );
+                    },
+                    child: Padding(
                       padding: const EdgeInsets.only(right: 4),
                       child: IconButton(
                         onPressed: _exitSearchMode,
@@ -261,12 +276,9 @@ class SearchScreenState extends State<SearchScreen> {
                           color: p.iconActive,
                         ),
                         tooltip: 'Back to browse',
-                        constraints: const BoxConstraints(
-                          minWidth: 36,
-                          minHeight: 36,
-                        ),
                       ),
                     ),
+                  ),
                   Expanded(
                     child: TextField(
                       controller: _textController,
@@ -281,10 +293,32 @@ class SearchScreenState extends State<SearchScreen> {
                       textInputAction: TextInputAction.search,
                       decoration: InputDecoration(
                         hintText: 'Songs, artists, albums, playlists',
-                        prefixIcon: Icon(
-                          Icons.search_rounded,
-                          size: 18,
-                          color: p.iconIdle,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 14,
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(100),
+                          borderSide: BorderSide(color: p.inputBorder),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(100),
+                          borderSide: BorderSide(
+                            color: p.brandAccent,
+                            width: 1.5,
+                          ),
+                        ),
+                        prefixIcon: AnimatedScale(
+                          scale: _isSearchActive ? 1.1 : 1,
+                          duration: MediaQuery.disableAnimationsOf(context)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 200),
+                          curve: Curves.easeOutCubic,
+                          child: Icon(
+                            Icons.search_rounded,
+                            size: 20,
+                            color: _isSearchActive ? p.iconActive : p.iconIdle,
+                          ),
                         ),
                         suffixIcon: _query.isNotEmpty
                             ? IconButton(
@@ -363,7 +397,7 @@ class SearchScreenState extends State<SearchScreen> {
     final recents = controller.recentSearches;
     if (recents.isEmpty) {
       return Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 32),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -412,11 +446,13 @@ class SearchScreenState extends State<SearchScreen> {
                 if (await confirmRemoval(
                       context,
                       'Clear recent searches?',
-                      'All recent search entries will be removed.',
+                      recents.length == 1
+                          ? 'This will remove 1 recent search. You can’t undo this.'
+                          : 'This will remove all ${recents.length} recent searches. You can’t undo this.',
                       'Clear',
                     ) &&
                     context.mounted) {
-                  controller.clearRecentSearches();
+                  await controller.clearRecentSearches();
                 }
               },
               child: Text(
@@ -658,9 +694,7 @@ class SearchScreenState extends State<SearchScreen> {
             final textScaler = MediaQuery.textScalerOf(context);
             final extent = math.max(
               74.0,
-              (34.0 +
-                      textScaler.scale(15) * 1.3 +
-                      textScaler.scale(12) * 1.3)
+              (34.0 + textScaler.scale(15) * 1.3 + textScaler.scale(12) * 1.3)
                   .ceilToDouble(),
             );
             return GridView.builder(

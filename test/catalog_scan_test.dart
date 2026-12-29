@@ -2591,5 +2591,367 @@ tall_1080_avc.mp4
       );
       expect(cached.tallAnimatedArtworkBgColor, '1a0904');
     });
+
+    test(
+      'extractAppleMusicArtistVideoCandidates extracts only primary artist header video and rejects mismatches or album leaks',
+      () {
+        final withVideoHtml =
+            '''<html><script id="serialized-server-data">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id':
+                            'artists_1065981054_default.marker.ArtistDetailHeader-ArtistDetailHeader',
+                        'itemKind': 'artistDetailHeader',
+                        'items': [
+                          {
+                            'title': 'Billie Eilish',
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionArtistSquare1x1': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/artist/billie_sq.m3u8',
+                                },
+                              },
+                            },
+                            'wideVideoArtwork': {
+                              'dictionary': {
+                                'motionArtistWide16x9': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/artist/billie_wide.m3u8',
+                                },
+                                'motionArtistFullscreen16x9': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/artist/billie_fs.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'latest-release-section',
+                        'itemKind': 'lockup',
+                        'items': [
+                          {
+                            'title': 'Some Album',
+                            'videoArtwork': {
+                              'video':
+                                  'https://mvod.itunes.apple.com/album/leak.m3u8',
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        final extracted =
+            CatalogScanService.extractAppleMusicArtistVideoCandidates(
+              withVideoHtml,
+              artist: 'Billie Eilish',
+            );
+        expect(extracted.artistMatched, isTrue);
+        expect(extracted.squareMasterUrls, [
+          'https://mvod.itunes.apple.com/artist/billie_sq.m3u8',
+        ]);
+        expect(extracted.wideMasterUrls, [
+          'https://mvod.itunes.apple.com/artist/billie_fs.m3u8',
+          'https://mvod.itunes.apple.com/artist/billie_wide.m3u8',
+        ]);
+
+        // Wrong artist name (homonym safety) must be rejected.
+        final wrongArtist =
+            CatalogScanService.extractAppleMusicArtistVideoCandidates(
+              withVideoHtml,
+              artist: 'Different Artist',
+            );
+        expect(wrongArtist.artistMatched, isFalse);
+        expect(wrongArtist.squareMasterUrls, isEmpty);
+        expect(wrongArtist.wideMasterUrls, isEmpty);
+
+        // Artist with videoArtwork: null must NOT leak album motion URLs from
+        // lower sections on the page.
+        final noVideoHtml =
+            '''<html><script id="serialized-server-data">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id':
+                            'artists_159260351_default.marker.ArtistDetailHeader-ArtistDetailHeader',
+                        'itemKind': 'artistDetailHeader',
+                        'items': [
+                          {
+                            'title': 'Taylor Swift',
+                            'videoArtwork': null,
+                            'wideVideoArtwork': null,
+                          },
+                        ],
+                      },
+                      {
+                        'id': 'essential-albums',
+                        'itemKind': 'albumLockup',
+                        'items': [
+                          {
+                            'videoArtwork': {
+                              'video':
+                                  'https://mvod.itunes.apple.com/album/lover_cover.m3u8',
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        final noVideo =
+            CatalogScanService.extractAppleMusicArtistVideoCandidates(
+              noVideoHtml,
+              artist: 'Taylor Swift',
+            );
+        expect(noVideo.artistMatched, isTrue);
+        expect(noVideo.squareMasterUrls, isEmpty);
+        expect(noVideo.wideMasterUrls, isEmpty);
+      },
+    );
+
+    test(
+      'rankArtistVideoVariantUrls picks 1080p SDR AVC moderate-bitrate variant for square and wide',
+      () {
+        const squareMaster = '''#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=5119450,VIDEO-RANGE=SDR,CODECS="avc1.640020",RESOLUTION=1080x1080
+sq_1080_hi.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3913082,VIDEO-RANGE=SDR,CODECS="avc1.640020",RESOLUTION=1080x1080
+sq_1080_mid.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2800000,VIDEO-RANGE=PQ,CODECS="avc1.640020",RESOLUTION=1080x1080
+sq_1080_hdr.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2100000,VIDEO-RANGE=SDR,CODECS="hvc1.2.20000000.L123.B0",RESOLUTION=1080x1080
+sq_1080_hevc.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2867534,VIDEO-RANGE=SDR,CODECS="avc1.64001f",RESOLUTION=960x960
+sq_960.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=12000000,VIDEO-RANGE=SDR,CODECS="hvc1.2.20000000.H150.B0",RESOLUTION=2160x2160
+sq_4k.m3u8
+''';
+        final rankedSq = CatalogScanService.rankArtistVideoVariantUrls(
+          squareMaster,
+          baseUri: Uri.parse('https://mvod.itunes.apple.com/a/master.m3u8'),
+          preferWide: false,
+        );
+        expect(
+          rankedSq.first,
+          'https://mvod.itunes.apple.com/a/sq_1080_mid.m3u8',
+        );
+        expect(rankedSq, isNot(contains(endsWith('sq_4k.m3u8'))));
+
+        const wideMaster = '''#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=10003623,VIDEO-RANGE=SDR,CODECS="avc1.640028",RESOLUTION=1920x1080
+w_1080_hi.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3912133,VIDEO-RANGE=SDR,CODECS="avc1.640028",RESOLUTION=1920x1080
+w_1080_mid.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2953350,VIDEO-RANGE=SDR,CODECS="avc1.64001f",RESOLUTION=1280x720
+w_720.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=20708502,VIDEO-RANGE=SDR,CODECS="hvc1.2.20000000.H150.B0",RESOLUTION=3840x2160
+w_4k.m3u8
+''';
+        final rankedWide = CatalogScanService.rankArtistVideoVariantUrls(
+          wideMaster,
+          baseUri: Uri.parse('https://mvod.itunes.apple.com/w/master.m3u8'),
+          preferWide: true,
+        );
+        expect(
+          rankedWide.first,
+          'https://mvod.itunes.apple.com/w/w_1080_mid.m3u8',
+        );
+        expect(rankedWide, isNot(contains(endsWith('w_4k.m3u8'))));
+
+        // Strict 1080p hard cap: master playlists offering ONLY >1080p streams
+        // (1440p / 4K) must return empty rather than exceeding 1080p.
+        const above1080Only = '''#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=12000000,VIDEO-RANGE=SDR,CODECS="avc1.640028",RESOLUTION=2560x1440
+w_1440.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=20000000,VIDEO-RANGE=SDR,CODECS="hvc1.2.20000000.H150.B0",RESOLUTION=3840x2160
+w_4k.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=15000000,VIDEO-RANGE=SDR,CODECS="avc1.640028",RESOLUTION=2160x2160
+sq_4k.m3u8
+''';
+        expect(
+          CatalogScanService.rankArtistVideoVariantUrls(
+            above1080Only,
+            preferWide: false,
+          ),
+          isEmpty,
+        );
+        expect(
+          CatalogScanService.rankArtistVideoVariantUrls(
+            above1080Only,
+            preferWide: true,
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'scanArtistVideoProfile streams only, never saves video files to storage, and works with cache disabled',
+      () async {
+        final setup = await makeStorage();
+        addTearDown(() async {
+          if (await setup.dir.exists()) {
+            await setup.dir.delete(recursive: true);
+          }
+        });
+        // Even with offline media cache disabled, stream-only URL discovery
+        // must succeed without writing any media bytes to disk.
+        await setup.storage.saveCacheLimit(-1);
+
+        final artistHtml =
+            '''<html><script id="serialized-server-data">${jsonEncode({
+              'data': [
+                {
+                  'data': {
+                    'sections': [
+                      {
+                        'id':
+                            'artists_1065981054_default.marker.ArtistDetailHeader-ArtistDetailHeader',
+                        'itemKind': 'artistDetailHeader',
+                        'items': [
+                          {
+                            'title': 'Billie Eilish',
+                            'videoArtwork': {
+                              'dictionary': {
+                                'motionArtistSquare1x1': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/artist/sq_master.m3u8',
+                                },
+                              },
+                            },
+                            'wideVideoArtwork': {
+                              'dictionary': {
+                                'motionArtistFullscreen16x9': {
+                                  'video':
+                                      'https://mvod.itunes.apple.com/artist/wide_master.m3u8',
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}</script></html>''';
+
+        var httpRequests = 0;
+        final client = MockClient((request) async {
+          httpRequests++;
+          final u = request.url.toString();
+          if (u.endsWith('.mp4')) {
+            fail('Artist video profile must NEVER download .mp4 media: $u');
+          }
+          if (request.url.host == 'itunes.apple.com') {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'artistName': 'Billie Eilish',
+                    'primaryGenreName': 'Alternative',
+                    'artistLinkUrl':
+                        'https://music.apple.com/us/artist/billie-eilish/1065981054?uo=4',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (u.contains('/1065981054')) {
+            return http.Response.bytes(utf8.encode(artistHtml), 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/artist/sq_master.m3u8') {
+            return http.Response('''#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3900000,VIDEO-RANGE=SDR,CODECS="avc1.640020",RESOLUTION=1080x1080
+sq_1080.m3u8
+''', 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/artist/sq_1080.m3u8') {
+            return http.Response('''#EXTM3U
+#EXT-X-MAP:URI="sq_1080.mp4",BYTERANGE="512@0"
+#EXTINF:3.5,
+sq_1080.mp4
+#EXT-X-ENDLIST
+''', 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/artist/wide_master.m3u8') {
+            return http.Response('''#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3900000,VIDEO-RANGE=SDR,CODECS="avc1.640028",RESOLUTION=1920x1080
+wide_1080.m3u8
+''', 200);
+          }
+          if (u == 'https://mvod.itunes.apple.com/artist/wide_1080.m3u8') {
+            return http.Response('''#EXTM3U
+#EXT-X-MAP:URI="wide_1080.mp4",BYTERANGE="512@0"
+#EXTINF:3.5,
+wide_1080.mp4
+#EXT-X-ENDLIST
+''', 200);
+          }
+          return http.Response('{}', 404);
+        });
+
+        final service = CatalogScanService(setup.storage, client: client);
+        final res = await service.scanArtistVideoProfile(
+          artist: 'Billie Eilish',
+        );
+        expect(res, isNotNull);
+        expect(res!.videoProfileChecked, isTrue);
+        expect(
+          res.videoProfileStreamUrl,
+          'https://mvod.itunes.apple.com/artist/sq_1080.m3u8',
+        );
+        expect(
+          res.videoProfileWideStreamUrl,
+          'https://mvod.itunes.apple.com/artist/wide_1080.m3u8',
+        );
+
+        // Zero video media files may exist anywhere under app documents dir.
+        final savedMediaFiles = setup.dir
+            .listSync(recursive: true)
+            .whereType<File>()
+            .where(
+              (f) => f.path.endsWith('.mp4') || f.path.endsWith('.m3u8'),
+            )
+            .toList();
+        expect(savedMediaFiles, isEmpty);
+
+        // Second call hits JSON cache without issuing any network requests.
+        final countAfterFirst = httpRequests;
+        final cachedAgain = await service.scanArtistVideoProfile(
+          artist: 'Billie Eilish',
+        );
+        expect(httpRequests, countAfterFirst);
+        expect(
+          cachedAgain?.videoProfileStreamUrl,
+          'https://mvod.itunes.apple.com/artist/sq_1080.m3u8',
+        );
+
+        // JSON sanitization rejects any non-https local file path.
+        final sanitized = ArtistGenreResult.fromJson({
+          ...res.toJson(),
+          'videoProfileStreamUrl': '/data/local/artist.mp4',
+          'videoProfileWideStreamUrl': 'file:///tmp/wide.m3u8',
+        });
+        expect(sanitized.videoProfileStreamUrl, isNull);
+        expect(sanitized.videoProfileWideStreamUrl, isNull);
+      },
+    );
   });
 }

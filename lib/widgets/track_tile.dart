@@ -10,6 +10,7 @@ import 'swipe_to_queue_tile.dart';
 class TrackTile extends StatelessWidget {
   const TrackTile({
     super.key,
+    this.borderless = false,
     required this.track,
     required this.onTap,
     this.onLongPress,
@@ -31,6 +32,8 @@ class TrackTile extends StatelessWidget {
   final bool selectionMode;
   final bool isSelected;
 
+  final bool borderless;
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
@@ -43,7 +46,7 @@ class TrackTile extends StatelessWidget {
       child: Container(
         constraints: const BoxConstraints(minHeight: 58),
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-        decoration: highlighted
+        decoration: highlighted && !borderless
             ? BoxDecoration(
                 color: p.subtle.withValues(alpha: isSelected ? 0.85 : 0.65),
                 borderRadius: BorderRadius.circular(KazuPalette.radiusCompact),

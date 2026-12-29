@@ -12,8 +12,8 @@ class _Player extends VideoPlayerPlatform {
   final events = StreamController<VideoEvent>.broadcast();
   final _perPlayer = <int, StreamController<VideoEvent>>{};
 
-  StreamController<VideoEvent> _controllerFor(int playerId) => _perPlayer
-      .putIfAbsent(playerId, () {
+  StreamController<VideoEvent> _controllerFor(int playerId) =>
+      _perPlayer.putIfAbsent(playerId, () {
         final ctrl = StreamController<VideoEvent>.broadcast();
         events.stream.listen((e) {
           if (!ctrl.isClosed) ctrl.add(e);
@@ -141,6 +141,53 @@ void main() {
     },
   );
   testWidgets(
+    'immediate open replaces obsolete prewarm and joins the new stream',
+    (tester) async {
+      final original = VideoPlayerPlatform.instance;
+      final player = _Player();
+      VideoPlayerPlatform.instance = player;
+      addTearDown(() async {
+        AnimatedCanvasCache.setNowPlayingOpen(false);
+        AnimatedCanvasCache.clearAll();
+        VideoPlayerPlatform.instance = original;
+        await player.close();
+      });
+      await tester.pumpWidget(const SizedBox());
+      const old = 'https://example.org/previous.m3u8';
+      const selected = 'https://example.org/current.m3u8';
+      AnimatedCanvasCache.setPlayingSource(old);
+      AnimatedCanvasCache.prewarmForClosedPlayer(old);
+      await tester.pump();
+      AnimatedCanvasCache.selectSource(selected, playing: true);
+      AnimatedCanvasCache.prewarmForClosedPlayer(selected);
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+      expect(player.disposals, 1);
+      expect(player.creates, 2);
+      AnimatedCanvasCache.setNowPlayingOpen(true);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: FullBleedAnimatedCanvas(
+            artworkPath: null,
+            customCanvasPath: selected,
+            isPlaying: true,
+            builder: (video) => video ?? const Text('loading'),
+          ),
+        ),
+      );
+      player.emitInitialized(2);
+      await tester.pump();
+      await tester.pump();
+      expect(player.creates, 2);
+      expect(find.text('motion'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      AnimatedCanvasCache.clearAll();
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
     'opening streamed artwork reuses a muted player and recovers only unintended pauses',
     (tester) async {
       final original = VideoPlayerPlatform.instance;
@@ -207,7 +254,9 @@ void main() {
       final player = _Player();
       VideoPlayerPlatform.instance = player;
       addTearDown(() async {
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
         AnimatedCanvasCache.setNowPlayingOpen(false);
         AnimatedCanvasCache.clearAll();
         VideoPlayerPlatform.instance = original;
@@ -270,7 +319,9 @@ void main() {
       final player = _Player();
       VideoPlayerPlatform.instance = player;
       addTearDown(() async {
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
         AnimatedCanvasCache.setNowPlayingOpen(false);
         AnimatedCanvasCache.clearAll();
         VideoPlayerPlatform.instance = original;

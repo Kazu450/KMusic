@@ -12,6 +12,7 @@ import '../services/artwork_palette_service.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
 import '../widgets/artwork_box.dart';
+import '../widgets/rewind_details.dart';
 import '../widgets/clean_toast.dart';
 import '../widgets/loading_status.dart';
 
@@ -671,7 +672,7 @@ class _TopArtistSlide extends StatelessWidget {
             offsetY: 16,
             child: Container(
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(KazuPalette.radiusCard),
+                shape: BoxShape.circle,
                 boxShadow: [
                   BoxShadow(
                     color: Colors.black.withValues(alpha: 0.55),
@@ -680,10 +681,9 @@ class _TopArtistSlide extends StatelessWidget {
                   ),
                 ],
               ),
-              child: ArtworkBox(
+              child: RewindArtistAvatar(
                 artworkPath: artist.artworkPath,
                 size: 236,
-                radius: KazuPalette.radiusCard,
                 iconSize: 58,
               ),
             ),
@@ -809,7 +809,7 @@ class _TopTrackSlide extends StatelessWidget {
               duration: const Duration(milliseconds: 900),
               curve: Curves.easeOutCubic,
               builder: (_, val, _) => Text(
-                '$val min listened',
+                '${songPlayLabel(track.playCount)} · $val min listened',
                 style: TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w500,
@@ -820,6 +820,39 @@ class _TopTrackSlide extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _SongTotals extends StatelessWidget {
+  const _SongTotals({required this.track, this.compact = false});
+  final RankedTrackStat track;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        Text(
+          songPlayLabel(track.playCount),
+          style: TextStyle(
+            fontSize: compact ? 12 : 13,
+            fontWeight: FontWeight.w700,
+            color: p.textBody,
+          ),
+        ),
+        Text(
+          '${track.minutes} min',
+          style: TextStyle(
+            fontSize: compact ? 11 : 12,
+            fontWeight: FontWeight.w500,
+            color: p.textMuted,
+          ),
+        ),
+      ],
     );
   }
 }
@@ -1014,14 +1047,7 @@ class _TopTracksListSlide extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: 8),
-                        Text(
-                          '${t.minutes} min',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: p.textBody,
-                          ),
-                        ),
+                        _SongTotals(track: t),
                       ],
                     ),
                     const SizedBox(height: 6),
@@ -1240,10 +1266,9 @@ class _TopArtistsGenresSlide extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    ArtworkBox(
+                    RewindArtistAvatar(
                       artworkPath: a.artworkPath,
                       size: 44,
-                      radius: KazuPalette.radiusControl,
                       iconSize: 18,
                     ),
                     const SizedBox(width: 12),
@@ -1462,14 +1487,7 @@ class _FullScreenSummarySlide extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      Text(
-                        '${song.minutes} min',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: p.textMuted,
-                        ),
-                      ),
+                      _SongTotals(track: song, compact: true),
                     ],
                   ),
                 ),

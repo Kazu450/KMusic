@@ -218,6 +218,7 @@ class MusicController extends ChangeNotifier {
     _persistentQueue = _storage.loadPersistentQueue();
     _autoFetchLyrics = _storage.loadAutoFetchLyrics();
     _animatedCanvasEnabled = _storage.loadAnimatedCanvasEnabled();
+    _artistVideoProfileEnabled = _storage.loadArtistVideoProfileEnabled();
     _lyricsOffsetMs = _storage.loadLyricsOffsetMs();
     _eqEnabled = _storage.loadEqEnabled();
     _eqPresetName = _storage.loadEqPresetName();
@@ -310,6 +311,7 @@ class MusicController extends ChangeNotifier {
   bool _isInitialized = false;
   bool _autoFetchLyrics = true;
   bool _animatedCanvasEnabled = true;
+  bool _artistVideoProfileEnabled = true;
   int _lyricsOffsetMs = 0;
   int _trackLyricsOffsetMs = 0;
   LibrarySortField _sortField = LibrarySortField.title;
@@ -448,9 +450,11 @@ class MusicController extends ChangeNotifier {
   Color? _tallCanvasBgColor;
   final Set<String> _priorityMotionInFlight = <String>{};
   final Set<String> _artistPhotoInFlight = <String>{};
+  final Set<String> _artistVideoInFlight = <String>{};
   Timer? _activationDebounceTimer;
   int _activationToken = 0;
   Timer? _audioDispatchTimer;
+  final _selectionClock = Stopwatch();
   int _audioDispatchToken = 0;
   Future<void>? _audioDispatchInFlight;
   List<AudioTrack>? _pendingPlaybackQueue;
@@ -485,6 +489,7 @@ class MusicController extends ChangeNotifier {
   bool get onboardingCompleted => _onboardingCompleted;
   bool get autoFetchLyrics => _autoFetchLyrics;
   bool get animatedCanvasEnabled => _animatedCanvasEnabled;
+  bool get artistVideoProfileEnabled => _artistVideoProfileEnabled;
   bool get tallArtwork => _nowPlayingLayout == NowPlayingLayout.immersive;
 
   Future<void> setTallArtwork(bool enabled) async {
@@ -1722,6 +1727,51 @@ class MusicController extends ChangeNotifier {
     return _cachedArtistPhoto(artistName);
   }
 
+  /// Returns a stream-only Apple Music HTTPS HLS URL for the artist's video
+  /// profile when enabled, online, and not overridden by a custom artist photo.
+  /// Never returns local file paths.
+  String? artistVideoStreamUrlFor(
+    String artistName, {
+    String? artistId,
+    bool preferWide = false,
+  }) {
+    if (!_artistVideoProfileEnabled || !options.online) return null;
+    if (!_canUseNameCatalog(artistName, artistId)) return null;
+    if (customArtistPhotoFor(artistName, artistId: artistId) != null) {
+      return null;
+    }
+    final cached = _catalogScanService.getCachedArtist(artistName);
+    if (cached == null) return null;
+    final url = preferWide
+        ? (cached.videoProfileWideStreamUrl ?? cached.videoProfileStreamUrl)
+        : (cached.videoProfileStreamUrl ?? cached.videoProfileWideStreamUrl);
+    if (url == null || !url.startsWith('https://')) return null;
+    return url;
+  }
+
+  /// Secondary stream URL candidate (alternate aspect) if primary fails.
+  String? artistVideoFallbackUrlFor(
+    String artistName, {
+    String? artistId,
+    bool preferWide = false,
+  }) {
+    final primary = artistVideoStreamUrlFor(
+      artistName,
+      artistId: artistId,
+      preferWide: preferWide,
+    );
+    if (primary == null) return null;
+    final cached = _catalogScanService.getCachedArtist(artistName);
+    if (cached == null) return null;
+    final alt = preferWide
+        ? cached.videoProfileStreamUrl
+        : cached.videoProfileWideStreamUrl;
+    if (alt == null || alt == primary || !alt.startsWith('https://')) {
+      return null;
+    }
+    return alt;
+  }
+
   String? _cachedArtistPhoto(String artistName) {
     final cached = _catalogScanService.getCachedArtist(artistName);
     final path = cached?.imagePath;
@@ -2041,6 +2091,7 @@ class MusicController extends ChangeNotifier {
       _persistentQueue = _storage.loadPersistentQueue();
       _autoFetchLyrics = _storage.loadAutoFetchLyrics();
       _animatedCanvasEnabled = _storage.loadAnimatedCanvasEnabled();
+      _artistVideoProfileEnabled = _storage.loadArtistVideoProfileEnabled();
       _lyricsOffsetMs = _storage.loadLyricsOffsetMs();
       _favoriteIds = _storage.loadFavorites();
       _watchedFolders = _storage.loadWatchedFolders();
@@ -2828,7 +2879,7 @@ class MusicController extends ChangeNotifier {
         initialIndex: index,
         unshuffledSource: existing,
       );
-    });
+    }, directSelection: true);
   }
 
   void _scheduleTrackSwitch(
@@ -2836,7 +2887,15 @@ class MusicController extends ChangeNotifier {
     int index,
     Future<void> Function(int) dispatch, {
     bool activate = true,
+    bool directSelection = false,
   }) {
+    final firstTap =
+        _pendingPlaybackQueue == null &&
+        (!_selectionClock.isRunning ||
+            _selectionClock.elapsedMilliseconds >= 230);
+    _selectionClock
+      ..reset()
+      ..start();
     _audioDispatchTimer?.cancel();
     if (activate) {
       _activationDebounceTimer?.cancel();
@@ -2857,7 +2916,9 @@ class MusicController extends ChangeNotifier {
       _nextColorTimer = null;
       _edgeBlendToken++;
       _pendingBlend = null;
-      final cachedPalette = _paletteService.getCachedPalette(target.artworkPath);
+      final cachedPalette = _paletteService.getCachedPalette(
+        target.artworkPath,
+      );
       if (cachedPalette != null) {
         _currentArtworkColors = cachedPalette;
       } else if (target.artworkPath == null || target.artworkPath!.isEmpty) {
@@ -2878,6 +2939,18 @@ class MusicController extends ChangeNotifier {
     durationNotifier.value = Duration(milliseconds: target.durationMs);
     notifyListeners();
 
+    // Direct picks get a head start. Next/Previous and burst taps share
+    // the normal prewarm delay unless the user explicitly opens Now Playing.
+    if (activate && _isAppForeground && _animatedCanvasEnabled) {
+      final source = currentPreferredCanvasPath;
+      AnimatedCanvasCache.selectSource(source, playing: _isPlaying);
+      if (directSelection && firstTap) {
+        scheduleMicrotask(() {
+          if (!_disposed && token == _audioDispatchToken)
+            _prepareSelectedArtwork();
+        });
+      }
+    }
     _audioDispatchTimer = Timer(const Duration(milliseconds: 90), () {
       unawaited(
         _dispatchTrackSwitch(
@@ -3234,11 +3307,21 @@ class MusicController extends ChangeNotifier {
     _streamWarmTimer?.cancel();
     _streamWarmTimer = null;
     loadDeferredTrack();
-    if (_animatedCanvasEnabled) {
-      if (tallArtwork && _canPrepareStream && !currentMotionColorsReady) {
-        prepareStreamBlend();
-      }
-      AnimatedCanvasCache.prewarmForClosedPlayer(currentPreferredCanvasPath);
+    _prepareSelectedArtwork();
+  }
+
+  void _prepareSelectedArtwork() {
+    final track = _currentTrack;
+    if (_disposed ||
+        !_isAppForeground ||
+        !_animatedCanvasEnabled ||
+        track == null)
+      return;
+    final source = currentPreferredCanvasPath;
+    if (source == null || source.isEmpty) return;
+    AnimatedCanvasCache.prewarmForClosedPlayer(source);
+    if (tallArtwork && !currentMotionColorsReady) {
+      unawaited(_loadEdgeBlendPalette(track));
     }
   }
 
@@ -3926,7 +4009,9 @@ class MusicController extends ChangeNotifier {
 
   bool get _canPrepareStream =>
       _isAppForeground &&
-      (AnimatedCanvasCache.isNowPlayingOpen || _isPlaying);
+      (AnimatedCanvasCache.isNowPlayingOpen ||
+          _isPlaying ||
+          _pendingPlaybackQueue != null);
 
   void prepareStreamBlend() {
     if (!_isAppForeground) return;
@@ -4017,7 +4102,8 @@ class MusicController extends ChangeNotifier {
         notifyListeners();
       }
     } finally {
-      if (_pendingBlend == request) _pendingBlend = null;
+      if (token == _edgeBlendToken && _pendingBlend == request)
+        _pendingBlend = null;
     }
   }
 
@@ -5527,12 +5613,26 @@ class MusicController extends ChangeNotifier {
                 cached == null ||
                 needsAppleMusicUpgrade ||
                 (!hasPhoto && cached.imagePath?.isNotEmpty == true));
+        final needsVideoUrl =
+            hasLocalArtist &&
+            _storage.canScanMedia &&
+            _artistVideoProfileEnabled &&
+            options.online &&
+            customArtistPhotoFor(artistName) == null &&
+            (forceRefresh ||
+                cached == null ||
+                !cached.videoProfileChecked ||
+                cached.videoProfileVersion <
+                    CatalogScanService.currentArtistVideoVersion);
         if (!needsPhoto &&
+            !needsVideoUrl &&
             !forceRefresh &&
             (cached?.genres.isNotEmpty ?? false))
           continue;
         final nameKey = CatalogScanService.artistKey(artistName);
-        final artistKey = needsPhoto ? 'photo:$nameKey' : 'genre:$nameKey';
+        final artistKey = needsPhoto
+            ? 'photo:$nameKey'
+            : (needsVideoUrl ? 'video:$nameKey' : 'genre:$nameKey');
         if (!canRetry(artistKey)) continue;
         final sample = artistSeeds[artistName];
         final res = needsPhoto
@@ -5542,7 +5642,15 @@ class MusicController extends ChangeNotifier {
                   sampleTrackTitle: sample?.title,
                   sampleAlbum: sample?.album,
                   forceRefresh: forceRefresh || needsAppleMusicUpgrade,
+                  includeVideoProfile: _artistVideoProfileEnabled,
                 ),
+              )
+            : needsVideoUrl
+            ? await _catalogScanService.scanArtistVideoProfile(
+                artist: artistName,
+                sampleTrackTitle: sample?.title,
+                sampleAlbum: sample?.album,
+                forceRefresh: forceRefresh,
               )
             : await _catalogScanService.scanArtistGenre(
                 artist: artistName,
@@ -5552,10 +5660,12 @@ class MusicController extends ChangeNotifier {
           recordResult(
             artistKey,
             res != null &&
-                res.genres.isNotEmpty &&
-                (!needsPhoto ||
-                    res.imageVersion >=
-                        CatalogScanService.currentArtistImageVersion),
+                (needsVideoUrl && !needsPhoto
+                    ? res.videoProfileChecked
+                    : res.genres.isNotEmpty &&
+                          (!needsPhoto ||
+                              res.imageVersion >=
+                                  CatalogScanService.currentArtistImageVersion)),
           );
           if (needsPhoto && (res == null || res.genres.isEmpty)) {
             recordResult('genre:$nameKey', false);
@@ -5603,10 +5713,13 @@ class MusicController extends ChangeNotifier {
   }
 
   /// Auto-searches and caches an artist's profile portrait & genre on demand.
+  /// Pass [includeVideoProfile]: true only from the Artist page so artist
+  /// video profile lookups never run from other screens.
   Future<ArtistGenreResult?> fetchArtistProfilePhoto(
     String artistName, {
     bool forceRefresh = true,
     String? artistId,
+    bool includeVideoProfile = false,
   }) async {
     if (!_canUseNameCatalog(artistName, artistId)) return null;
     final sample = _sampleTrackForArtist(artistName);
@@ -5615,26 +5728,92 @@ class MusicController extends ChangeNotifier {
       sampleTrackTitle: sample?.title,
       sampleAlbum: sample?.album,
       forceRefresh: forceRefresh,
+      includeVideoProfile: includeVideoProfile && _artistVideoProfileEnabled,
     );
     _invalidateLibraryCache();
     notifyListeners();
     return result;
   }
 
-  /// Prioritizes fetching profile portraits for a list of artists (e.g. the
-  /// artists on the currently playing track) without requiring the user to
-  /// open each artist page first.
+  /// Lazily discovers an artist's Apple Music video profile stream URL on
+  /// demand (stream-only — never downloads video media to device storage).
+  Future<void> ensureArtistVideoProfile(
+    String artistName, {
+    String? artistId,
+    bool forceRefresh = false,
+  }) async {
+    if (!_artistVideoProfileEnabled || !options.online || !_isAppForeground) {
+      return;
+    }
+    final name = artistName.trim();
+    if (name.isEmpty || name.toLowerCase() == 'unknown artist') return;
+    if (!_canUseNameCatalog(name, artistId)) return;
+    if (customArtistPhotoFor(name, artistId: artistId) != null) return;
+
+    final cached = _catalogScanService.getCachedArtist(name);
+    if (!forceRefresh &&
+        cached != null &&
+        cached.videoProfileChecked &&
+        cached.videoProfileVersion >=
+            CatalogScanService.currentArtistVideoVersion) {
+      return;
+    }
+
+    final key = CatalogScanService.artistKey(name);
+    if (!_artistVideoInFlight.add(key)) return;
+    final sample = _sampleTrackForArtist(name);
+    var notified = false;
+    try {
+      final result = await _catalogScanService.scanArtistVideoProfile(
+        artist: name,
+        sampleTrackTitle: sample?.title,
+        sampleAlbum: sample?.album,
+        forceRefresh: forceRefresh,
+        onResolved: (resolved) {
+          if (!_disposed &&
+              (resolved.videoProfileStreamUrl != null ||
+                  resolved.videoProfileWideStreamUrl != null)) {
+            notified = true;
+            notifyListeners();
+          }
+        },
+      );
+      if (!notified &&
+          !_disposed &&
+          (result?.videoProfileStreamUrl != null ||
+              result?.videoProfileWideStreamUrl != null)) {
+        notifyListeners();
+      }
+    } finally {
+      _artistVideoInFlight.remove(key);
+    }
+  }
+
+  /// Prioritizes fetching profile portraits (and stream-only video profile
+  /// URLs when enabled) for a list of artists (e.g. the artists on the
+  /// currently playing track) so opening their Artist page is ready fast.
   Future<void> ensureArtistPhotosFetched(List<String> artistNames) async {
+    if (!_isAppForeground) return;
     for (final raw in artistNames) {
       final name = raw.trim();
       if (name.isEmpty || name.toLowerCase() == 'unknown artist') continue;
       if (!_canUseNameCatalog(name, null)) continue;
+      if (customArtistPhotoFor(name) != null) continue;
       final cached = _catalogScanService.getCachedArtist(name);
       final needsAppleUpgrade =
           cached != null &&
           cached.imageVersion < CatalogScanService.currentArtistImageVersion;
-      if (customArtistPhotoFor(name) != null ||
-          (autoFetchedArtistPhotoFor(name) != null && !needsAppleUpgrade)) {
+      final hasPortrait =
+          autoFetchedArtistPhotoFor(name) != null && !needsAppleUpgrade;
+      if (hasPortrait) {
+        if (_artistVideoProfileEnabled &&
+            options.online &&
+            (cached == null ||
+                !cached.videoProfileChecked ||
+                cached.videoProfileVersion <
+                    CatalogScanService.currentArtistVideoVersion)) {
+          unawaited(ensureArtistVideoProfile(name));
+        }
         continue;
       }
       final key = CatalogScanService.artistKey(name);
@@ -5647,9 +5826,12 @@ class MusicController extends ChangeNotifier {
               sampleTrackTitle: sample?.title,
               sampleAlbum: sample?.album,
               forceRefresh: needsAppleUpgrade,
+              includeVideoProfile: _artistVideoProfileEnabled,
             )
             .then((res) {
-              if (res?.imagePath != null) {
+              if (res?.imagePath != null ||
+                  res?.videoProfileStreamUrl != null ||
+                  res?.videoProfileWideStreamUrl != null) {
                 _invalidateLibraryCache();
                 notifyListeners();
               }
@@ -5902,6 +6084,18 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setArtistVideoProfileEnabled(bool value) async {
+    _artistVideoProfileEnabled = value;
+    if (!value) {
+      AnimatedCanvasCache.releaseNonPlayerParked();
+    }
+    await _storage.saveArtistVideoProfileEnabled(value);
+    notifyListeners();
+    if (value && _isAppForeground && _storage.canScanMedia) {
+      unawaited(autoScanCatalog());
+    }
+  }
+
   void _refreshCurrentAnimatedArtwork() {
     _syncCurrentTrackCanvasState();
     final track = _currentTrack;
@@ -6068,6 +6262,7 @@ class MusicController extends ChangeNotifier {
       queue,
       index,
       _pendingPlaybackDispatch ?? _audioHandler.playTrackAt,
+      directSelection: true,
     );
   }
 

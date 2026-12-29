@@ -290,6 +290,32 @@ class LibraryScreenState extends State<LibraryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final noPressOverlay = WidgetStateProperty.resolveWith<Color?>(
+      (states) =>
+          states.contains(WidgetState.pressed) ? Colors.transparent : null,
+    );
+    return Theme(
+      data: theme.copyWith(
+        splashFactory: NoSplash.splashFactory,
+        splashColor: Colors.transparent,
+        highlightColor: Colors.transparent,
+        iconButtonTheme: IconButtonThemeData(
+          style: (theme.iconButtonTheme.style ?? const ButtonStyle()).copyWith(
+            overlayColor: noPressOverlay,
+          ),
+        ),
+        textButtonTheme: TextButtonThemeData(
+          style: (theme.textButtonTheme.style ?? const ButtonStyle()).copyWith(
+            overlayColor: noPressOverlay,
+          ),
+        ),
+      ),
+      child: _buildLibrary(context),
+    );
+  }
+
+  Widget _buildLibrary(BuildContext context) {
     final p = context.palette;
     return Consumer<MusicController>(
       builder: (context, controller, _) {
@@ -341,7 +367,7 @@ class LibraryScreenState extends State<LibraryScreen> {
               ),
             ),
             SizedBox(
-              height: 38,
+              height: 30 + MediaQuery.textScalerOf(context).scale(14) * 1.4,
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -350,35 +376,35 @@ class LibraryScreenState extends State<LibraryScreen> {
                 itemBuilder: (_, idx) {
                   final t = _LibraryTab.values[idx];
                   final active = _tab == t;
-                  return InkWell(
-                    onTap: () => setState(() {
-                      _tab = t;
-                      if (t != _LibraryTab.songs) {
-                        _selectedSongIds.clear();
-                      }
-                    }),
-                    borderRadius: BorderRadius.circular(
-                      KazuPalette.radiusControl,
-                    ),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: active ? p.brandAccent : p.surface,
-                        borderRadius: BorderRadius.circular(
-                          KazuPalette.radiusControl,
-                        ),
-                        border: Border.all(
-                          color: active ? p.brandAccent : p.border,
-                          width: 1,
-                        ),
-                      ),
-                      child: Text(
-                        t.label,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: active ? p.onAccent : p.textBody,
+                  return Semantics(
+                    selected: active,
+                    button: true,
+                    child: InkResponse(
+                      onTap: () => setState(() {
+                        _tab = t;
+                        if (t != _LibraryTab.songs) _selectedSongIds.clear();
+                      }),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const SizedBox(height: 8),
+                            Text(
+                              t.label,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: active ? p.textPrimary : p.textMuted,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Container(
+                              width: active ? 24 : 0,
+                              height: 2,
+                              color: p.brandAccent,
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -411,11 +437,13 @@ class LibraryScreenState extends State<LibraryScreen> {
         return const SkeletonList();
       case LibraryViewState.error:
         return ErrorStateCard(
+          borderless: true,
           message: controller.errorMessage ?? 'Failed to load music files.',
           onRetry: () => controller.scanDeviceMusic(),
         );
       case LibraryViewState.empty:
         return EmptyStateView(
+          borderless: true,
           title: 'Your music library is empty',
           description: 'Scan your device Music and Downloads folders or import FLAC, MP3, WAV, M4A, OGG, and OPUS files directly.',
           primaryLabel: 'Import files',
@@ -455,6 +483,7 @@ class LibraryScreenState extends State<LibraryScreen> {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: TrackMultiSelectHeader(
+              borderless: true,
               selectedCount: selectedTracks.length,
               totalCount: tracks.length,
               onClose: _clearSongSelection,
@@ -519,9 +548,7 @@ class LibraryScreenState extends State<LibraryScreen> {
                       ),
                     const Spacer(),
                     ShuffleButton(
-                      compact:
-                          MediaQuery.sizeOf(context).width < 390 ||
-                          MediaQuery.textScalerOf(context).scale(14) > 16,
+                      borderless: true,
                       active: controller.isContextShuffled(
                         PlaybackSource.songsKey,
                       ),
@@ -567,6 +594,7 @@ class LibraryScreenState extends State<LibraryScreen> {
               final track = tracks[trackIdx];
               final selected = _selectedSongIds.contains(track.id);
               return TrackTile(
+                borderless: true,
                 track: track,
                 isActive: track.id == currentId,
                 isPlaying: controller.isPlaying,
@@ -600,6 +628,7 @@ class LibraryScreenState extends State<LibraryScreen> {
         ),
         if (_isSelectingSongs)
           TrackMultiSelectActionBar(
+            borderless: true,
             selectedTracks: selectedTracks,
             onDone: _clearSongSelection,
             respectSystemBottomInset: false,
@@ -727,6 +756,7 @@ class LibraryScreenState extends State<LibraryScreen> {
         Expanded(
           child: !showLikedSongs && playlists.isEmpty
               ? EmptyStateView(
+                  borderless: true,
                   title: 'No playlists yet',
                   description: 'Create a custom playlist or like songs to see them here.',
                   primaryLabel: 'Create playlist',
@@ -784,6 +814,7 @@ class LibraryScreenState extends State<LibraryScreen> {
                     ],
                     if (playlists.isEmpty)
                       EmptyStateView(
+                        borderless: true,
                         title: 'No custom playlists yet',
                         description: 'Organize your FLAC and MP3 tracks into custom playlists for focused listening.',
                         primaryLabel: 'Create playlist',
@@ -1025,6 +1056,7 @@ class LibraryScreenState extends State<LibraryScreen> {
         Expanded(
           child: albums.isEmpty && hiddenCount > 0
               ? EmptyStateView(
+                  borderless: true,
                   title: 'All albums are hidden',
                   description:
                       'You have $hiddenCount hidden ${hiddenCount == 1 ? 'album' : 'albums'}. Restore any album to show it here again.',
@@ -1270,6 +1302,7 @@ class LibraryScreenState extends State<LibraryScreen> {
     final folders = controller.folders;
     if (folders.isEmpty) {
       return EmptyStateView(
+        borderless: true,
         title: 'No audio folders added',
         description: 'Select a folder on your device containing FLAC, MP3, WAV, or M4A music files.',
         primaryLabel: 'Add folder',
@@ -1285,9 +1318,10 @@ class LibraryScreenState extends State<LibraryScreen> {
       separatorBuilder: (_, _) => const SizedBox(height: 8),
       itemBuilder: (context, index) {
         if (index == 0) {
-          return OutlinedButton(
+          return TextButton.icon(
+            icon: const Icon(Icons.create_new_folder_outlined),
             onPressed: () => _handleAddFolder(controller),
-            child: const Text('Add folder'),
+            label: const Text('Add folder'),
           );
         }
 

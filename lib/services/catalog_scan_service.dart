@@ -179,6 +179,10 @@ class ArtistGenreResult {
     this.imagePath,
     this.imageSource,
     this.imageVersion = 0,
+    this.videoProfileStreamUrl,
+    this.videoProfileWideStreamUrl,
+    this.videoProfileChecked = false,
+    this.videoProfileVersion = 0,
   });
 
   final List<String> genres;
@@ -187,6 +191,44 @@ class ArtistGenreResult {
   final String? imagePath;
   final String? imageSource;
   final int imageVersion;
+  final String? videoProfileStreamUrl;
+  final String? videoProfileWideStreamUrl;
+  final bool videoProfileChecked;
+  final int videoProfileVersion;
+
+  ArtistGenreResult copyWith({
+    List<String>? genres,
+    String? source,
+    DateTime? scannedAt,
+    String? imagePath,
+    bool clearImagePath = false,
+    String? imageSource,
+    bool clearImageSource = false,
+    int? imageVersion,
+    String? videoProfileStreamUrl,
+    bool clearVideoProfileStreamUrl = false,
+    String? videoProfileWideStreamUrl,
+    bool clearVideoProfileWideStreamUrl = false,
+    bool? videoProfileChecked,
+    int? videoProfileVersion,
+  }) {
+    return ArtistGenreResult(
+      genres: genres ?? this.genres,
+      source: source ?? this.source,
+      scannedAt: scannedAt ?? this.scannedAt,
+      imagePath: clearImagePath ? null : (imagePath ?? this.imagePath),
+      imageSource: clearImageSource ? null : (imageSource ?? this.imageSource),
+      imageVersion: imageVersion ?? this.imageVersion,
+      videoProfileStreamUrl: clearVideoProfileStreamUrl
+          ? null
+          : (videoProfileStreamUrl ?? this.videoProfileStreamUrl),
+      videoProfileWideStreamUrl: clearVideoProfileWideStreamUrl
+          ? null
+          : (videoProfileWideStreamUrl ?? this.videoProfileWideStreamUrl),
+      videoProfileChecked: videoProfileChecked ?? this.videoProfileChecked,
+      videoProfileVersion: videoProfileVersion ?? this.videoProfileVersion,
+    );
+  }
 
   Map<String, dynamic> toJson() {
     return {
@@ -196,7 +238,17 @@ class ArtistGenreResult {
       'imagePath': imagePath,
       'imageSource': imageSource,
       'imageVersion': imageVersion,
+      'videoProfileStreamUrl': videoProfileStreamUrl,
+      'videoProfileWideStreamUrl': videoProfileWideStreamUrl,
+      'videoProfileChecked': videoProfileChecked,
+      'videoProfileVersion': videoProfileVersion,
     };
+  }
+
+  static String? _sanitizeHttpsUrl(dynamic raw) {
+    if (raw is! String) return null;
+    final trimmed = raw.trim();
+    return trimmed.startsWith('https://') ? trimmed : null;
   }
 
   factory ArtistGenreResult.fromJson(Map<String, dynamic> json) {
@@ -214,6 +266,12 @@ class ArtistGenreResult {
       imagePath: retiredPhoto ? null : json['imagePath'] as String?,
       imageSource: retiredPhoto ? null : json['imageSource'] as String?,
       imageVersion: json['imageVersion'] as int? ?? 0,
+      videoProfileStreamUrl: _sanitizeHttpsUrl(json['videoProfileStreamUrl']),
+      videoProfileWideStreamUrl: _sanitizeHttpsUrl(
+        json['videoProfileWideStreamUrl'],
+      ),
+      videoProfileChecked: json['videoProfileChecked'] as bool? ?? false,
+      videoProfileVersion: json['videoProfileVersion'] as int? ?? 0,
     );
   }
 }
@@ -239,6 +297,7 @@ class CatalogScanService {
   static const int currentReleaseTypeScanVersion = 2;
   static const int currentAnimatedArtworkVersion = 9;
   static const int currentArtistImageVersion = 3;
+  static const int currentArtistVideoVersion = 1;
 
   /// Decodes HTTP responses as UTF-8 regardless of whether the server omits
   /// `charset=utf-8` (Apple Music album HTML sends `Content-Type: text/html`,
@@ -1493,13 +1552,10 @@ class CatalogScanService {
     if (result != null && result.genres.isNotEmpty) {
       final previous = _artistCache[key];
       if (previous != null) {
-        result = ArtistGenreResult(
+        result = previous.copyWith(
           genres: result.genres,
           source: result.source,
           scannedAt: result.scannedAt,
-          imagePath: previous.imagePath,
-          imageSource: previous.imageSource,
-          imageVersion: previous.imageVersion,
         );
       }
       _artistCache[key] = result;
@@ -1508,39 +1564,23 @@ class CatalogScanService {
     return result;
   }
 
-  /// Auto-searches artist profile portraits — strictly preferring Apple Music
-  /// first and falling back to Deezer ONLY when Apple Music
-  /// genuinely has no profile picture available — plus artist genres.
-  Future<ArtistGenreResult?> scanArtistProfile({
-    required String artist,
+  Future<
+    ({
+      List<String> appleLinkUrls,
+      List<String> genres,
+      String genreSource,
+      bool itunesContacted,
+    })
+  >
+  _findAppleMusicArtistUrls({
+    required String cleanArtist,
     String? sampleTrackTitle,
     String? sampleAlbum,
-    bool forceRefresh = false,
+    List<String> existingGenres = const [],
+    String existingGenreSource = 'none',
   }) async {
-    await loadCache();
-
-    final cleanArtist = artist.trim();
-    if (cleanArtist.isEmpty || cleanArtist.toLowerCase() == 'unknown artist') {
-      return null;
-    }
-
-    final key = artistKey(cleanArtist);
-    final existing = _artistCache[key];
-    final hasValidExistingImage =
-        existing?.imagePath != null &&
-        existing!.imagePath!.isNotEmpty &&
-        File(existing.imagePath!).existsSync();
-    final needsPortraitRefresh =
-        existing != null && existing.imageVersion < currentArtistImageVersion;
-    if (!forceRefresh &&
-        existing != null &&
-        hasValidExistingImage &&
-        !needsPortraitRefresh) {
-      return existing;
-    }
-
-    List<String> genres = existing?.genres ?? const [];
-    String genreSource = existing?.source ?? 'none';
+    var genres = existingGenres;
+    var genreSource = existingGenreSource;
     final appleLinkUrls = <String>[];
     final seenArtistUrls = <String>{};
     var itunesContacted = false;
@@ -1558,15 +1598,18 @@ class CatalogScanService {
       }
     }
 
-    // 1A. When we know a local album or song by this artist, query iTunes
-    // `entity=song` first to pinpoint the exact Apple Music artist page URL
-    // (critical for homonym artists like Future, Joji, NIKI, IVE).
+    // 1A & 1B. Run context-hint `entity=song` and `entity=musicArtist` in
+    // parallel so artist URL discovery doesn't pay two sequential RTTs.
     final contextHint =
         (sampleAlbum?.trim().isNotEmpty == true &&
             sampleAlbum!.trim().toLowerCase() != 'unknown album')
         ? sampleAlbum.trim()
         : (sampleTrackTitle?.trim() ?? '');
-    if (contextHint.isNotEmpty) {
+
+    Future<({bool contacted, String? songArtistUrl})> fetchSongHint() async {
+      if (contextHint.isEmpty) {
+        return (contacted: false, songArtistUrl: null);
+      }
       try {
         final songUri = Uri.https('itunes.apple.com', '/search', {
           'term': '$cleanArtist $contextHint',
@@ -1577,43 +1620,74 @@ class CatalogScanService {
             .get(songUri, headers: const {'User-Agent': _userAgent})
             .timeout(_timeout);
         if (songRes.statusCode == 200) {
-          itunesContacted = true;
-          final songArtistUrl = parseItunesSongArtistUrl(
-            _decodeBody(songRes),
-            artist: cleanArtist,
+          return (
+            contacted: true,
+            songArtistUrl: parseItunesSongArtistUrl(
+              _decodeBody(songRes),
+              artist: cleanArtist,
+            ),
           );
-          addAppleUrl(songArtistUrl, front: true);
         }
       } catch (_) {}
+      return (contacted: false, songArtistUrl: null);
     }
 
-    // 1B. Fetch genres & exact-match Apple Music artist page URLs via iTunes
-    // `musicArtist` search.
-    try {
-      final uri = Uri.https('itunes.apple.com', '/search', {
-        'term': cleanArtist,
-        'entity': 'musicArtist',
-        'limit': '10',
-      });
-      final res = await _client
-          .get(uri, headers: const {'User-Agent': _userAgent})
-          .timeout(_timeout);
-      if (res.statusCode == 200) {
-        itunesContacted = true;
-        final match = parseItunesArtistMatch(
-          _decodeBody(res),
-          artist: cleanArtist,
-        );
-        if (match.genres.isNotEmpty) {
-          genres = match.genres;
-          genreSource = 'itunes';
+    Future<
+      ({
+        bool contacted,
+        List<String> genres,
+        String? artistLinkUrl,
+        List<String> artistLinkUrls,
+      })
+    >
+    fetchMusicArtist() async {
+      try {
+        final uri = Uri.https('itunes.apple.com', '/search', {
+          'term': cleanArtist,
+          'entity': 'musicArtist',
+          'limit': '10',
+        });
+        final res = await _client
+            .get(uri, headers: const {'User-Agent': _userAgent})
+            .timeout(_timeout);
+        if (res.statusCode == 200) {
+          final match = parseItunesArtistMatch(
+            _decodeBody(res),
+            artist: cleanArtist,
+          );
+          return (
+            contacted: true,
+            genres: match.genres,
+            artistLinkUrl: match.artistLinkUrl,
+            artistLinkUrls: match.artistLinkUrls,
+          );
         }
-        for (final url in match.artistLinkUrls) {
-          addAppleUrl(url);
-        }
-        addAppleUrl(match.artistLinkUrl);
-      }
-    } catch (_) {}
+      } catch (_) {}
+      return (
+        contacted: false,
+        genres: const <String>[],
+        artistLinkUrl: null,
+        artistLinkUrls: const <String>[],
+      );
+    }
+
+    final (songHint, artistMatch) = await (
+      fetchSongHint(),
+      fetchMusicArtist(),
+    ).wait;
+
+    if (songHint.contacted) itunesContacted = true;
+    addAppleUrl(songHint.songArtistUrl, front: true);
+
+    if (artistMatch.contacted) itunesContacted = true;
+    if (artistMatch.genres.isNotEmpty) {
+      genres = artistMatch.genres;
+      genreSource = 'itunes';
+    }
+    for (final url in artistMatch.artistLinkUrls) {
+      addAppleUrl(url);
+    }
+    addAppleUrl(artistMatch.artistLinkUrl);
 
     // 1C. If `musicArtist` didn't yield an Apple Music URL (and we didn't run
     // 1A), try a quick `entity=song` query by artist name alone.
@@ -1636,17 +1710,266 @@ class CatalogScanService {
       } catch (_) {}
     }
 
+    return (
+      appleLinkUrls: appleLinkUrls,
+      genres: genres,
+      genreSource: genreSource,
+      itunesContacted: itunesContacted,
+    );
+  }
+
+  /// Resolves a single streamable HTTPS HLS variant `.m3u8` URL for an artist
+  /// profile video without downloading or saving any video media to disk.
+  Future<String?> _resolveArtistVideoStreamUrl(
+    List<String> masterUrls, {
+    required bool preferWide,
+  }) async {
+    for (final masterUrl in masterUrls.take(3)) {
+      final masterUri = Uri.tryParse(masterUrl);
+      if (masterUri == null || masterUri.scheme != 'https') continue;
+      try {
+        final masterRes = await _client
+            .get(masterUri, headers: const {'User-Agent': _browserAgent})
+            .timeout(_timeout);
+        if (masterRes.statusCode != 200) continue;
+
+        final rankedVariants = rankArtistVideoVariantUrls(
+          _decodeBody(masterRes),
+          baseUri: masterUri,
+          preferWide: preferWide,
+        );
+        for (final variantUrl in rankedVariants.take(3)) {
+          final variantUri = Uri.tryParse(variantUrl);
+          if (variantUri == null || variantUri.scheme != 'https') continue;
+          final variantRes = await _client
+              .get(variantUri, headers: const {'User-Agent': _browserAgent})
+              .timeout(_timeout);
+          if (variantRes.statusCode != 200) continue;
+          final variantBody = _decodeBody(variantRes).trimLeft();
+          if (!variantBody.startsWith('#EXTM3U')) continue;
+          if (RegExp(
+            r'#EXT-X-KEY:METHOD=(?!NONE)',
+            caseSensitive: false,
+          ).hasMatch(variantBody)) {
+            continue;
+          }
+          return variantUrl;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Discovers Apple Music artist video profile HLS stream URLs (stream-only:
+  /// never downloads or writes video files to device storage).
+  /// When [onResolved] is provided, it fires immediately once the stream URL
+  /// is cached in memory—before awaiting disk JSON persistence—so the Artist
+  /// page can begin streaming without waiting on disk I/O.
+  Future<ArtistGenreResult?> scanArtistVideoProfile({
+    required String artist,
+    String? sampleTrackTitle,
+    String? sampleAlbum,
+    bool forceRefresh = false,
+    void Function(ArtistGenreResult)? onResolved,
+  }) async {
+    await loadCache();
+
+    final cleanArtist = artist.trim();
+    if (cleanArtist.isEmpty || cleanArtist.toLowerCase() == 'unknown artist') {
+      return null;
+    }
+
+    final key = artistKey(cleanArtist);
+    final existing = _artistCache[key];
+    if (!forceRefresh &&
+        existing != null &&
+        existing.videoProfileChecked &&
+        existing.videoProfileVersion >= currentArtistVideoVersion) {
+      return existing;
+    }
+
+    final lookup = await _findAppleMusicArtistUrls(
+      cleanArtist: cleanArtist,
+      sampleTrackTitle: sampleTrackTitle,
+      sampleAlbum: sampleAlbum,
+      existingGenres: existing?.genres ?? const [],
+      existingGenreSource: existing?.source ?? 'none',
+    );
+
+    String? squareStreamUrl;
+    String? wideStreamUrl;
+    var checkedCleanly = false;
+    var hadTransientFailure = false;
+
+    for (final appleUrl in lookup.appleLinkUrls.take(3)) {
+      final uri = Uri.tryParse(appleUrl);
+      if (uri == null || !uri.hasScheme) continue;
+      http.Response? pageRes;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        try {
+          final res = await _client
+              .get(uri, headers: const {'User-Agent': _browserAgent})
+              .timeout(const Duration(seconds: 12));
+          if (res.statusCode == 200) {
+            pageRes = res;
+            break;
+          }
+          if (res.statusCode == 404) {
+            break;
+          }
+        } catch (_) {
+          if (attempt == 1) hadTransientFailure = true;
+        }
+      }
+      if (pageRes == null) continue;
+
+      final extracted = extractAppleMusicArtistVideoCandidates(
+        _decodeBody(pageRes),
+        artist: cleanArtist,
+      );
+      if (!extracted.artistMatched) continue;
+
+      checkedCleanly = true;
+      final results = await Future.wait<String?>([
+        extracted.squareMasterUrls.isNotEmpty
+            ? _resolveArtistVideoStreamUrl(
+                extracted.squareMasterUrls,
+                preferWide: false,
+              )
+            : Future<String?>.value(null),
+        extracted.wideMasterUrls.isNotEmpty
+            ? _resolveArtistVideoStreamUrl(
+                extracted.wideMasterUrls,
+                preferWide: true,
+              )
+            : Future<String?>.value(null),
+      ]);
+      squareStreamUrl = results[0];
+      wideStreamUrl = results[1];
+      break;
+    }
+
+    if (!checkedCleanly &&
+        !hadTransientFailure &&
+        lookup.itunesContacted &&
+        lookup.appleLinkUrls.isEmpty) {
+      checkedCleanly = true;
+    }
+
+    if (!checkedCleanly && existing != null) {
+      return existing;
+    }
+    if (!checkedCleanly && lookup.genres.isEmpty) {
+      return null;
+    }
+
+    final merged =
+        (existing ??
+                ArtistGenreResult(
+                  genres: lookup.genres,
+                  source: lookup.genreSource,
+                  scannedAt: DateTime.now(),
+                ))
+            .copyWith(
+              genres: lookup.genres.isNotEmpty
+                  ? lookup.genres
+                  : (existing?.genres ?? const []),
+              source: lookup.genres.isNotEmpty
+                  ? lookup.genreSource
+                  : (existing?.source ?? 'none'),
+              scannedAt: DateTime.now(),
+              videoProfileStreamUrl: squareStreamUrl,
+              clearVideoProfileStreamUrl: checkedCleanly && squareStreamUrl == null,
+              videoProfileWideStreamUrl: wideStreamUrl,
+              clearVideoProfileWideStreamUrl:
+                  checkedCleanly && wideStreamUrl == null,
+              videoProfileChecked: checkedCleanly,
+              videoProfileVersion: checkedCleanly
+                  ? currentArtistVideoVersion
+                  : (existing?.videoProfileVersion ?? 0),
+            );
+    _artistCache[key] = merged;
+    onResolved?.call(merged);
+    await _saveCache();
+    return merged;
+  }
+
+  /// Auto-searches artist profile portraits — strictly preferring Apple Music
+  /// first and falling back to Deezer ONLY when Apple Music
+  /// genuinely has no profile picture available — plus artist genres.
+  /// When [includeVideoProfile] is true, also extracts Apple Music's
+  /// stream-only artist video profile URLs from the fetched page without
+  /// saving any video files to storage.
+  Future<ArtistGenreResult?> scanArtistProfile({
+    required String artist,
+    String? sampleTrackTitle,
+    String? sampleAlbum,
+    bool forceRefresh = false,
+    bool includeVideoProfile = false,
+    void Function(ArtistGenreResult)? onResolved,
+  }) async {
+    await loadCache();
+
+    final cleanArtist = artist.trim();
+    if (cleanArtist.isEmpty || cleanArtist.toLowerCase() == 'unknown artist') {
+      return null;
+    }
+
+    final key = artistKey(cleanArtist);
+    final existing = _artistCache[key];
+    final hasValidExistingImage =
+        existing?.imagePath != null &&
+        existing!.imagePath!.isNotEmpty &&
+        File(existing.imagePath!).existsSync();
+    final needsPortraitRefresh =
+        existing != null && existing.imageVersion < currentArtistImageVersion;
+    final needsVideoRefresh =
+        includeVideoProfile &&
+        (existing == null ||
+            !existing.videoProfileChecked ||
+            existing.videoProfileVersion < currentArtistVideoVersion);
+    if (!forceRefresh &&
+        existing != null &&
+        hasValidExistingImage &&
+        !needsPortraitRefresh &&
+        !needsVideoRefresh) {
+      return existing;
+    }
+
+    final lookup = await _findAppleMusicArtistUrls(
+      cleanArtist: cleanArtist,
+      sampleTrackTitle: sampleTrackTitle,
+      sampleAlbum: sampleAlbum,
+      existingGenres: existing?.genres ?? const [],
+      existingGenreSource: existing?.source ?? 'none',
+    );
+    final genres = lookup.genres;
+    final genreSource = lookup.genreSource;
+    final appleLinkUrls = lookup.appleLinkUrls;
+    final itunesContacted = lookup.itunesContacted;
+
     String? savedImagePath = hasValidExistingImage ? existing.imagePath : null;
     String? savedImageSource = hasValidExistingImage
         ? existing.imageSource
         : null;
     var checkedAppleCleanly = false;
+    String? videoSquareUrl = existing?.videoProfileStreamUrl;
+    String? videoWideUrl = existing?.videoProfileWideStreamUrl;
+    var videoCheckedCleanly = existing?.videoProfileChecked ?? false;
+    var videoVersion = existing?.videoProfileVersion ?? 0;
 
-    if (forceRefresh || savedImagePath == null || needsPortraitRefresh) {
+    final shouldFetchApplePages =
+        forceRefresh ||
+        savedImagePath == null ||
+        needsPortraitRefresh ||
+        needsVideoRefresh;
+
+    if (shouldFetchApplePages) {
       String? nextImagePath;
       String? nextImageSource;
       var applePagesConfirmedNoPhoto = false;
       var appleHadTransientFailure = false;
+      var resolvedVideoThisRun = false;
 
       // Source A (Primary — ALWAYS exhaustively checked first): Apple Music
       // official artist portrait from `serialized-server-data` artwork and
@@ -1674,32 +1997,86 @@ class CatalogScanService {
         }
         if (pageRes == null) continue;
 
-        final appleImgUrls = extractAppleMusicArtistImageCandidates(
-          _decodeBody(pageRes),
-          artist: cleanArtist,
-        );
-        if (appleImgUrls.isEmpty) {
-          applePagesConfirmedNoPhoto = true;
-          continue;
-        }
-        for (final imgUrl in appleImgUrls) {
-          final downloaded = await _downloadArtistPortrait(imgUrl, cleanArtist);
-          if (downloaded != null) {
-            nextImagePath = downloaded;
-            nextImageSource = 'apple_music';
-            checkedAppleCleanly = true;
-            break;
+        final pageBody = _decodeBody(pageRes);
+
+        if (includeVideoProfile && !resolvedVideoThisRun) {
+          final extracted = extractAppleMusicArtistVideoCandidates(
+            pageBody,
+            artist: cleanArtist,
+          );
+          if (extracted.artistMatched) {
+            resolvedVideoThisRun = true;
+            videoCheckedCleanly = true;
+            videoVersion = currentArtistVideoVersion;
+            final videoResults = await Future.wait<String?>([
+              extracted.squareMasterUrls.isNotEmpty
+                  ? _resolveArtistVideoStreamUrl(
+                      extracted.squareMasterUrls,
+                      preferWide: false,
+                    )
+                  : Future<String?>.value(null),
+              extracted.wideMasterUrls.isNotEmpty
+                  ? _resolveArtistVideoStreamUrl(
+                      extracted.wideMasterUrls,
+                      preferWide: true,
+                    )
+                  : Future<String?>.value(null),
+            ]);
+            videoSquareUrl = videoResults[0];
+            videoWideUrl = videoResults[1];
           }
         }
-        if (nextImagePath != null) break;
-        // All candidate Apple Music image URLs on this page failed to download.
-        applePagesConfirmedNoPhoto = true;
+
+        if (forceRefresh || savedImagePath == null || needsPortraitRefresh) {
+          final appleImgUrls = extractAppleMusicArtistImageCandidates(
+            pageBody,
+            artist: cleanArtist,
+          );
+          if (appleImgUrls.isEmpty) {
+            applePagesConfirmedNoPhoto = true;
+          } else {
+            for (final imgUrl in appleImgUrls) {
+              final downloaded = await _downloadArtistPortrait(
+                imgUrl,
+                cleanArtist,
+              );
+              if (downloaded != null) {
+                nextImagePath = downloaded;
+                nextImageSource = 'apple_music';
+                checkedAppleCleanly = true;
+                break;
+              }
+            }
+            if (nextImagePath == null) {
+              // All candidate Apple Music image URLs on this page failed to download.
+              applePagesConfirmedNoPhoto = true;
+            }
+          }
+        }
+
+        final portraitDone =
+            !(forceRefresh || savedImagePath == null || needsPortraitRefresh) ||
+            nextImagePath != null;
+        final videoDone = !includeVideoProfile || resolvedVideoThisRun;
+        if (portraitDone && videoDone) break;
+      }
+
+      if (includeVideoProfile &&
+          !resolvedVideoThisRun &&
+          !appleHadTransientFailure &&
+          itunesContacted &&
+          appleLinkUrls.isEmpty) {
+        videoCheckedCleanly = true;
+        videoVersion = currentArtistVideoVersion;
+        videoSquareUrl = null;
+        videoWideUrl = null;
       }
 
       // Only fall back to Deezer when Apple Music was cleanly
       // checked and genuinely has NO profile picture available (never because
       // of a transient network failure on Apple Music).
       final canUseFallback =
+          (forceRefresh || savedImagePath == null || needsPortraitRefresh) &&
           nextImagePath == null &&
           !appleHadTransientFailure &&
           (applePagesConfirmedNoPhoto ||
@@ -1742,7 +2119,11 @@ class CatalogScanService {
       }
     }
 
-    if (genres.isEmpty && savedImagePath == null) {
+    if (genres.isEmpty &&
+        savedImagePath == null &&
+        !videoCheckedCleanly &&
+        videoSquareUrl == null &&
+        videoWideUrl == null) {
       return existing;
     }
 
@@ -1755,8 +2136,13 @@ class CatalogScanService {
       imageVersion: checkedAppleCleanly
           ? currentArtistImageVersion
           : (existing?.imageVersion ?? 0),
+      videoProfileStreamUrl: videoSquareUrl,
+      videoProfileWideStreamUrl: videoWideUrl,
+      videoProfileChecked: videoCheckedCleanly,
+      videoProfileVersion: videoVersion,
     );
     _artistCache[key] = merged;
+    onResolved?.call(merged);
     await _saveCache();
     return merged;
   }
@@ -2928,6 +3314,147 @@ class CatalogScanService {
   static String? extractAppleMusicArtistImage(String html) =>
       extractAppleMusicArtistImageCandidates(html).firstOrNull;
 
+  /// Extracts Apple Music artist header video profile HLS master playlists
+  /// (`videoArtwork` / `wideVideoArtwork` / `editorialVideo`) strictly from
+  /// the primary `artistDetailHeader` section in `serialized-server-data`.
+  /// Never scrapes album/music-video `.m3u8` URLs from elsewhere on the page.
+  static ({
+    bool artistMatched,
+    List<String> squareMasterUrls,
+    List<String> wideMasterUrls,
+  })
+  extractAppleMusicArtistVideoCandidates(String html, {String? artist}) {
+    final scriptMatch = RegExp(
+      r'''<script[^>]+id=["']serialized-server-data["'][^>]*>([\s\S]*?)</script>''',
+      caseSensitive: false,
+    ).firstMatch(html);
+    if (scriptMatch == null) {
+      return (
+        artistMatched: false,
+        squareMasterUrls: const [],
+        wideMasterUrls: const [],
+      );
+    }
+    try {
+      final decoded = jsonDecode(scriptMatch.group(1)!);
+      final sections = _findAppleMusicSections(decoded);
+      if (sections == null || sections.isEmpty) {
+        return (
+          artistMatched: false,
+          squareMasterUrls: const [],
+          wideMasterUrls: const [],
+        );
+      }
+      Map<String, dynamic>? header;
+      for (final rawSec in sections) {
+        if (rawSec is! Map) continue;
+        final kind = (rawSec['itemKind'] as String? ?? '').toLowerCase();
+        final sectionId = (rawSec['id'] as String? ?? '').toLowerCase();
+        final isExactArtistHeader =
+            kind == 'artistdetailheader' ||
+            sectionId.contains('artistdetailheader');
+        final isFallbackHeader =
+            sectionId.contains('header') || sectionId.contains('hero');
+        if (!isExactArtistHeader && !isFallbackHeader) continue;
+        final items = rawSec['items'];
+        if (items is! List || items.isEmpty || items.first is! Map) continue;
+        if (isExactArtistHeader) {
+          header = Map<String, dynamic>.from(items.first as Map);
+          break;
+        }
+        header ??= Map<String, dynamic>.from(items.first as Map);
+      }
+      if (header == null) {
+        return (
+          artistMatched: false,
+          squareMasterUrls: const [],
+          wideMasterUrls: const [],
+        );
+      }
+
+      final title = header['title'];
+      if (artist != null &&
+          title is String &&
+          title.trim().isNotEmpty &&
+          _normalizeTitle(title) != _normalizeTitle(artist)) {
+        return (
+          artistMatched: false,
+          squareMasterUrls: const [],
+          wideMasterUrls: const [],
+        );
+      }
+
+      final square = <String>[];
+      final wide = <String>[];
+      final seenSquare = <String>{};
+      final seenWide = <String>{};
+
+      void collectUrls(
+        dynamic node, {
+        required bool preferWide,
+      }) {
+        if (node == null) return;
+        if (node is String) {
+          for (final url in _extractRawMotionUrls(node)) {
+            if (preferWide) {
+              if (seenWide.add(url)) wide.add(url);
+            } else {
+              if (seenSquare.add(url)) square.add(url);
+            }
+          }
+        } else if (node is List) {
+          for (final item in node) {
+            collectUrls(item, preferWide: preferWide);
+          }
+        } else if (node is Map) {
+          // Prioritize canonical Apple Music artist motion keys first.
+          final entries = node.entries.toList();
+          entries.sort((a, b) {
+            int priority(String k) {
+              final l = k.toLowerCase();
+              if (l == 'motionartistsquare1x1') return 0;
+              if (l == 'motionartistfullscreen16x9') return 1;
+              if (l == 'motionartistwide16x9') return 2;
+              return 3;
+            }
+
+            return priority(a.key.toString())
+                .compareTo(priority(b.key.toString()));
+          });
+          for (final entry in entries) {
+            final key = entry.key.toString().toLowerCase();
+            final isWideKey =
+                key.contains('wide') ||
+                key.contains('fullscreen') ||
+                key.contains('16x9');
+            final isSquareKey =
+                key.contains('square') || key.contains('1x1');
+            collectUrls(
+              entry.value,
+              preferWide: isSquareKey ? false : (preferWide || isWideKey),
+            );
+          }
+        }
+      }
+
+      collectUrls(header['videoArtwork'], preferWide: false);
+      collectUrls(header['wideVideoArtwork'], preferWide: true);
+      collectUrls(header['editorialVideo'], preferWide: false);
+
+      return (
+        artistMatched: true,
+        squareMasterUrls: square,
+        wideMasterUrls: wide,
+      );
+    } catch (_) {
+      return (
+        artistMatched: false,
+        squareMasterUrls: const [],
+        wideMasterUrls: const [],
+      );
+    }
+  }
+
   static String classifyReleaseType({
     required String collectionName,
     int? trackCount,
@@ -3401,6 +3928,105 @@ class CatalogScanService {
       }
     }
     return [...square, ...other];
+  }
+
+  /// Ranks Apple Music artist profile video HLS variant URLs for direct
+  /// streaming, strictly capped at [maxDimension] (default 1080p: max
+  /// 1080×1080 square or 1920×1080 widescreen) and preferring SDR + H.264/AVC
+  /// at a moderate bitrate for fast startup and low data usage.
+  static List<String> rankArtistVideoVariantUrls(
+    String masterM3u8, {
+    Uri? baseUri,
+    bool preferWide = false,
+    int maxDimension = StorageService.defaultAnimatedArtworkQuality,
+  }) {
+    final lines = masterM3u8
+        .split(RegExp(r'\r?\n'))
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+
+    final maxWideWidth = (maxDimension * 16 / 9).round();
+    final variants =
+        <
+          ({
+            String url,
+            int tierDim,
+            bool isSdr,
+            bool isAvc,
+            int bandwidth,
+          })
+        >[];
+    final seen = <String>{};
+    for (var i = 0; i < lines.length - 1; i++) {
+      final header = lines[i];
+      if (!header.startsWith('#EXT-X-STREAM-INF:')) continue;
+      final urlLine = lines[i + 1];
+      if (urlLine.startsWith('#')) continue;
+
+      final resMatch = RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(header);
+      if (resMatch == null) continue;
+      final w = int.tryParse(resMatch.group(1)!) ?? 0;
+      final h = int.tryParse(resMatch.group(2)!) ?? 0;
+      if (w <= 0 || h <= 0) continue;
+
+      final maxDim = w >= h ? w : h;
+      final minDim = w <= h ? w : h;
+      final ratio = minDim / maxDim;
+      final isShapeMatch = preferWide
+          ? (w > h && ratio >= 0.45 && ratio <= 0.78)
+          : (ratio >= 0.85);
+      if (!isShapeMatch) continue;
+
+      // Hard cap: never exceed 1080p (1080×1080 square or 1920×1080 wide).
+      final withinCap = preferWide
+          ? (h <= maxDimension && w <= maxWideWidth)
+          : (w <= maxDimension && h <= maxDimension);
+      if (!withinCap) continue;
+
+      final tierDim = preferWide ? h : maxDim;
+
+      final codecsMatch = RegExp(r'CODECS="([^"]*)"').firstMatch(header);
+      final codecs = (codecsMatch?.group(1) ?? '').toLowerCase();
+      final isAvc = codecs.contains('avc1') || codecs.isEmpty;
+
+      final rangeMatch = RegExp(
+        r'VIDEO-RANGE=([^,\s]+)',
+        caseSensitive: false,
+      ).firstMatch(header);
+      final videoRange = (rangeMatch?.group(1) ?? '').toLowerCase();
+      final isSdr = videoRange.isEmpty || videoRange == 'sdr';
+
+      final bwMatch =
+          RegExp(r'AVERAGE-BANDWIDTH=(\d+)').firstMatch(header) ??
+          RegExp(r'(?:^|,)BANDWIDTH=(\d+)').firstMatch(header);
+      final bandwidth = int.tryParse(bwMatch?.group(1) ?? '') ?? 0;
+
+      final resolved = baseUri != null
+          ? baseUri.resolve(urlLine).toString()
+          : urlLine;
+      if (seen.add(resolved)) {
+        variants.add((
+          url: resolved,
+          tierDim: tierDim,
+          isSdr: isSdr,
+          isAvc: isAvc,
+          bandwidth: bandwidth,
+        ));
+      }
+    }
+
+    variants.sort((a, b) {
+      if (a.isSdr != b.isSdr) return a.isSdr ? -1 : 1;
+      if (a.isAvc != b.isAvc) return a.isAvc ? -1 : 1;
+      if (a.tierDim != b.tierDim) {
+        return b.tierDim.compareTo(a.tierDim);
+      }
+      final aBw = a.bandwidth > 0 ? a.bandwidth : 0x7fffffff;
+      final bBw = b.bandwidth > 0 ? b.bandwidth : 0x7fffffff;
+      return aBw.compareTo(bBw);
+    });
+    return variants.map((v) => v.url).toList();
   }
 
   /// Selects the best single motion variant URL (prefers 1:1 H.264 up to 1080p).

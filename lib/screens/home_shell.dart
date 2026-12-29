@@ -69,7 +69,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         };
         if (!handled) setState(() => _selectedIndex = 0);
       },
-      child: child,
+      child: _SearchKeyboardMotion(enabled: _selectedIndex == 1, child: child),
     );
   }
 
@@ -123,22 +123,24 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             final currentTrack = state.track;
             if (currentTrack == null) return const SizedBox.shrink();
             final controller = context.read<MusicController>();
-            return MiniPlayer(
-              track: currentTrack,
-              isPlaying: state.isPlaying,
-              isLoading: state.isLoading,
-              albumTint: state.albumTint,
-              positionListenable: controller.positionNotifier,
-              durationListenable: controller.durationNotifier,
-              isFavorite: state.isFavorite,
-              onToggleFavorite: () =>
-                  controller.toggleFavorite(currentTrack.id),
-              onOpenStart: controller.prepareNowPlayingOpen,
-              onTap: () {
-                Navigator.push(context, NowPlayingScreen.route());
-              },
-              onPlayPause: controller.togglePlayPause,
-              onNext: controller.skipNext,
+            return RepaintBoundary(
+              child: MiniPlayer(
+                track: currentTrack,
+                isPlaying: state.isPlaying,
+                isLoading: state.isLoading,
+                albumTint: state.albumTint,
+                positionListenable: controller.positionNotifier,
+                durationListenable: controller.durationNotifier,
+                isFavorite: state.isFavorite,
+                onToggleFavorite: () =>
+                    controller.toggleFavorite(currentTrack.id),
+                onOpenStart: controller.prepareNowPlayingOpen,
+                onTap: () {
+                  Navigator.push(context, NowPlayingScreen.route());
+                },
+                onPlayPause: controller.togglePlayPause,
+                onNext: controller.skipNext,
+              ),
             );
           },
         ),
@@ -241,6 +243,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ),
           child: SafeArea(
             top: false,
+            maintainBottomViewPadding: true,
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 60),
               child: Row(
@@ -272,6 +275,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       selected: true,
                     ),
                     label: 'Library',
+                    splashFactory: NoSplash.splashFactory,
                     active: _selectedIndex == 2,
                     onTap: () => setState(() => _selectedIndex = 2),
                   ),
@@ -292,8 +296,81 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 }
 
+/// Let Scaffold position both the results and the player using one inset.
+/// Follow frame-by-frame IME updates directly. Smooth only large jumps on
+/// keyboards that report the final height without intermediate frames.
+class _SearchKeyboardMotion extends StatefulWidget {
+  const _SearchKeyboardMotion({required this.enabled, required this.child});
+  final bool enabled;
+  final Widget child;
+
+  @override
+  State<_SearchKeyboardMotion> createState() => _SearchKeyboardMotionState();
+}
+
+class _SearchKeyboardMotionState extends State<_SearchKeyboardMotion>
+    with SingleTickerProviderStateMixin {
+  late final _height = AnimationController.unbounded(vsync: this);
+  double? _lastInset;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncHeight();
+  }
+
+  @override
+  void didUpdateWidget(_SearchKeyboardMotion oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.enabled != oldWidget.enabled) _syncHeight();
+  }
+
+  void _syncHeight() {
+    final target = MediaQuery.viewInsetsOf(context).bottom;
+    final previous = _lastInset;
+    _lastInset = target;
+    if (!widget.enabled ||
+        previous == null ||
+        MediaQuery.disableAnimationsOf(context)) {
+      _height.value = target;
+    } else if (target != previous) {
+      if ((target - previous).abs() < 80 || (target > 0 && previous > 0)) {
+        _height.value = target;
+      } else {
+        _height.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _height.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    return AnimatedBuilder(
+      animation: _height,
+      child: widget.child,
+      builder: (_, child) => MediaQuery(
+        data: media.copyWith(
+          viewInsets: media.viewInsets.copyWith(bottom: _height.value),
+        ),
+        child: child!,
+      ),
+    );
+  }
+}
+
 class _NavItem extends StatelessWidget {
   const _NavItem({
+    this.splashFactory,
     required this.icon,
     required this.activeIcon,
     required this.label,
@@ -302,6 +379,7 @@ class _NavItem extends StatelessWidget {
   });
 
   final Widget icon;
+  final InteractiveInkFeatureFactory? splashFactory;
   final Widget activeIcon;
   final String label;
   final bool active;
@@ -312,6 +390,7 @@ class _NavItem extends StatelessWidget {
     final p = context.palette;
     return Expanded(
       child: InkWell(
+        splashFactory: splashFactory,
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),

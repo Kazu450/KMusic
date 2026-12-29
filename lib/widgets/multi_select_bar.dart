@@ -15,6 +15,7 @@ import 'track_actions_sheet.dart';
 class TrackMultiSelectHeader extends StatelessWidget {
   const TrackMultiSelectHeader({
     super.key,
+    this.borderless = false,
     required this.selectedCount,
     required this.totalCount,
     required this.onClose,
@@ -26,6 +27,8 @@ class TrackMultiSelectHeader extends StatelessWidget {
   final VoidCallback onClose;
   final VoidCallback onToggleSelectAll;
 
+  final bool borderless;
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
@@ -33,11 +36,13 @@ class TrackMultiSelectHeader extends StatelessWidget {
 
     return Container(
       padding: const EdgeInsets.fromLTRB(4, 2, 8, 2),
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(KazuPalette.radiusControl),
-        border: Border.all(color: p.border, width: 1),
-      ),
+      decoration: borderless
+          ? null
+          : BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(KazuPalette.radiusControl),
+              border: Border.all(color: p.border, width: 1),
+            ),
       child: Row(
         children: [
           IconButton(
@@ -72,6 +77,7 @@ class TrackMultiSelectHeader extends StatelessWidget {
 class TrackMultiSelectActionBar extends StatelessWidget {
   const TrackMultiSelectActionBar({
     super.key,
+    this.borderless = false,
     required this.selectedTracks,
     required this.onDone,
     this.playlistId,
@@ -79,6 +85,7 @@ class TrackMultiSelectActionBar extends StatelessWidget {
     this.respectSystemBottomInset = true,
   });
 
+  final bool borderless;
   final List<AudioTrack> selectedTracks;
   final VoidCallback onDone;
   final String? playlistId;
@@ -214,10 +221,12 @@ class TrackMultiSelectActionBar extends StatelessWidget {
         count > 0 && selectedTracks.every((t) => controller.isFavorite(t.id));
 
     final content = Container(
-      decoration: BoxDecoration(
-        color: p.surface,
-        border: Border(top: BorderSide(color: p.border, width: 1)),
-      ),
+      decoration: borderless
+          ? null
+          : BoxDecoration(
+              color: p.surface,
+              border: Border(top: BorderSide(color: p.border, width: 1)),
+            ),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,

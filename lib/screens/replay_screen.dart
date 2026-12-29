@@ -8,6 +8,7 @@ import '../models/listening_history.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
 import '../widgets/artwork_box.dart';
+import '../widgets/rewind_details.dart';
 import '../widgets/clean_bottom_sheet.dart';
 import '../widgets/clean_toast.dart';
 import '../widgets/empty_state_view.dart';
@@ -184,28 +185,28 @@ class _ReplayScreenState extends State<ReplayScreen> {
           ),
           if (_period != ReplayPeriod.allTime)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
               child: Align(
                 alignment: AlignmentDirectional.centerStart,
                 child: Wrap(
-                  spacing: 8,
+                  spacing: 18,
+                  runSpacing: 4,
                   children: [
                     if (_period == ReplayPeriod.thisMonth)
-                      OutlinedButton.icon(
-                        onPressed: _chooseMonth,
-                        icon: const Icon(Icons.expand_more_rounded, size: 17),
-                        label: Text(ReplayStats.monthName(_selectedDate.month)),
+                      _InlinePeriodPicker(
+                        label: ReplayStats.monthName(_selectedDate.month),
+                        onTap: _chooseMonth,
                       ),
-                    OutlinedButton.icon(
-                      onPressed: () => _chooseYear(controller),
-                      icon: const Icon(Icons.expand_more_rounded, size: 17),
-                      label: Text('${_selectedDate.year}'),
+                    _InlinePeriodPicker(
+                      label: '${_selectedDate.year}',
+                      onTap: () => _chooseYear(controller),
                     ),
                   ],
                 ),
               ),
             ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
           Expanded(
             child: stats.isEmpty
                 ? EmptyStateView(
@@ -225,138 +226,145 @@ class _ReplayScreenState extends State<ReplayScreen> {
     );
   }
 
+  void _openRewindStory(BuildContext context, ReplayStats stats) {
+    Navigator.push(
+      context,
+      PageRouteBuilder<void>(
+        transitionDuration: const Duration(milliseconds: 320),
+        reverseTransitionDuration: const Duration(milliseconds: 240),
+        pageBuilder: (_, _, _) => ReplayStoryScreen(stats: stats),
+        transitionsBuilder: (_, animation, _, child) {
+          final curved = CurvedAnimation(
+            parent: animation,
+            curve: Curves.easeOutCubic,
+          );
+          return FadeTransition(
+            opacity: curved,
+            child: ScaleTransition(
+              scale: Tween(begin: 0.96, end: 1.0).animate(curved),
+              child: child,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Widget _buildDashboard(
     BuildContext context,
     KazuPalette p,
     MusicController controller,
     ReplayStats stats,
   ) {
+    final topArtistArt = stats.topArtists.firstOrNull?.artworkPath;
+    final topTrackArt = stats.topTracks.firstOrNull?.artworkPath;
+
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+      padding: const EdgeInsets.fromLTRB(16, 18, 16, 36),
       children: [
-        Container(
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            color: p.surface,
-            borderRadius: BorderRadius.circular(KazuPalette.radiusCard),
-            border: Border.all(color: p.border, width: 1),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          stats.periodTitle,
+                  Text(
+                    stats.periodTitle,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: p.textMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: [
+                      TweenAnimationBuilder<int>(
+                        key: ValueKey('${_period.name}_${stats.totalMinutes}'),
+                        tween: IntTween(begin: 0, end: stats.totalMinutes),
+                        duration: const Duration(milliseconds: 700),
+                        curve: Curves.easeOutCubic,
+                        builder: (_, val, _) => Text(
+                          '$val',
                           style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: p.textMuted,
+                            fontSize: 48,
+                            fontWeight: FontWeight.w800,
+                            color: p.textPrimary,
+                            letterSpacing: -1.6,
+                            height: 1.0,
                           ),
                         ),
-                        const SizedBox(height: 6),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.baseline,
-                          textBaseline: TextBaseline.alphabetic,
-                          children: [
-                            TweenAnimationBuilder<int>(
-                              key: ValueKey(
-                                '${_period.name}_${stats.totalMinutes}',
-                              ),
-                              tween: IntTween(
-                                begin: 0,
-                                end: stats.totalMinutes,
-                              ),
-                              duration: const Duration(milliseconds: 700),
-                              curve: Curves.easeOutCubic,
-                              builder: (_, val, _) => Text(
-                                '$val',
-                                style: TextStyle(
-                                  fontSize: 44,
-                                  fontWeight: FontWeight.w800,
-                                  color: p.textPrimary,
-                                  letterSpacing: -1.5,
-                                  height: 1.0,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              'min',
-                              style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                                color: p.textBody,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (stats.topArtists.firstOrNull?.artworkPath != null ||
-                      stats.topTracks.firstOrNull?.artworkPath != null)
-                    ArtworkBox(
-                      artworkPath:
-                          stats.topArtists.firstOrNull?.artworkPath ??
-                          stats.topTracks.firstOrNull?.artworkPath,
-                      size: 62,
-                      radius: KazuPalette.radiusControl,
-                      iconSize: 22,
-                    ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  _MiniStat(label: 'Songs', value: '${stats.uniqueSongs}'),
-                  _MiniStat(label: 'Artists', value: '${stats.uniqueArtists}'),
-                  _MiniStat(label: 'Albums', value: '${stats.uniqueAlbums}'),
-                ],
-              ),
-              const SizedBox(height: 18),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: () => Navigator.push(
-                    context,
-                    PageRouteBuilder<void>(
-                      transitionDuration: const Duration(milliseconds: 320),
-                      reverseTransitionDuration: const Duration(
-                        milliseconds: 240,
                       ),
-                      pageBuilder: (_, _, _) => ReplayStoryScreen(stats: stats),
-                      transitionsBuilder: (_, animation, _, child) {
-                        final curved = CurvedAnimation(
-                          parent: animation,
-                          curve: Curves.easeOutCubic,
-                        );
-                        return FadeTransition(
-                          opacity: curved,
-                          child: ScaleTransition(
-                            scale: Tween(begin: 0.96, end: 1.0).animate(curved),
-                            child: child,
-                          ),
-                        );
-                      },
+                      const SizedBox(width: 8),
+                      Text(
+                        'min',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          color: p.textBody,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            if (topArtistArt != null && topArtistArt.isNotEmpty)
+              RewindArtistAvatar(
+                artworkPath: topArtistArt,
+                size: 64,
+                iconSize: 26,
+              )
+            else if (topTrackArt != null && topTrackArt.isNotEmpty)
+              ArtworkBox(
+                artworkPath: topTrackArt,
+                size: 62,
+                radius: KazuPalette.radiusCompact,
+                iconSize: 22,
+              ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        Row(
+          children: [
+            _MiniStat(label: 'Plays', value: '${stats.totalPlays}'),
+            _MiniStat(label: 'Songs', value: '${stats.uniqueSongs}'),
+            _MiniStat(label: 'Artists', value: '${stats.uniqueArtists}'),
+            _MiniStat(label: 'Albums', value: '${stats.uniqueAlbums}'),
+          ],
+        ),
+        const SizedBox(height: 20),
+        Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
+        InkWell(
+          onTap: () => _openRewindStory(context, stats),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 15),
+            child: Row(
+              children: [
+                Icon(Icons.play_arrow_rounded, size: 22, color: p.textPrimary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Play Rewind Story',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: p.textPrimary,
                     ),
                   ),
-                  icon: const Icon(Icons.play_arrow_rounded, size: 20),
-                  label: const Text('Play Rewind Story'),
                 ),
-              ),
-            ],
+                Icon(Icons.chevron_right_rounded, size: 20, color: p.iconIdle),
+              ],
+            ),
           ),
         ),
-        const SizedBox(height: 12),
+        Divider(height: 1, color: p.border.withValues(alpha: 0.55)),
         if (stats.topTracks.isNotEmpty) ...[
           const SizedBox(height: 24),
-          _SectionTitle(label: 'Top Songs'),
+          const _SectionTitle(label: 'Top Songs'),
           const SizedBox(height: 10),
           ...List.generate(stats.topTracks.take(5).length, (i) {
             final item = stats.topTracks[i];
@@ -367,7 +375,8 @@ class _ReplayScreenState extends State<ReplayScreen> {
               rank: i + 1,
               title: item.title,
               subtitle: item.artist,
-              trailing: '${item.minutes} min',
+              trailingPrimary: songPlayLabel(item.playCount),
+              trailingSecondary: '${item.minutes} min',
               artworkPath: item.artworkPath,
               onTap: matchingTrack == null
                   ? null
@@ -382,8 +391,10 @@ class _ReplayScreenState extends State<ReplayScreen> {
           }),
         ],
         if (stats.topArtists.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
           const SizedBox(height: 22),
-          _SectionTitle(label: 'Top Artists'),
+          const _SectionTitle(label: 'Top Artists'),
           const SizedBox(height: 10),
           ...List.generate(stats.topArtists.take(5).length, (i) {
             final item = stats.topArtists[i];
@@ -394,8 +405,9 @@ class _ReplayScreenState extends State<ReplayScreen> {
               rank: i + 1,
               title: item.name,
               subtitle: '',
-              trailing: '${item.minutes} min',
+              trailingPrimary: '${item.minutes} min',
               artworkPath: item.artworkPath,
+              isCircleArtwork: true,
               onTap: matchingArtist == null
                   ? null
                   : () => Navigator.push(
@@ -409,8 +421,10 @@ class _ReplayScreenState extends State<ReplayScreen> {
           }),
         ],
         if (stats.topAlbums.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
           const SizedBox(height: 22),
-          _SectionTitle(label: 'Top Albums'),
+          const _SectionTitle(label: 'Top Albums'),
           const SizedBox(height: 10),
           ...List.generate(stats.topAlbums.take(5).length, (i) {
             final item = stats.topAlbums[i];
@@ -434,7 +448,7 @@ class _ReplayScreenState extends State<ReplayScreen> {
               rank: i + 1,
               title: item.name,
               subtitle: item.artist,
-              trailing: '${item.minutes} min',
+              trailingPrimary: '${item.minutes} min',
               artworkPath: item.artworkPath,
               onTap: matchingAlbum == null
                   ? null
@@ -448,8 +462,10 @@ class _ReplayScreenState extends State<ReplayScreen> {
           }),
         ],
         if (stats.topGenres.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Divider(height: 1, color: p.border.withValues(alpha: 0.45)),
           const SizedBox(height: 22),
-          _SectionTitle(label: 'Top Genres'),
+          const _SectionTitle(label: 'Top Genres'),
           const SizedBox(height: 10),
           for (final genre in stats.topGenres)
             Padding(
@@ -492,6 +508,39 @@ class _ReplayScreenState extends State<ReplayScreen> {
   }
 }
 
+class _InlinePeriodPicker extends StatelessWidget {
+  const _InlinePeriodPicker({required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: p.textPrimary,
+              ),
+            ),
+            const SizedBox(width: 4),
+            Icon(Icons.expand_more_rounded, size: 18, color: p.textMuted),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _SectionTitle extends StatelessWidget {
   const _SectionTitle({required this.label});
   final String label;
@@ -526,7 +575,7 @@ class _MiniStat extends StatelessWidget {
           Text(
             value,
             style: TextStyle(
-              fontSize: 16,
+              fontSize: 18,
               fontWeight: FontWeight.w700,
               color: p.textPrimary,
             ),
@@ -544,87 +593,110 @@ class _RankedRow extends StatelessWidget {
     required this.rank,
     required this.title,
     required this.subtitle,
-    required this.trailing,
+    required this.trailingPrimary,
+    this.trailingSecondary,
     this.artworkPath,
+    this.isCircleArtwork = false,
     this.onTap,
   });
 
   final int rank;
   final String title;
   final String subtitle;
-  final String trailing;
+  final String trailingPrimary;
+  final String? trailingSecondary;
   final String? artworkPath;
+  final bool isCircleArtwork;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(KazuPalette.radiusCompact),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 24,
-                child: Text(
-                  '$rank',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: rank == 1 ? p.textPrimary : p.textMuted,
-                  ),
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 9),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 24,
+              child: Text(
+                '$rank',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: rank == 1 ? p.textPrimary : p.textMuted,
                 ),
               ),
-              const SizedBox(width: 8),
+            ),
+            const SizedBox(width: 10),
+            if (isCircleArtwork)
+              RewindArtistAvatar(
+                artworkPath: artworkPath,
+                size: 44,
+                iconSize: 20,
+              )
+            else
               ArtworkBox(
                 artworkPath: artworkPath,
                 size: 44,
-                radius: KazuPalette.radiusControl,
+                radius: KazuPalette.radiusCompact,
                 iconSize: 18,
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  if (subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 2),
                     Text(
-                      title,
+                      subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: p.textPrimary,
-                      ),
+                      style: TextStyle(fontSize: 12, color: p.textMuted),
                     ),
-                    if (subtitle.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12, color: p.textMuted),
-                      ),
-                    ],
                   ],
-                ),
+                ],
               ),
-              const SizedBox(width: 8),
-              Text(
-                trailing,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                  color: p.textMuted,
+            ),
+            const SizedBox(width: 10),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  trailingPrimary,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: p.textPrimary,
+                  ),
                 ),
-              ),
-            ],
-          ),
+                if (trailingSecondary case final secondary?) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    secondary,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: p.textMuted,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ],
         ),
       ),
     );
