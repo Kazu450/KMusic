@@ -16,6 +16,15 @@ import 'theme/app_theme.dart';
 import 'theme/app_tokens.dart';
 import 'widgets/animated_artwork_canvas.dart';
 
+const kAudioServiceConfig = AudioServiceConfig(
+  androidNotificationChannelId: 'com.kazu.music.playback',
+  androidNotificationChannelName: '$appName Playback',
+  androidNotificationIcon: 'drawable/ic_notification_kmusic',
+  androidNotificationOngoing: false,
+  androidStopForegroundOnPause: false,
+  androidResumeOnClick: false,
+);
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Keep decoded image cache lean to avoid GC pauses and memory pressure.
@@ -37,14 +46,7 @@ Future<void> main() async {
   try {
     await AudioService.init(
       builder: () => audioHandler,
-      config: const AudioServiceConfig(
-        androidNotificationChannelId: 'com.kazu.music.playback',
-        androidNotificationChannelName: '$appName Playback',
-        androidNotificationIcon: 'drawable/ic_notification_kmusic',
-        androidNotificationOngoing: false,
-        androidStopForegroundOnPause: false,
-        androidResumeOnClick: false,
-      ),
+      config: kAudioServiceConfig,
     ).timeout(const Duration(seconds: 8));
   } catch (_) {
     // Keep the same local player if the Android service binds late or fails.

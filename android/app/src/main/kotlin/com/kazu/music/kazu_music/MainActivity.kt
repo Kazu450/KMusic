@@ -38,9 +38,60 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
+    private val connectivity by lazy {
+        getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+    }
+    private var wifiChannel: MethodChannel? = null
+    private var networkCallbackRegistered = false
+    private fun wifiActive(): Boolean = runCatching {
+        connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+            ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+    }.getOrDefault(false)
+
+    private val networkListener = object : android.net.ConnectivityManager.NetworkCallback() {
+        private fun changed() = runOnUiThread { wifiChannel?.invokeMethod("wifi", wifiActive()) }
+        override fun onLost(network: android.net.Network) = changed()
+        override fun onAvailable(network: android.net.Network) = changed()
+        override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) = changed()
+    }
+
+    override fun onDestroy() {
+        if (networkCallbackRegistered) {
+            runCatching { connectivity.unregisterNetworkCallback(networkListener) }
+            networkCallbackRegistered = false
+        }
+        wifiChannel?.setMethodCallHandler(null)
+        wifiChannel = null
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        wifiChannel = MethodChannel(messenger, "kmusic/wifi").apply {
+            setMethodCallHandler { _, result -> result.success(wifiActive()) }
+        }
+        if (Build.VERSION.SDK_INT >= 24 && !networkCallbackRegistered) {
+            networkCallbackRegistered = runCatching {
+                connectivity.registerDefaultNetworkCallback(networkListener)
+                true
+            }.getOrDefault(false)
+        }
+        // A slow remote seek must not block local frame reads or media scans.
+        MethodChannel(
+            messenger,
+            "com.kazu.music/motion_frame",
+            StandardMethodCodec.INSTANCE,
+            messenger.makeBackgroundTaskQueue()
+        ).setMethodCallHandler { call, result ->
+            val url = call.argument<String>("path")
+            if (call.method != "extractVideoFrameRgba" || url == null || !url.startsWith("https://")) {
+                result.notImplemented()
+            } else {
+                result.success(extractVideoFrameRgba(url, streaming = true))
+            }
+        }
+
         MethodChannel(
             messenger,
             "com.kazu.music/media_scanner",
@@ -128,18 +179,22 @@ class MainActivity : AudioServiceActivity() {
         })
     }
 
-    private fun extractVideoFrameRgba(path: String): Map<String, Any>? = runCatching {
+    private fun extractVideoFrameRgba(path: String, streaming: Boolean = false): Map<String, Any>? = runCatching {
         var file = File(path)
-        if (file.extension.equals("m3u8", ignoreCase = true)) {
+        if (!streaming && file.extension.equals("m3u8", ignoreCase = true)) {
             val siblingMp4 = File(path.substringBeforeLast('.') + ".mp4")
             if (siblingMp4.isFile) {
                 file = siblingMp4
             }
         }
-        if (!file.isFile) return null
+        if (!streaming && !file.isFile) return null
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(file.absolutePath)
+            if (streaming) {
+                retriever.setDataSource(path, mapOf("User-Agent" to "Mozilla/5.0"))
+            } else {
+                retriever.setDataSource(file.absolutePath)
+            }
             val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(
                     500_000L,

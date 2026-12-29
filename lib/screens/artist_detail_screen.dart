@@ -1,3 +1,5 @@
+import '../widgets/confirm_removal.dart';
+
 import 'dart:io';
 import 'dart:math';
 
@@ -201,6 +203,14 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
           if (mounted) setState(() => _fetchingArtistPhoto = false);
         }
       case 'reset_photo':
+        if (!await confirmRemoval(
+              context,
+              "Reset artist photo?",
+              "Remove the custom photo for ${liveArtist.name}?",
+              "Reset",
+            ) ||
+            !context.mounted)
+          return;
         await controller.updateArtistMetadata(
           oldArtist: liveArtist.name,
           newArtist: liveArtist.name,
@@ -599,156 +609,153 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                   final highlighted = _isSelecting ? selected : active;
                   return SwipeToQueueTile(
                     enabled: !_isSelecting,
-                    onQueue: () => queueTrackWithToast(
-                      context,
-                      controller,
-                      track,
-                    ),
+                    onQueue: () =>
+                        queueTrackWithToast(context, controller, track),
                     child: InkWell(
                       onTap: () {
-                      if (_isSelecting) {
-                        _toggleSelection(track.id);
-                      } else {
-                        controller.playSmartRadio(
-                          track,
-                          pool: liveArtist.tracks,
-                          source: PlaybackSource(
-                            label: 'PLAYING FROM ARTIST',
-                            title: liveArtist.name,
-                          ),
-                        );
-                      }
-                    },
-                    onLongPress: () {
-                      HapticFeedback.selectionClick();
-                      _toggleSelection(track.id);
-                    },
-                    borderRadius: BorderRadius.circular(
-                      KazuPalette.radiusCompact,
-                    ),
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 56),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 7,
-                      ),
-                      decoration: highlighted
-                          ? BoxDecoration(
-                              color: p.subtle.withValues(
-                                alpha: selected ? 0.85 : 0.65,
-                              ),
-                              borderRadius: BorderRadius.circular(
-                                KazuPalette.radiusCompact,
-                              ),
-                            )
-                          : null,
-                      child: Row(
-                        children: [
-                          if (_isSelecting) ...[
-                            Padding(
-                              padding: const EdgeInsets.only(right: 10),
-                              child: Icon(
-                                selected
-                                    ? Icons.check_circle_rounded
-                                    : Icons.radio_button_unchecked_rounded,
-                                size: 22,
-                                color: selected ? p.brandAccent : p.iconIdle,
-                              ),
+                        if (_isSelecting) {
+                          _toggleSelection(track.id);
+                        } else {
+                          controller.playSmartRadio(
+                            track,
+                            pool: liveArtist.tracks,
+                            source: PlaybackSource(
+                              label: 'PLAYING FROM ARTIST',
+                              title: liveArtist.name,
                             ),
-                          ] else if (active) ...[
-                            Container(
-                              width: 2.5,
-                              height: 30,
-                              decoration: BoxDecoration(
-                                color: p.brandAccent,
-                                borderRadius: BorderRadius.circular(2),
+                          );
+                        }
+                      },
+                      onLongPress: () {
+                        HapticFeedback.selectionClick();
+                        _toggleSelection(track.id);
+                      },
+                      borderRadius: BorderRadius.circular(
+                        KazuPalette.radiusCompact,
+                      ),
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 56),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 7,
+                        ),
+                        decoration: highlighted
+                            ? BoxDecoration(
+                                color: p.subtle.withValues(
+                                  alpha: selected ? 0.85 : 0.65,
+                                ),
+                                borderRadius: BorderRadius.circular(
+                                  KazuPalette.radiusCompact,
+                                ),
+                              )
+                            : null,
+                        child: Row(
+                          children: [
+                            if (_isSelecting) ...[
+                              Padding(
+                                padding: const EdgeInsets.only(right: 10),
+                                child: Icon(
+                                  selected
+                                      ? Icons.check_circle_rounded
+                                      : Icons.radio_button_unchecked_rounded,
+                                  size: 22,
+                                  color: selected ? p.brandAccent : p.iconIdle,
+                                ),
+                              ),
+                            ] else if (active) ...[
+                              Container(
+                                width: 2.5,
+                                height: 30,
+                                decoration: BoxDecoration(
+                                  color: p.brandAccent,
+                                  borderRadius: BorderRadius.circular(2),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            SizedBox(
+                              width: 24,
+                              child: Text(
+                                '${idx + 1}',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: active
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: active ? p.textPrimary : p.textMuted,
+                                ),
                               ),
                             ),
                             const SizedBox(width: 8),
-                          ],
-                          SizedBox(
-                            width: 24,
-                            child: Text(
-                              '${idx + 1}',
-                              textAlign: TextAlign.center,
+                            ArtworkBox(
+                              artworkPath: track.artworkPath,
+                              size: 42,
+                              radius: KazuPalette.radiusCompact,
+                              iconSize: 16,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    track.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: active
+                                          ? FontWeight.w700
+                                          : FontWeight.w600,
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    track.displayArtists,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: p.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              active && controller.isPlaying
+                                  ? 'Playing'
+                                  : track.formattedDuration,
                               style: TextStyle(
-                                fontSize: 13,
+                                fontSize: 12,
                                 fontWeight: active
-                                    ? FontWeight.w700
+                                    ? FontWeight.w600
                                     : FontWeight.w500,
                                 color: active ? p.textPrimary : p.textMuted,
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          ArtworkBox(
-                            artworkPath: track.artworkPath,
-                            size: 42,
-                            radius: KazuPalette.radiusCompact,
-                            iconSize: 16,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(
-                                  track.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: active
-                                        ? FontWeight.w700
-                                        : FontWeight.w600,
-                                    color: p.textPrimary,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  track.displayArtists,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: p.textMuted,
-                                  ),
-                                ),
-                              ],
+                            IconButton(
+                              onPressed: () =>
+                                  showTrackActionsSheet(context, track),
+                              icon: Icon(
+                                Icons.more_vert_rounded,
+                                size: 18,
+                                color: p.iconIdle,
+                              ),
+                              constraints: const BoxConstraints(
+                                minWidth: 36,
+                                minHeight: 36,
+                              ),
+                              padding: EdgeInsets.zero,
+                              tooltip: 'Track options',
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            active && controller.isPlaying
-                                ? 'Playing'
-                                : track.formattedDuration,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: active
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                              color: active ? p.textPrimary : p.textMuted,
-                            ),
-                          ),
-                          IconButton(
-                            onPressed: () =>
-                                showTrackActionsSheet(context, track),
-                            icon: Icon(
-                              Icons.more_vert_rounded,
-                              size: 18,
-                              color: p.iconIdle,
-                            ),
-                            constraints: const BoxConstraints(
-                              minWidth: 36,
-                              minHeight: 36,
-                            ),
-                            padding: EdgeInsets.zero,
-                            tooltip: 'Track options',
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
                     ),
                   );
                 },

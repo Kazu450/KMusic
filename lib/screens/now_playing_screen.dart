@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
@@ -67,6 +68,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   void initState() {
     super.initState();
     AnimatedCanvasCache.setNowPlayingOpen(true);
+    context.read<MusicController>()
+      ..loadDeferredTrack()
+      ..prepareStreamBlend();
     _snapBackController =
         AnimationController(
           vsync: this,
@@ -473,18 +477,22 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: [
-          _UtilityButton(
-            palette: p,
-            icon: Icons.lyrics_outlined,
-            label: 'Lyrics',
-            active: _showLyrics,
-            onTap: () => setState(() => _showLyrics = !_showLyrics),
+          Flexible(
+            child: _UtilityButton(
+              palette: p,
+              icon: Icons.lyrics_outlined,
+              label: 'Lyrics',
+              active: _showLyrics,
+              onTap: () => setState(() => _showLyrics = !_showLyrics),
+            ),
           ),
-          _UtilityButton(
-            palette: p,
-            icon: Icons.queue_music_rounded,
-            label: 'Queue',
-            onTap: () => showQueueSheet(context),
+          Flexible(
+            child: _UtilityButton(
+              palette: p,
+              icon: Icons.queue_music_rounded,
+              label: 'Queue',
+              onTap: () => showQueueSheet(context),
+            ),
           ),
         ],
       ),
@@ -497,21 +505,28 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     AudioTrack track,
     MusicController controller,
   ) {
-    return Column(
-      children: [
-        const Spacer(flex: 1),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final maxByWidth = constraints.maxWidth * 0.98;
-            final maxByHeight = (MediaQuery.sizeOf(context).height * 0.44)
-                .clamp(210.0, 400.0);
-            final artSize =
-                (maxByWidth < maxByHeight ? maxByWidth : maxByHeight).clamp(
-                  210.0,
-                  400.0,
-                );
-            if (controller.animatedCanvasEnabled) {
-              return AnimatedAlbumCanvas(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final textScaler = MediaQuery.textScalerOf(context);
+        final compact =
+            constraints.maxHeight < 580 || constraints.maxWidth < 340;
+        final extraFontH = math.max(0.0, textScaler.scale(16) - 16.0) * 3.5;
+        final reservedControlsH = (compact ? 248.0 : 292.0) + extraFontH;
+        final maxByWidth = constraints.maxWidth * 0.98;
+        final maxByHeight = math.min(
+          constraints.maxHeight * 0.56,
+          math.max(96.0, constraints.maxHeight - reservedControlsH - 16.0),
+        );
+        final artSize = math
+            .min(400.0, math.min(maxByWidth, maxByHeight))
+            .clamp(48.0, 400.0)
+            .toDouble();
+
+        return Column(
+          children: [
+            const Spacer(flex: 1),
+            if (controller.animatedCanvasEnabled)
+              AnimatedAlbumCanvas(
                 tall: false,
                 artworkPath: track.artworkPath,
                 customCanvasPath: controller.currentCustomCanvasPath,
@@ -522,19 +537,25 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 prewarmNextPath: !_showLyrics
                     ? controller.nextTrackCanvasPath
                     : null,
-              );
-            }
-            return ArtworkBox(
-              artworkPath: track.artworkPath,
-              size: artSize,
-              radius: KazuPalette.radiusCard,
-              iconSize: 56,
-            );
-          },
-        ),
-        const Spacer(flex: 2),
-        ..._playbackControls(context, p, track, controller),
-      ],
+              )
+            else
+              ArtworkBox(
+                artworkPath: track.artworkPath,
+                size: artSize,
+                radius: KazuPalette.radiusCard,
+                iconSize: (artSize * 0.2).clamp(28.0, 56.0),
+              ),
+            const Spacer(flex: 2),
+            ..._playbackControls(
+              context,
+              p,
+              track,
+              controller,
+              compact: compact,
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -665,6 +686,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           Expanded(
             flex: 6,
             child: SyncedLyricsView(
+              key: ValueKey((
+                controller.options.number('align'),
+                controller.options.number('font'),
+              )),
+              centered: controller.options.number('align') == 2,
+              forceLeft: controller.options.number('align') == 1,
+              tapToSeek: controller.options.flag('tap'),
+              fontSize: controller.options.number('font').toDouble(),
               toolbarIconColor: p.iconIdle,
               loadState: controller.lyricsState,
               document: controller.currentLyrics,
@@ -728,6 +757,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       children: [
         Expanded(
           child: SyncedLyricsView(
+            key: ValueKey((
+              controller.options.number('align'),
+              controller.options.number('font'),
+            )),
+            centered: controller.options.number('align') == 2,
+            forceLeft: controller.options.number('align') == 1,
+            tapToSeek: controller.options.flag('tap'),
+            fontSize: controller.options.number('font').toDouble(),
             toolbarIconColor: p.iconIdle,
             loadState: controller.lyricsState,
             document: controller.currentLyrics,
@@ -944,9 +981,15 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     );
   }
 
+  static Widget _motionTransition(Widget child, Animation<double> opacity) =>
+      child is AnimatedEdgeBlendPalette
+      ? FadeTransition(opacity: opacity, child: child)
+      : child;
+
   EdgeBlendPalette _immersiveBlendPalette(MusicController controller) {
     final extracted = controller.currentEdgeBlendPalette;
-    if (extracted != null) return extracted;
+    if (extracted != null && controller.currentMotionColorsReady)
+      return extracted;
     final raw =
         controller.currentArtworkEdgeColor ??
         controller.currentTallCanvasBgColor ??
@@ -1021,65 +1064,38 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 : null,
             alignment: isWide ? Alignment.center : Alignment.topCenter,
             builder: (motion) {
-              // Only show the full-bleed tall animated layout + multi-color
-              // blend once the animated artwork is actually loaded & ready.
-              // When absent, downloading, or still loading, show the square
-              // cover over the Color Gradient background.
-              final hasLiveMotion =
-                  motion != null && controller.currentMotionColorsReady;
+              // The blend can finish independently while the video is visible.
+              final hasLiveMotion = motion != null;
+              Widget reveal(Widget child) => AnimatedSwitcher(
+                key: ValueKey(track.id),
+                duration: const Duration(milliseconds: 240),
+                transitionBuilder: _motionTransition,
+                switchInCurve: Curves.easeOut,
+                layoutBuilder: (current, previous) => Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (hasLiveMotion)
+                      for (final old in previous) IgnorePointer(child: old),
+                    ?current,
+                  ],
+                ),
+                child: child,
+              );
               final fp = hasLiveMotion
                   ? animatedControlsPalette
                   : gradientControlsPalette;
 
               if (!hasLiveMotion) {
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ColoredBox(color: basePalette.canvas),
-                    AmbientArtworkBackdrop(
-                      colors: controller.currentArtworkColors,
-                      isPlaying: false,
-                      artworkPath: track.artworkPath,
-                      style: PlayerBackgroundStyle.gradient,
-                    ),
-                    isWide
-                        ? _buildFullArtWideView(
-                            context,
-                            fp,
-                            track,
-                            controller,
-                            null,
-                            padding,
-                          )
-                        : _buildFullArtPortraitView(
-                            context,
-                            fp,
-                            track,
-                            controller,
-                            blendPalette,
-                            null,
-                            size,
-                            padding,
-                          ),
-                  ],
-                );
-              }
-
-              final heroHeight = (size.width * 4 / 3).clamp(
-                280.0,
-                size.height * 0.72,
-              );
-
-              return AnimatedEdgeBlendPalette(
-                key: ValueKey(tallPath),
-                palette: blendPalette,
-                builder: (context, animatedPalette) {
-                  return Stack(
+                return reveal(
+                  Stack(
                     fit: StackFit.expand,
                     children: [
-                      FullArtMultiColorBackdrop(
-                        palette: animatedPalette,
-                        heroHeight: isWide ? 0 : heroHeight,
+                      ColoredBox(color: basePalette.canvas),
+                      AmbientArtworkBackdrop(
+                        colors: controller.currentArtworkColors,
+                        isPlaying: false,
+                        artworkPath: track.artworkPath,
+                        style: PlayerBackgroundStyle.gradient,
                       ),
                       isWide
                           ? _buildFullArtWideView(
@@ -1087,7 +1103,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                               fp,
                               track,
                               controller,
-                              motion,
+                              null,
                               padding,
                             )
                           : _buildFullArtPortraitView(
@@ -1095,14 +1111,53 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                               fp,
                               track,
                               controller,
-                              animatedPalette,
-                              motion,
+                              blendPalette,
+                              null,
                               size,
                               padding,
                             ),
                     ],
-                  );
-                },
+                  ),
+                );
+              }
+
+              final heroHeight = _fullArtHeroHeight(size);
+
+              return reveal(
+                AnimatedEdgeBlendPalette(
+                  key: ValueKey(tallPath),
+                  palette: blendPalette,
+                  builder: (context, animatedPalette) {
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        FullArtMultiColorBackdrop(
+                          palette: animatedPalette,
+                          heroHeight: isWide ? 0 : heroHeight,
+                        ),
+                        isWide
+                            ? _buildFullArtWideView(
+                                context,
+                                fp,
+                                track,
+                                controller,
+                                motion,
+                                padding,
+                              )
+                            : _buildFullArtPortraitView(
+                                context,
+                                fp,
+                                track,
+                                controller,
+                                animatedPalette,
+                                motion,
+                                size,
+                                padding,
+                              ),
+                      ],
+                    );
+                  },
+                ),
               );
             },
           ),
@@ -1110,6 +1165,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         ],
       ),
     );
+  }
+
+  double _fullArtHeroHeight(Size size) {
+    final maxHero = math.max(160.0, size.height * 0.72);
+    final minHero = math.min(280.0, maxHero);
+    return (size.width * 4 / 3).clamp(minHero, maxHero);
   }
 
   Widget _buildFullArtPortraitView(
@@ -1124,15 +1185,25 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   ) {
     // Match Apple Music's exact native 3:4 tall aspect ratio (width * 4 / 3)
     // so the animated artwork is NEVER zoomed in or cropped on the sides.
-    final heroHeight = (size.width * 4 / 3).clamp(280.0, size.height * 0.72);
-    final bottomInset = padding.bottom + 14;
-    final controlsTop = (heroHeight - 28).clamp(
-      size.height * 0.52,
-      (size.height - bottomInset - 245).clamp(size.height * 0.45, size.height),
+    final textScaler = MediaQuery.textScalerOf(context);
+    final compact = size.height < 680 || size.width < 340;
+    final extraFontH = math.max(0.0, textScaler.scale(16) - 16.0) * 4.2;
+    final minControlsH = (compact ? 242.0 : 254.0) + extraFontH;
+    final heroHeight = _fullArtHeroHeight(size);
+    final bottomInset = padding.bottom + (compact ? 10.0 : 14.0);
+    final maxControlsTop = math.max(
+      padding.top + 8.0,
+      size.height - bottomInset - minControlsH,
     );
-    final controlsHeight = (size.height - bottomInset - controlsTop).clamp(
-      245.0,
+    final minControlsTop = math.min(size.height * 0.52, maxControlsTop);
+    final controlsTop = (heroHeight - 28).clamp(minControlsTop, maxControlsTop);
+    final availableControlsH = math.max(
+      0.0,
+      size.height - bottomInset - controlsTop,
+    );
+    final controlsHeight = math.min(
       380.0,
+      math.max(minControlsH, availableControlsH),
     );
 
     if (motion != null) {
@@ -1161,14 +1232,15 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           // bottom; zero top text/buttons/line).
           Positioned(
             top: controlsTop,
-            left: 20,
-            right: 20,
+            left: compact ? 16 : 20,
+            right: compact ? 16 : 20,
             bottom: bottomInset,
             child: _buildFullArtControls(
               context,
               fp,
               track,
               controller,
+              compact: compact,
               expandVertical: true,
             ),
           ),
@@ -1179,11 +1251,32 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     // No animated artwork (or still downloading/loading) -> clean square cover
     // on the Color Gradient background, zero top text/buttons/line, and the
     // exact same control positioning.
-    final maxSquare = (size.height * 0.40).clamp(200.0, 360.0);
-    final artSize = (size.width - 40).clamp(200.0, maxSquare);
+    final horizontalPad = compact ? 16.0 : 20.0;
+    final topInset = padding.top + (compact ? 10.0 : 16.0);
+    final effectiveControlsH = math.min(
+      controlsHeight,
+      math.max(0.0, size.height - topInset - bottomInset - 96.0),
+    );
+    final availForArt = math.max(
+      48.0,
+      size.height - topInset - bottomInset - effectiveControlsH - 20.0,
+    );
+    final maxSquare = math.min(
+      360.0,
+      math.min(size.height * 0.42, availForArt),
+    );
+    final artSize = math.max(
+      48.0,
+      math.min(math.max(48.0, size.width - (horizontalPad * 2)), maxSquare),
+    );
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(20, padding.top + 16, 20, bottomInset),
+      padding: EdgeInsets.fromLTRB(
+        horizontalPad,
+        topInset,
+        horizontalPad,
+        bottomInset,
+      ),
       child: Column(
         children: [
           const Spacer(flex: 1),
@@ -1202,17 +1295,18 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               artworkPath: track.artworkPath,
               size: artSize,
               radius: KazuPalette.radiusCard,
-              iconSize: 56,
+              iconSize: (artSize * 0.2).clamp(28.0, 56.0),
             ),
           ),
           const Spacer(flex: 1),
           SizedBox(
-            height: controlsHeight,
+            height: effectiveControlsH,
             child: _buildFullArtControls(
               context,
               fp,
               track,
               controller,
+              compact: compact,
               expandVertical: true,
             ),
           ),
@@ -1240,10 +1334,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         builder: (context, constraints) {
           final maxArtH = constraints.maxHeight * 0.88;
           final maxArtW = constraints.maxWidth * 0.42;
-          final artSize = (maxArtW < maxArtH ? maxArtW : maxArtH).clamp(
-            160.0,
-            380.0,
-          );
+          final maxDim = math.max(80.0, math.min(maxArtW, maxArtH));
+          final artSize = maxDim
+              .clamp(math.min(160.0, maxDim), 380.0)
+              .toDouble();
           return Row(
             children: [
               Expanded(
@@ -1506,6 +1600,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               const SizedBox(height: 12),
               Expanded(
                 child: SyncedLyricsView(
+                  key: ValueKey((
+                    controller.options.number('align'),
+                    controller.options.number('font'),
+                  )),
+                  centered: controller.options.number('align') == 2,
+                  forceLeft: controller.options.number('align') == 1,
+                  tapToSeek: controller.options.flag('tap'),
+                  fontSize: controller.options.number('font').toDouble(),
                   toolbarIconColor: lp.iconIdle,
                   loadState: controller.lyricsState,
                   document: controller.currentLyrics,
@@ -1566,12 +1668,17 @@ class _UtilityButton extends StatelessWidget {
           children: [
             Icon(icon, size: 18, color: active ? p.textPrimary : p.iconIdle),
             const SizedBox(width: 6),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                color: active ? p.textPrimary : p.textMuted,
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                softWrap: false,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                  color: active ? p.textPrimary : p.textMuted,
+                ),
               ),
             ),
           ],

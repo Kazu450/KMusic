@@ -24,13 +24,16 @@ class EmptyStateView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    final screenW = MediaQuery.sizeOf(context).width;
+    final compact = screenW < 360;
+    final textScaler = MediaQuery.textScalerOf(context);
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
+      child: SingleChildScrollView(
+        padding: EdgeInsets.all(compact ? 14 : 24),
         child: Container(
           width: double.infinity,
           constraints: const BoxConstraints(maxWidth: 420),
-          padding: const EdgeInsets.all(24),
+          padding: EdgeInsets.all(compact ? 18 : 24),
           decoration: BoxDecoration(
             color: p.surface,
             borderRadius: BorderRadius.circular(KazuPalette.radiusCard),
@@ -54,24 +57,52 @@ class EmptyStateView extends StatelessWidget {
                 style: TextStyle(fontSize: 14, height: 1.45, color: p.textBody),
               ),
               const SizedBox(height: 20),
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton(
-                      onPressed: onPrimaryPressed,
-                      child: Text(primaryLabel),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final hasSecondary =
+                      secondaryLabel != null && onSecondaryPressed != null;
+                  final stackButtons =
+                      hasSecondary &&
+                      (constraints.maxWidth < 250 ||
+                          (textScaler.scale(14) > 17 &&
+                              constraints.maxWidth < 300));
+                  final primaryBtn = ElevatedButton(
+                    onPressed: onPrimaryPressed,
+                    child: Text(
+                      primaryLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                  ),
-                  if (secondaryLabel != null && onSecondaryPressed != null) ...[
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: onSecondaryPressed,
-                        child: Text(secondaryLabel!),
-                      ),
+                  );
+                  if (!hasSecondary) {
+                    return SizedBox(width: double.infinity, child: primaryBtn);
+                  }
+                  final secondaryBtn = OutlinedButton(
+                    onPressed: onSecondaryPressed,
+                    child: Text(
+                      secondaryLabel!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                  ],
-                ],
+                  );
+                  if (stackButtons) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        primaryBtn,
+                        const SizedBox(height: 10),
+                        secondaryBtn,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: primaryBtn),
+                      const SizedBox(width: 10),
+                      Expanded(child: secondaryBtn),
+                    ],
+                  );
+                },
               ),
             ],
           ),

@@ -1,4 +1,10 @@
 import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
+
+import 'player_options.dart';
+
 import 'dart:io';
 import 'dart:math';
 
@@ -8,17 +14,17 @@ import 'package:just_audio/just_audio.dart';
 
 import '../models/audio_track.dart';
 
-enum SleepTimerMode {
-  off,
-  minutes,
-  endOfTrack,
-}
+enum SleepTimerMode { off, minutes, endOfTrack }
 
 class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   KazuAudioHandler({
     AudioPlayer? player,
+    Future<bool> Function()? focusRequester,
     Duration startupCommandTimeout = const Duration(seconds: 2),
-  }) : _startupCommandTimeout = startupCommandTimeout {
+    Duration stallRecoveryTimeout = const Duration(seconds: 6),
+  }) : _focusRequester = focusRequester,
+       _startupCommandTimeout = startupCommandTimeout,
+       _stallRecoveryTimeout = stallRecoveryTimeout {
     if (player != null) {
       _androidEqualizer = null;
       _player = player;
@@ -27,9 +33,7 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _player = AudioPlayer(
         handleAudioSessionActivation: false,
         handleInterruptions: false,
-        audioPipeline: AudioPipeline(
-          androidAudioEffects: [_androidEqualizer!],
-        ),
+        audioPipeline: AudioPipeline(androidAudioEffects: [_androidEqualizer!]),
       );
     } else {
       _androidEqualizer = null;
@@ -41,7 +45,45 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _bindPlayerStreams();
   }
 
+  PlayerOptions? _options;
+  bool _resumeAfterDisconnect = false;
+  StreamSubscription<AudioDevicesChangedEvent>? _deviceSubscription;
+  void configureOutput(PlayerOptions options) {
+    _options = options;
+    if (!options.flag('resume') || !options.flag('disconnect'))
+      _resumeAfterDisconnect = false;
+    _applyOutput();
+  }
+
+  void _applyOutput() {
+    final o = _options;
+    if (o == null || !Platform.isAndroid) return;
+    unawaited(
+      const MethodChannel('kmusic/output')
+          .invokeMethod<void>('set', {
+            'mono': o.flag('mono'),
+            'fade': _sleepMode == SleepTimerMode.endOfTrack
+                ? 0
+                : o.number('fade'),
+          })
+          .catchError(
+            (Object error) =>
+                _report('Audio output configuration failed', error),
+          ),
+    );
+  }
+
+  final Future<bool> Function()? _focusRequester;
+  String? _lastPlaybackError;
+  String? get lastPlaybackError => _lastPlaybackError;
+  void _report(String operation, [Object? error]) {
+    final reason = error is PlatformException ? error.code : error?.runtimeType;
+    _lastPlaybackError = reason == null ? operation : '$operation ($reason)';
+    debugPrint('KMusic: $_lastPlaybackError');
+  }
+
   final Duration _startupCommandTimeout;
+  final Duration _stallRecoveryTimeout;
   late final AudioPlayer _player;
   late final AndroidEqualizer? _androidEqualizer;
   Future<AudioSession>? _sessionSetup;
@@ -72,35 +114,58 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void>? _taskRemoval;
   Future<void>? _decoderReset;
   Timer? _playStartWatch;
+  Timer? _stallWatch;
   int _playStartAttempt = 0;
+  int _stallRecoveries = 0;
   int? _stoppedIndex;
   Duration? _stoppedPosition;
   int _queuedUpNextCount = 0;
   int? _lastObservedIndex;
+  Duration? _lastObservedPosition;
   List<double> _eqGains = [0.0, 0.0, 0.0, 0.0, 0.0];
   Future<void> Function()? onBeforeTaskRemoved;
+  void Function(String trackId, Duration? duration)? onNaturalEnd;
+  void Function(Duration? position)? onHistorySeek;
+  int _historySeekToken = 0;
 
   bool get isEqualizerSupported => _androidEqualizer != null;
   bool get hasLoadedAudio =>
       _hasLoadedAudio && _player.processingState != ProcessingState.idle;
   List<AudioTrack> get currentTracks => List.unmodifiable(_tracks);
   AudioTrack? get currentTrack {
-    final idx = _pendingIndex ?? _stoppedIndex ?? _player.currentIndex;
+    final idx = currentIndex;
     if (idx == null || idx < 0 || idx >= _tracks.length) return null;
     return _tracks[idx];
   }
 
   /// Frame-accurate position, extrapolated from the last platform update.
-  Duration get livePosition => _stoppedPosition ?? _player.position;
+  Duration get livePosition {
+    if (_stoppedPosition != null) return _stoppedPosition!;
+    final pos = _player.position;
+    if (pos > Duration.zero || hasLoadedAudio) return pos;
+    return _lastObservedPosition ?? Duration.zero;
+  }
   Duration? get liveDuration => _player.duration;
 
-  Stream<Duration> get positionStream =>
-      _player.positionStream.where((_) => !_loadFailed);
+  Stream<Duration> get positionStream => _player.positionStream.where(
+    (_) => !_loadFailed && hasLoadedAudio && _player.currentIndex != null,
+  );
   Stream<Duration?> get durationStream => _player.durationStream;
-  Stream<int?> get currentIndexStream =>
-      _player.currentIndexStream.where((_) => !_loadFailed);
-  int? get currentIndex => _stoppedIndex ?? _player.currentIndex;
-  bool get isPlaybackRunning => hasLoadedAudio && _player.playing &&
+  Stream<int?> get currentIndexStream => _player.currentIndexStream.where(
+    (index) => !_loadFailed && (index != null || _tracks.isEmpty),
+  );
+  int? get currentIndex {
+    final idx =
+        _pendingIndex ??
+        _stoppedIndex ??
+        _player.currentIndex ??
+        _lastObservedIndex;
+    if (idx == null || idx < 0 || idx >= _tracks.length) return null;
+    return idx;
+  }
+  bool get isPlaybackRunning =>
+      hasLoadedAudio &&
+      _player.playing &&
       _player.processingState != ProcessingState.completed;
   bool get isMutatingQueue => _suppressIndexEvents;
   Stream<bool> get playingStream => _player.playingStream;
@@ -114,7 +179,25 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   void _bindPlayerStreams() {
     _player.playbackEventStream.listen((event) {
-      if (!_loadFailed) playbackState.add(_transformEvent(event));
+      if (!_loadFailed) {
+        if (_player.playing && _player.processingState == ProcessingState.ready) {
+          _playStartWatch?.cancel();
+          _playStartWatch = null;
+          _stallWatch?.cancel();
+          _stallWatch = null;
+          _stallRecoveries = 0;
+        }
+        playbackState.add(_transformEvent(event));
+      }
+    });
+
+    _player.positionStream.listen((pos) {
+      if (!_loadFailed &&
+          !_suppressIndexEvents &&
+          hasLoadedAudio &&
+          _player.currentIndex != null) {
+        _lastObservedPosition = pos;
+      }
     });
 
     _player.loopModeStream.listen((loopMode) {
@@ -123,24 +206,31 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         LoopMode.one => AudioServiceRepeatMode.one,
         LoopMode.all => AudioServiceRepeatMode.all,
       };
-      playbackState.add(
-        playbackState.value.copyWith(repeatMode: repeat),
-      );
+      playbackState.add(playbackState.value.copyWith(repeatMode: repeat));
     });
 
     _player.currentIndexStream.listen((index) {
       if (_suppressIndexEvents) return;
-      if (_lastObservedIndex != null &&
-          index != null &&
-          index > _lastObservedIndex!) {
+      if (index == null) {
+        // Ignore transient or background-reset null indices while a queue is
+        // still loaded so resumption stays on the last active track.
+        if (_tracks.isEmpty) {
+          _lastObservedIndex = null;
+          _lastObservedPosition = null;
+        }
+        return;
+      }
+      if (_lastObservedIndex != null && index > _lastObservedIndex!) {
         final delta = index - _lastObservedIndex!;
         _queuedUpNextCount = (_queuedUpNextCount - delta).clamp(
           0,
           _tracks.length,
         );
       }
-      _lastObservedIndex = index;
-      if (index != null && index >= 0 && index < queue.value.length) {
+      if (index >= 0 && index < _tracks.length) {
+        _lastObservedIndex = index;
+      }
+      if (index >= 0 && index < queue.value.length) {
         mediaItem.add(queue.value[index]);
       }
       if (_sleepMode == SleepTimerMode.endOfTrack &&
@@ -152,8 +242,41 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       }
     });
 
+    _player.positionDiscontinuityStream.listen((change) {
+      if (_suppressIndexEvents ||
+          _loadFailed ||
+          change.reason != PositionDiscontinuityReason.autoAdvance)
+        return;
+      final previous = change.previousEvent;
+      final index = previous.currentIndex;
+      if (index != null && index >= 0 && index < _tracks.length) {
+        onNaturalEnd?.call(_tracks[index].id, previous.duration);
+      }
+    });
     _player.processingStateStream.listen((state) {
-      if (state == ProcessingState.completed) {
+      if (state == ProcessingState.ready) {
+        _stallWatch?.cancel();
+        _stallWatch = null;
+        if (_player.playing) {
+          _playStartWatch?.cancel();
+          _playStartWatch = null;
+          _stallRecoveries = 0;
+        }
+      } else if (state == ProcessingState.idle) {
+        _stallWatch?.cancel();
+        _stallWatch = null;
+      } else if (state == ProcessingState.loading ||
+          state == ProcessingState.buffering) {
+        _armStallWatchIfNeeded();
+      } else if (state == ProcessingState.completed) {
+        _playStartWatch?.cancel();
+        _playStartWatch = null;
+        _stallWatch?.cancel();
+        _stallWatch = null;
+        final track = currentTrack;
+        if (track != null && !_suppressIndexEvents && !_loadFailed) {
+          onNaturalEnd?.call(track.id, _player.duration);
+        }
         if (_sleepMode == SleepTimerMode.endOfTrack) {
           _lastCompletedIndex = null;
           _clearSleepTimerInternal();
@@ -190,18 +313,12 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           ? Duration(milliseconds: track.durationMs)
           : null,
       artUri: track.artworkPath != null ? Uri.file(track.artworkPath!) : null,
-      extras: {
-        'filePath': track.filePath,
-        'format': track.format,
-      },
+      extras: {'filePath': track.filePath, 'format': track.format},
     );
   }
 
   AudioSource _toAudioSource(AudioTrack track) {
-    return AudioSource.file(
-      track.filePath,
-      tag: _toMediaItem(track),
-    );
+    return AudioSource.file(track.filePath, tag: _toMediaItem(track));
   }
 
   bool _isSameTrackOrder(List<AudioTrack> incoming) {
@@ -214,6 +331,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     }
     return true;
   }
+
+  AndroidAudioManager? _focusManager;
 
   Future<AudioSession> _configureAudioSession() async {
     final session = await AudioSession.instance;
@@ -228,8 +347,11 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     );
     _audioSession = session;
     _noisySubscription ??= session.becomingNoisyEventStream.listen((_) {
-      unawaited(pause());
+      handleBecomingNoisy();
     });
+    _deviceSubscription ??= session.devicesChangedEventStream.listen(
+      handleDevicesChanged,
+    );
     if (!Platform.isAndroid) {
       _interruptionSubscription ??= session.interruptionEventStream.listen(
         _handleAudioInterruption,
@@ -238,21 +360,57 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     return session;
   }
 
-  /// Handles raw Android audio focus changes directly so notification duck
-  /// events ([AndroidAudioFocus.lossTransientCanDuck]) neither pause playback
-  /// nor lower volume.
+  /// Pauses playback on headset/Bluetooth disconnect when configured.
+  void handleBecomingNoisy() {
+    if ((_options?.flag('disconnect') ?? true) &&
+        (_desiredPlaying || _player.playing)) {
+      unawaited(pause().catchError((_) {}));
+      _resumeAfterDisconnect = _options?.flag('resume') ?? false;
+    }
+  }
+
+  /// Resumes playback when a headphone/Bluetooth output reconnects after a disconnect pause.
+  void handleDevicesChanged(AudioDevicesChangedEvent event) {
+    if (!_resumeAfterDisconnect || _pausedByInterruption || _desiredPlaying) {
+      return;
+    }
+    if (event.devicesAdded.any(
+      (d) =>
+          d.isOutput &&
+          {
+            // audio_session exposes the Android output categories as experimental.
+            // ignore: experimental_member_use
+            AudioDeviceType.wiredHeadset,
+            // ignore: experimental_member_use
+            AudioDeviceType.wiredHeadphones,
+            // ignore: experimental_member_use
+            AudioDeviceType.bluetoothA2dp,
+            // ignore: experimental_member_use
+            AudioDeviceType.bluetoothLe,
+            // ignore: experimental_member_use
+            AudioDeviceType.usbAudio,
+          }.contains(d.type),
+    )) {
+      _resumeAfterDisconnect = false;
+      unawaited(
+        play().catchError(
+          (Object error) =>
+              _report('Auto-resume on device connect failed', error),
+        ),
+      );
+    }
+  }
+
+  /// Handle notification focus separately from calls and permanent loss.
   void handleAndroidAudioFocus(AndroidAudioFocus focus) {
     switch (focus) {
       case AndroidAudioFocus.lossTransientCanDuck:
-        // Never pause and never duck volume when a notification arrives.
-        if (_player.volume < 1.0 && !_suppressIndexEvents) {
-          unawaited(_player.setVolume(1.0).catchError((_) {}));
-        }
+        // Keep playback and ongoing fades unchanged.
         break;
       case AndroidAudioFocus.lossTransient:
         if (_player.playing || _desiredPlaying) {
-          _pausedByInterruption = true;
           unawaited(pause().catchError((_) {}));
+          _pausedByInterruption = true;
         }
         break;
       case AndroidAudioFocus.loss:
@@ -284,8 +442,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           break;
         case AudioInterruptionType.pause:
           if (_player.playing || _desiredPlaying) {
-            _pausedByInterruption = true;
             unawaited(pause().catchError((_) {}));
+            _pausedByInterruption = true;
           }
           break;
         case AudioInterruptionType.unknown:
@@ -332,28 +490,40 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<bool> _tryActivateAudioSession() async {
     try {
       final existing = _audioSession;
-      final session = existing ?? await (_sessionSetup ??= _configureAudioSession())
-          .timeout(const Duration(seconds: 2));
-      if (Platform.isAndroid) {
-        return await AndroidAudioManager()
-            .requestAudioFocus(
-              AndroidAudioFocusRequest(
-                gainType: AndroidAudioFocusGainType.gain,
-                audioAttributes: const AndroidAudioAttributes(
-                  contentType: AndroidAudioContentType.music,
-                  usage: AndroidAudioUsage.media,
+      final session =
+          existing ??
+          await (_sessionSetup ??= _configureAudioSession()).timeout(
+            const Duration(seconds: 2),
+          );
+      if (_focusRequester != null || Platform.isAndroid) {
+        try {
+          if (_focusRequester != null)
+            return await _focusRequester().timeout(_startupCommandTimeout);
+          return await (_focusManager ??= AndroidAudioManager())
+              .requestAudioFocus(
+                AndroidAudioFocusRequest(
+                  gainType: AndroidAudioFocusGainType.gain,
+                  audioAttributes: const AndroidAudioAttributes(
+                    contentType: AndroidAudioContentType.music,
+                    usage: AndroidAudioUsage.media,
+                  ),
+                  // Receive the duck event so the selected policy can handle it.
+                  willPauseWhenDucked: true,
+                  onAudioFocusChanged: handleAndroidAudioFocus,
                 ),
-                // Prevent Android AudioFlinger from auto-ducking volume while
-                // our own callback ignores notification duck events so songs
-                // never pause or quiet down on notifications.
-                willPauseWhenDucked: true,
-                onAudioFocusChanged: handleAndroidAudioFocus,
-              ),
-            )
-            .timeout(const Duration(seconds: 2));
+              )
+              .timeout(const Duration(seconds: 2));
+        } catch (error) {
+          _report(
+            'Audio focus request failed, trying session activation',
+            error,
+          );
+          _focusManager = null;
+        }
       }
       return await session.setActive(true).timeout(const Duration(seconds: 2));
-    } catch (_) {
+    } catch (error) {
+      _report('Audio session activation failed', error);
       return false;
     } finally {
       _sessionSetup = null;
@@ -365,18 +535,93 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   void _markLoadFailed(int index, Duration position) {
     _playStartWatch?.cancel();
+    _playStartWatch = null;
+    _stallWatch?.cancel();
+    _stallWatch = null;
     _playStartAttempt++;
     _hasLoadedAudio = false;
     _desiredPlaying = false;
     _loadFailed = true;
     _stoppedIndex = index;
     _stoppedPosition = position;
-    playbackState.add(playbackState.value.copyWith(
-      playing: false,
-      processingState: AudioProcessingState.idle,
-      updatePosition: position,
-      queueIndex: index,
-    ));
+    _lastObservedIndex = index;
+    _lastObservedPosition = position;
+    playbackState.add(
+      playbackState.value.copyWith(
+        playing: false,
+        processingState: AudioProcessingState.idle,
+        updatePosition: position,
+        queueIndex: index,
+      ),
+    );
+  }
+
+  void _armStallWatchIfNeeded() {
+    if (!_desiredPlaying ||
+        _suppressIndexEvents ||
+        !_hasLoadedAudio ||
+        _loadFailed ||
+        _playStartWatch != null ||
+        _stallWatch != null ||
+        _taskRemoval != null) {
+      return;
+    }
+    final token = _switchToken;
+    final attempt = _playStartAttempt;
+    _stallWatch = Timer(_stallRecoveryTimeout, () {
+      _stallWatch = null;
+      if (!_desiredPlaying ||
+          _suppressIndexEvents ||
+          _loadFailed ||
+          _taskRemoval != null ||
+          token != _switchToken ||
+          attempt != _playStartAttempt) {
+        return;
+      }
+      final state = _player.processingState;
+      if (state != ProcessingState.loading &&
+          state != ProcessingState.buffering) {
+        return;
+      }
+      final index = currentIndex ?? 0;
+      final position = livePosition;
+      if (_stallRecoveries >= 1 || _tracks.isEmpty) {
+        _report('Playback stalled in $state');
+        _markLoadFailed(index, position);
+        return;
+      }
+      _stallRecoveries++;
+      _report('Recovering stalled playback in $state');
+      final tracks = List<AudioTrack>.of(_tracks);
+      final original = List<AudioTrack>.of(_unshuffledTracks);
+      final recoveryToken = ++_switchToken;
+      final recoveryAttempt = ++_playStartAttempt;
+      _hasLoadedAudio = false;
+      unawaited(() async {
+        try {
+          await _resetDecoder();
+          if (!_desiredPlaying ||
+              recoveryToken != _switchToken ||
+              recoveryAttempt != _playStartAttempt ||
+              _taskRemoval != null) {
+            return;
+          }
+          await _playTrackList(
+            tracks,
+            initialIndex: index,
+            initialPosition: position,
+            unshuffledSource: original,
+            allowStartRecovery: false,
+          );
+        } catch (error) {
+          _report('Stall recovery failed', error);
+          if (recoveryToken == _switchToken &&
+              recoveryAttempt == _playStartAttempt) {
+            _markLoadFailed(index, position);
+          }
+        }
+      }());
+    });
   }
 
   Future<void> _resetDecoder() async {
@@ -392,43 +637,58 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   Future<void> _launchPlayer(int token, {bool allowRecovery = true}) async {
-    if (!_desiredPlaying || token != _switchToken || _player.playing) return;
-    final attempt = ++_playStartAttempt;
-    bool stillRequested() => _desiredPlaying &&
-        token == _switchToken && attempt == _playStartAttempt;
-
-    var active = await _tryActivateAudioSession();
-    if (!active && stillRequested()) {
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      if (!stillRequested()) return;
-      active = await _tryActivateAudioSession();
+    if (!_desiredPlaying ||
+        token != _switchToken ||
+        (_player.playing && _player.processingState == ProcessingState.ready)) {
+      return;
     }
+    final attempt = ++_playStartAttempt;
+    bool stillRequested() =>
+        _desiredPlaying &&
+        token == _switchToken &&
+        attempt == _playStartAttempt;
+
+    final active = await _tryActivateAudioSession();
     if (!stillRequested()) return;
     if (!active) {
-      final state = _player.processingState;
-      if (state == ProcessingState.loading || state == ProcessingState.buffering) {
-        _markLoadFailed(_pendingIndex ?? currentIndex ?? 0, livePosition);
-      } else {
-        _desiredPlaying = false;
-      }
+      // Keep the prepared queue for a later explicit Play without decoder recovery.
+      _desiredPlaying = false;
+      _playStartWatch?.cancel();
+      _playStartWatch = null;
+      _stallWatch?.cancel();
+      _stallWatch = null;
+      _report('Audio focus unavailable');
+      playbackState.add(
+        playbackState.value.copyWith(
+          playing: false,
+          processingState: AudioProcessingState.ready,
+          updatePosition: livePosition,
+          queueIndex: _pendingIndex ?? currentIndex,
+        ),
+      );
       return;
     }
 
-    final index = _pendingIndex ?? _player.currentIndex ?? 0;
-    final position = _player.position;
+    final index = _pendingIndex ?? currentIndex ?? 0;
+    final position = livePosition;
     final tracks = List<AudioTrack>.of(_tracks);
     final original = List<AudioTrack>.of(_unshuffledTracks);
     Future<void> recoverStart() async {
       if (!stillRequested() || _taskRemoval != null) return;
       _playStartWatch?.cancel();
+      _playStartWatch = null;
+      _stallWatch?.cancel();
+      _stallWatch = null;
       _playStartAttempt++;
       final recoveryAttempt = _playStartAttempt;
       final recoveryToken = ++_switchToken;
       _hasLoadedAudio = false;
       try {
         await _resetDecoder();
-        if (!_desiredPlaying || recoveryToken != _switchToken ||
-            recoveryAttempt != _playStartAttempt || _taskRemoval != null) {
+        if (!_desiredPlaying ||
+            recoveryToken != _switchToken ||
+            recoveryAttempt != _playStartAttempt ||
+            _taskRemoval != null) {
           return;
         }
         if (allowRecovery) {
@@ -442,8 +702,10 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         } else {
           _markLoadFailed(index, position);
         }
-      } catch (_) {
-        if (recoveryToken == _switchToken && recoveryAttempt == _playStartAttempt) {
+      } catch (error) {
+        _report('Playback recovery failed', error);
+        if (recoveryToken == _switchToken &&
+            recoveryAttempt == _playStartAttempt) {
           _markLoadFailed(index, position);
         }
       }
@@ -452,16 +714,26 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     // just_audio's play future normally lives until pause or the end of the
     // track. Watch startup state separately and repair one failed start.
     _playStartWatch?.cancel();
+    _stallWatch?.cancel();
+    _stallWatch = null;
     _playStartWatch = Timer(const Duration(seconds: 3), () {
+      _playStartWatch = null;
       final state = _player.processingState;
-      if (!_player.playing || state == ProcessingState.idle ||
-          state == ProcessingState.loading || state == ProcessingState.buffering) {
+      if (!_player.playing ||
+          state == ProcessingState.idle ||
+          state == ProcessingState.loading ||
+          state == ProcessingState.buffering) {
         unawaited(recoverStart());
       }
     });
-    unawaited(Future<void>.sync(_player.play).catchError(
-      (Object _) => recoverStart(),
-    ));
+    if (!_player.playing) {
+      unawaited(
+        Future<void>.sync(_player.play).catchError((Object error) {
+          _report('Playback start failed', error);
+          return recoverStart();
+        }),
+      );
+    }
   }
 
   Future<void> _loadSourcesWithRetry(
@@ -475,17 +747,21 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (token != _switchToken) {
         throw PlayerInterruptedException('A newer playback request took over');
       }
-      await _player.setAudioSources(
-        sources,
-        initialIndex: index,
-        initialPosition: initialPosition,
-      ).timeout(const Duration(seconds: 6));
+      await _player
+          .setAudioSources(
+            sources,
+            initialIndex: index,
+            initialPosition: initialPosition,
+          )
+          .timeout(const Duration(seconds: 6));
       if (_player.processingState != ProcessingState.ready &&
           _player.processingState != ProcessingState.completed) {
         await _player.processingStateStream
-            .where((state) =>
-                state == ProcessingState.ready ||
-                state == ProcessingState.completed)
+            .where(
+              (state) =>
+                  state == ProcessingState.ready ||
+                  state == ProcessingState.completed,
+            )
             .timeout(_startupCommandTimeout)
             .first;
       }
@@ -540,9 +816,7 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           .timeout(Duration(milliseconds: isColdStart ? 160 : 40));
     } catch (_) {}
 
-    await Future<void>.delayed(
-      Duration(milliseconds: isColdStart ? 20 : 5),
-    );
+    await Future<void>.delayed(Duration(milliseconds: isColdStart ? 20 : 5));
   }
 
   /// Mutes and pauses briefly around pipeline swaps/seeks so ExoPlayer doesn't
@@ -562,7 +836,7 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       await Future<void>.delayed(const Duration(milliseconds: 8));
       if (token != _switchToken) return;
       await _player.pause().timeout(_startupCommandTimeout);
-    } else {
+    } else if (!isColdStart) {
       await _setStartupVolume(0.0);
     }
     if (token != _switchToken) return;
@@ -634,19 +908,23 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _desiredPlaying = shouldResume;
     _suppressIndexEvents = true;
     _pendingIndex = clampedIndex;
+    _lastObservedIndex = clampedIndex;
+    _lastObservedPosition = position;
     if (clampedIndex < queue.value.length) {
       mediaItem.add(queue.value[clampedIndex]);
     }
 
     try {
-      await _player.seek(position, index: clampedIndex)
+      await _player
+          .seek(position, index: clampedIndex)
           .timeout(const Duration(seconds: 3));
       if (token != _switchToken) return;
       if (_player.volume < 1.0) {
         await _setStartupVolume(1.0);
       }
       await _launchPlayer(token);
-    } catch (_) {
+    } catch (error) {
+      _report('Queue seek failed', error);
       if (token != _switchToken || _taskRemoval != null) return;
       _hasLoadedAudio = false;
       try {
@@ -680,12 +958,12 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     bool autoPlay = true,
     List<AudioTrack>? unshuffledSource,
   }) => _playTrackList(
-        tracks,
-        initialIndex: initialIndex,
-        initialPosition: initialPosition,
-        autoPlay: autoPlay,
-        unshuffledSource: unshuffledSource,
-      );
+    tracks,
+    initialIndex: initialIndex,
+    initialPosition: initialPosition,
+    autoPlay: autoPlay,
+    unshuffledSource: unshuffledSource,
+  );
 
   Future<void> _playTrackList(
     List<AudioTrack> tracks, {
@@ -714,7 +992,11 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _loadFailed = false;
     _stoppedIndex = null;
     _stoppedPosition = null;
+    _stallWatch?.cancel();
+    _stallWatch = null;
     final clampedIndex = initialIndex.clamp(0, tracks.length - 1);
+    _lastObservedIndex = clampedIndex;
+    _lastObservedPosition = initialPosition;
     _unshuffledTracks = List<AudioTrack>.from(unshuffledSource ?? tracks);
     _desiredPlaying = autoPlay;
 
@@ -744,7 +1026,9 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         // waiting on position ticks so rapid track switching is instant.
         final token = ++_switchToken;
         if (_player.shuffleModeEnabled) {
-          await _player.setShuffleModeEnabled(false).timeout(_startupCommandTimeout);
+          await _player
+              .setShuffleModeEnabled(false)
+              .timeout(_startupCommandTimeout);
         }
         await _loadSourcesWithRetry(
           tracks,
@@ -764,7 +1048,9 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       } else {
         await _switchCleanly((token) async {
           if (_player.shuffleModeEnabled) {
-            await _player.setShuffleModeEnabled(false).timeout(_startupCommandTimeout);
+            await _player
+                .setShuffleModeEnabled(false)
+                .timeout(_startupCommandTimeout);
           }
           await _loadSourcesWithRetry(
             tracks,
@@ -776,7 +1062,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
           if (token == _switchToken) _hasLoadedAudio = true;
         }, allowStartRecovery: allowStartRecovery);
       }
-    } catch (_) {
+    } catch (error) {
+      _report('Queue loading failed', error);
       if (guardToken == _indexGuardToken && loadToken == _switchToken) {
         _markLoadFailed(_pendingIndex ?? clampedIndex, initialPosition);
       }
@@ -876,6 +1163,17 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     final moved = updated.removeAt(oldIndex);
     updated.insert(newIndex, moved);
     _tracks = updated;
+    if (_lastObservedIndex != null) {
+      if (_lastObservedIndex == oldIndex) {
+        _lastObservedIndex = newIndex;
+      } else if (oldIndex < _lastObservedIndex! &&
+          newIndex >= _lastObservedIndex!) {
+        _lastObservedIndex = _lastObservedIndex! - 1;
+      } else if (oldIndex > _lastObservedIndex! &&
+          newIndex <= _lastObservedIndex!) {
+        _lastObservedIndex = _lastObservedIndex! + 1;
+      }
+    }
 
     queue.add(_tracks.map(_toMediaItem).toList());
     await _player.moveAudioSource(oldIndex, newIndex);
@@ -884,19 +1182,27 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   @override
   Future<void> removeQueueItemAt(int index) async {
     if (index < 0 || index >= _tracks.length) return;
-    final currentIdx =
-        _pendingIndex ?? _stoppedIndex ?? _player.currentIndex ?? 0;
+    final currentIdx = currentIndex ?? 0;
     if (index > currentIdx && index <= currentIdx + _queuedUpNextCount) {
       _queuedUpNextCount = (_queuedUpNextCount - 1).clamp(0, _tracks.length);
     }
     final updated = List<AudioTrack>.from(_tracks)..removeAt(index);
     _tracks = updated;
+    if (_lastObservedIndex != null) {
+      if (index < _lastObservedIndex!) {
+        _lastObservedIndex = _lastObservedIndex! - 1;
+      } else if (_lastObservedIndex! >= _tracks.length) {
+        _lastObservedIndex = _tracks.isEmpty ? null : _tracks.length - 1;
+      }
+    }
     queue.add(_tracks.map(_toMediaItem).toList());
     if (hasLoadedAudio) {
       await _player.removeAudioSourceAt(index);
     }
     if (_tracks.isEmpty) {
       _queuedUpNextCount = 0;
+      _lastObservedIndex = null;
+      _lastObservedPosition = null;
       mediaItem.add(null);
       await stop();
     }
@@ -908,6 +1214,7 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     try {
       await _player.pause().timeout(_startupCommandTimeout);
       if (token == _switchToken && attempt == _playStartAttempt) {
+        _lastObservedPosition = Duration.zero;
         await _player.seek(Duration.zero).timeout(_startupCommandTimeout);
       }
     } catch (_) {}
@@ -915,6 +1222,7 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   @override
   Future<void> play() async {
+    _resumeAfterDisconnect = false;
     _pausedByInterruption = false;
     final taskRemoval = _taskRemoval;
     if (taskRemoval != null) await taskRemoval;
@@ -957,17 +1265,48 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   @override
-  Future<void> pause() {
+  Future<void> pause() async {
+    _pausedByInterruption = false;
+    _resumeAfterDisconnect = false;
     _playStartWatch?.cancel();
+    _playStartWatch = null;
+    _stallWatch?.cancel();
+    _stallWatch = null;
     _playStartAttempt++;
     _desiredPlaying = false;
-    return _player.pause().timeout(_startupCommandTimeout);
+    final index = currentIndex ?? 0;
+    final position = livePosition;
+    try {
+      await _player.pause().timeout(_startupCommandTimeout);
+    } catch (error) {
+      _report('Pause failed', error);
+      _markLoadFailed(index, position);
+      rethrow;
+    }
+    if (!_desiredPlaying &&
+        (_player.processingState == ProcessingState.loading ||
+            _player.processingState == ProcessingState.buffering)) {
+      playbackState.add(
+        playbackState.value.copyWith(
+          playing: false,
+          processingState: _hasLoadedAudio
+              ? AudioProcessingState.ready
+              : AudioProcessingState.idle,
+          updatePosition: livePosition,
+          queueIndex: currentIndex,
+        ),
+      );
+    }
   }
 
   @override
   Future<void> stop() async {
+    _resumeAfterDisconnect = false;
     _pausedByInterruption = false;
     _playStartWatch?.cancel();
+    _playStartWatch = null;
+    _stallWatch?.cancel();
+    _stallWatch = null;
     _playStartAttempt++;
     if (_tracks.isNotEmpty) {
       _stoppedIndex = _pendingIndex ?? currentIndex ?? 0;
@@ -996,9 +1335,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   @override
   Future<void> onTaskRemoved() =>
-      _taskRemoval ??= Future<void>.microtask(_finishTaskRemoval).whenComplete(
-        () => _taskRemoval = null,
-      );
+      _taskRemoval ??= Future<void>.microtask(_finishTaskRemoval)
+          .whenComplete(() => _taskRemoval = null);
 
   Future<void> _finishTaskRemoval() async {
     try {
@@ -1009,7 +1347,22 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   @override
-  Future<void> seek(Duration position) => _player.seek(position);
+  Future<void> seek(Duration position) async {
+    // Covers system media controls and headset commands as well as the UI.
+    final token = ++_historySeekToken;
+    final trackId = currentTrack?.id;
+    onHistorySeek?.call(null);
+    try {
+      _lastObservedPosition = position;
+      await _player.seek(position);
+    } finally {
+      if (token == _historySeekToken) {
+        onHistorySeek?.call(
+          currentTrack?.id == trackId ? livePosition : Duration.zero,
+        );
+      }
+    }
+  }
 
   @override
   Future<void> skipToNext() async {
@@ -1023,7 +1376,8 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<void> skipToPrevious() async {
     if (_tracks.isEmpty) return;
     final baseIdx = _pendingIndex ?? _player.currentIndex ?? 0;
-    if (_pendingIndex == null && _player.position > const Duration(seconds: 3)) {
+    if (_pendingIndex == null &&
+        _player.position > const Duration(seconds: 3)) {
       await _seekInLoadedQueue(baseIdx, position: Duration.zero);
       return;
     }
@@ -1084,8 +1438,9 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     } else if (_unshuffledTracks.isNotEmpty) {
       final kept = _tracks.sublist(0, currentIdx + 1);
       final keptIds = kept.map((t) => t.id).toSet();
-      final upcoming =
-          _unshuffledTracks.where((t) => !keptIds.contains(t.id)).toList();
+      final upcoming = _unshuffledTracks
+          .where((t) => !keptIds.contains(t.id))
+          .toList();
       _tracks = [...kept, ...upcoming];
       try {
         await _player.removeAudioSourceRange(currentIdx + 1, oldLen);
@@ -1135,8 +1490,10 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         final params = await eq.parameters.timeout(const Duration(seconds: 2));
         final bands = params.bands;
         for (var i = 0; i < bands.length && i < _eqGains.length; i++) {
-          final clamped =
-              _eqGains[i].clamp(params.minDecibels, params.maxDecibels);
+          final clamped = _eqGains[i].clamp(
+            params.minDecibels,
+            params.maxDecibels,
+          );
           await bands[i].setGain(clamped);
         }
       }
@@ -1174,6 +1531,7 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   void setSleepEndOfTrack() {
     _clearSleepTimerInternal();
     _sleepMode = SleepTimerMode.endOfTrack;
+    _applyOutput();
     _lastCompletedIndex = _player.currentIndex;
     _sleepRemainingController.add(null);
   }
@@ -1186,6 +1544,7 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _sleepTimer?.cancel();
     _sleepTimer = null;
     _sleepMode = SleepTimerMode.off;
+    _applyOutput();
     _sleepRemaining = null;
     _lastCompletedIndex = null;
     _sleepRemainingController.add(null);
@@ -1204,6 +1563,23 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
     final isActuallyPlaying =
         _player.playing && _player.processingState != ProcessingState.completed;
+    final rawState = _player.processingState;
+    final effectiveProcessingState =
+        (!_desiredPlaying &&
+                !_suppressIndexEvents &&
+                !_player.playing &&
+                (rawState == ProcessingState.loading ||
+                    rawState == ProcessingState.buffering))
+            ? (_hasLoadedAudio
+                  ? AudioProcessingState.ready
+                  : AudioProcessingState.idle)
+            : const {
+                ProcessingState.idle: AudioProcessingState.idle,
+                ProcessingState.loading: AudioProcessingState.loading,
+                ProcessingState.buffering: AudioProcessingState.buffering,
+                ProcessingState.ready: AudioProcessingState.ready,
+                ProcessingState.completed: AudioProcessingState.completed,
+              }[rawState]!;
 
     return PlaybackState(
       controls: [
@@ -1217,13 +1593,7 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         MediaAction.seekBackward,
       },
       androidCompactActionIndices: const [0, 1, 2],
-      processingState: const {
-        ProcessingState.idle: AudioProcessingState.idle,
-        ProcessingState.loading: AudioProcessingState.loading,
-        ProcessingState.buffering: AudioProcessingState.buffering,
-        ProcessingState.ready: AudioProcessingState.ready,
-        ProcessingState.completed: AudioProcessingState.completed,
-      }[_player.processingState]!,
+      processingState: effectiveProcessingState,
       playing: isActuallyPlaying,
       updatePosition: _player.position,
       bufferedPosition: _player.bufferedPosition,
@@ -1236,8 +1606,12 @@ class KazuAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   Future<void> disposeHandler() async {
     _playStartWatch?.cancel();
+    _playStartWatch = null;
+    _stallWatch?.cancel();
+    _stallWatch = null;
     _playStartAttempt++;
     await _noisySubscription?.cancel();
+    await _deviceSubscription?.cancel();
     await _interruptionSubscription?.cancel();
     _sleepTimer?.cancel();
     await _sleepRemainingController.close();

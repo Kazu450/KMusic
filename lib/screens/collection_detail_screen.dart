@@ -79,9 +79,11 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                   )
                 : const DockedMiniPlayer(),
             appBar: AppBar(
-              title: Text(_isSelecting
-                  ? '${selectedTracks.length} selected'
-                  : widget.title),
+              title: Text(
+                _isSelecting
+                    ? '${selectedTracks.length} selected'
+                    : widget.title,
+              ),
               leading: _isSelecting
                   ? IconButton(
                       onPressed: _clearSelection,
@@ -235,11 +237,8 @@ class _CollectionDetailScreenState extends State<CollectionDetailScreen> {
                           HapticFeedback.selectionClick();
                           _toggleSelection(track.id);
                         },
-                        onSwipeQueue: () => queueTrackWithToast(
-                          context,
-                          controller,
-                          track,
-                        ),
+                        onSwipeQueue: () =>
+                            queueTrackWithToast(context, controller, track),
                         onMoreTap: () => showTrackActionsSheet(context, track),
                       ),
                     );

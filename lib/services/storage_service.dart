@@ -1,7 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
+
+import 'player_options.dart';
+
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -84,6 +89,7 @@ class RecentSearchItem {
 
 class StorageService {
   static const cacheLimits = <int, String>{
+    -1: 'Disabled',
     100: '100 MB',
     250: '250 MB',
     500: '500 MB',
@@ -96,7 +102,7 @@ class StorageService {
   static const _cacheLimitKey = 'kmusic_cache_limit_mb';
   int get cacheLimitMb {
     final value = _prefs.getInt(_cacheLimitKey);
-    return cacheLimits.containsKey(value) ? value! : 1024;
+    return cacheLimits.containsKey(value) ? value! : 5120;
   }
 
   Future<void> saveCacheLimit(int value) async {
@@ -104,28 +110,227 @@ class StorageService {
     await _prefs.setInt(_cacheLimitKey, value);
   }
 
-  void Function()? onDownloadCached;
-
-  Future<bool> trimDownloads(Set<String> activePaths) async {
-    final limit = cacheLimitMb;
-    if (limit == 0) return false;
-    final root = _appDocDir.path;
-    final protected = {
-      ...activePaths,
-      for (final key in _prefs.getKeys())
-        if (key.startsWith(_keyCanvasPrefix) ||
-            key.startsWith(_keyArtistPhotoPrefix))
-          if (_prefs.get(key) case final String path) path,
-    };
-    return Isolate.run(
-      () => trimMediaCache(root, limit * 1024 * 1024, protected),
+  bool get downloadsDisabled => cacheLimitMb == -1;
+  // Only generated downloads belong to the cache. Catalog metadata and
+  // user files are permanent library data, regardless of the selected limit.
+  final downloadBytes = ValueNotifier<int?>(null);
+  int get _estimatedBytes => downloadBytes.value ?? 0;
+  void _changeBytes(int delta) {
+    downloadBytes.value = (_estimatedBytes + delta).clamp(
+      0,
+      0x7fffffffffffffff,
     );
+  }
+
+  Future<void> removeDownload(File file) async {
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file) return;
+    await file.delete();
+    _changeBytes(-stat.size);
+    _noRoom = false;
+  }
+
+  bool _noRoom = false;
+  int _generation = 0;
+  bool _cleaning = false;
+  final _scanKey = Object();
+  final _catalogKey = Object();
+  Future<void> _writes = Future.value();
+  bool get cacheFull =>
+      cacheLimitMb > 0 &&
+      (_noRoom || _estimatedBytes >= cacheLimitMb * 1024 * 1024);
+  bool get canScan =>
+      options.online && !_cleaning && !downloadsDisabled && !cacheFull;
+  // Metadata remains available after cache cleanup. Only the media portion
+  // of a running catalog scan belongs to the old download generation.
+  bool get inCatalogScan => Zone.current[_catalogKey] != null;
+  bool get canScanMedia =>
+      canScan && (!inCatalogScan || Zone.current[_catalogKey] == _generation);
+  Future<void> runCatalogScan(Future<void> Function() scan) =>
+      runZoned(scan, zoneValues: {_catalogKey: _generation});
+
+  bool get scanCancelled {
+    final token = Zone.current[_scanKey];
+    return token != null && (token != _generation || !canScan);
+  }
+
+  // Keep a cancelled library scan separate from concurrent, user-opened items.
+  Future<T> runDownloadScan<T>(Future<T> Function() scan) =>
+      runZoned(scan, zoneValues: {_scanKey: _generation});
+
+  Future<bool> saveDownload(
+    Map<File, List<int>> files, {
+    bool temporary = false,
+  }) {
+    final generation = _generation;
+    final task = _writes.then((_) async {
+      if (_cleaning ||
+          generation != _generation ||
+          scanCancelled ||
+          (downloadsDisabled && !temporary))
+        return false;
+      var growth = 0;
+      for (final entry in files.entries) {
+        final old = await entry.key.stat();
+        growth +=
+            entry.value.length -
+            (old.type == FileSystemEntityType.file ? old.size : 0);
+      }
+      if (!temporary &&
+          cacheLimitMb > 0 &&
+          _estimatedBytes + growth > cacheLimitMb * 1024 * 1024) {
+        _noRoom = true;
+        return false;
+      }
+      for (final entry in files.entries) {
+        await entry.key.writeAsBytes(entry.value);
+      }
+      _changeBytes(growth);
+      return true;
+    });
+    _writes = task.then<void>((_) {}, onError: (Object _) {});
+    return task;
+  }
+
+  Future<void> saveDownloadedLyrics(File file, String text) async {
+    if (!downloadsDisabled) await saveDownload({file: utf8.encode(text)});
+  }
+
+  Future<bool> trimDownloads(
+    Set<String> activePaths, {
+    bool clear = false,
+  }) async {
+    final limit = cacheLimitMb;
+    final budget = clear || limit < 0
+        ? 0
+        : limit == 0
+        ? 0x7fffffffffffffff
+        : limit * 1024 * 1024;
+    _generation++;
+    _cleaning = true;
+    try {
+      await _writes;
+      final root = _appDocDir.path;
+      final protected = {
+        for (final key in _prefs.getKeys())
+          if (key.startsWith(_keyCanvasPrefix) ||
+              key.startsWith(_keyArtistPhotoPrefix))
+            if (_prefs.get(key) case final String path) path,
+      };
+      final result = await Isolate.run(
+        () => _trimMediaCache(
+          root,
+          budget,
+          protected,
+          active: activePaths,
+          includeTemporary: true,
+        ),
+      );
+      downloadBytes.value = result.bytes;
+      _noRoom = false;
+      if (result.bytes > budget && activePaths.isEmpty) {
+        throw const FileSystemException(
+          'Some cache files could not be removed',
+        );
+      }
+      return result.removed;
+    } finally {
+      _cleaning = false;
+    }
   }
 
   static const recentSearchLimit = 25;
   StorageService(this._prefs, this._appDocDir);
 
   final SharedPreferences _prefs;
+  late final options = PlayerOptions(_prefs);
+
+  // Never import file references, permission state or arbitrary preference keys.
+  static Type? _portableType(String key) {
+    if (key.startsWith('opt_')) {
+      final name = key.substring(4);
+      if (PlayerOptions.flags.containsKey(name)) return bool;
+      if (PlayerOptions.ranges.containsKey(name)) return int;
+      if (name == 'excluded') return List;
+    }
+    if ({
+          _keyThemeDark,
+          _keySortAsc,
+          _keyEqEnabled,
+          _keyAutoFetchLyrics,
+          _keyAnimatedCanvas,
+          _keyColorMiniPlayer,
+          _keyShowPlayerSpecs,
+          _keyPersistentQueue,
+          'kmusic_tall_artwork',
+        }.contains(key) ||
+        key.startsWith('removed_motion_'))
+      return bool;
+    if ({_keyLyricsOffset, _cacheLimitKey}.contains(key) ||
+        key.startsWith('$_keyLyricsOffset.') ||
+        key.startsWith(_keyAlbumReleaseYearPrefix))
+      return int;
+    if (key.startsWith(_keyCollectionSortPrefix))
+      return key.endsWith('_reversed') ? bool : String;
+    if (key.startsWith('kazu_library_custom_order_') ||
+        {_keyEqBands, _keyHiddenAlbums}.contains(key))
+      return List;
+    if ({
+          _keySortField,
+          _keyEqPreset,
+          _keyPlayerBgStyle,
+          _keyNowPlayingLayout,
+        }.contains(key) ||
+        key.startsWith(_keyArtistGenrePrefix) ||
+        key.startsWith(_keyAlbumReleaseTypePrefix) ||
+        key.startsWith(_keyCollectionViewPrefix))
+      return String;
+    return null;
+  }
+
+  Map<String, Object?> portableSettings() => {
+    for (final key in _prefs.getKeys())
+      if (_portableType(key) != null) key: _prefs.get(key),
+  };
+
+  Future<void> restoreSettings(Map data) async {
+    for (final e in data.entries) {
+      final k = e.key as String;
+      final v = e.value;
+      final type = _portableType(k);
+      if (type == null || v == null) continue;
+      if (k.startsWith('opt_')) {
+        await options.set(k.substring(4), v);
+        continue;
+      }
+      if (type == bool && v is bool) await _prefs.setBool(k, v);
+      if (type == int &&
+          v is int &&
+          (k != _cacheLimitKey || cacheLimits.containsKey(v)))
+        await _prefs.setInt(k, v);
+      if (type == String && v is String) await _prefs.setString(k, v);
+      if (type == List && v is List) {
+        final values = v.whereType<String>().toSet();
+        if (k == _keyHiddenAlbums) values.addAll(loadHiddenAlbums());
+        await _prefs.setStringList(
+          k,
+          k == _keyEqBands ? v.whereType<String>().toList() : values.toList(),
+        );
+      }
+    }
+  }
+
+  bool motionRemoved(String key) =>
+      _prefs.getBool('removed_motion_$key') ?? false;
+
+  Future<void> setMotionRemoved(String key, bool removed) async {
+    if (removed) {
+      await _prefs.setBool('removed_motion_$key', true);
+    } else {
+      await _prefs.remove('removed_motion_$key');
+    }
+  }
+
   final Directory _appDocDir;
 
   static const _keyThemeDark = 'kazu_amoled_dark';
@@ -138,9 +343,7 @@ class StorageService {
   static const _keyEqBands = 'kazu_eq_bands';
   static const _keyAutoFetchLyrics = 'kazu_auto_fetch_lyrics';
   static const _keyAnimatedCanvas = 'kazu_animated_canvas';
-  static const _keyAnimatedArtworkQuality = 'kazu_animated_artwork_quality';
   static const defaultAnimatedArtworkQuality = 1080;
-  static const animatedArtworkQualities = [480, 720, 1080];
   static const _keyCanvasPrefix = 'kazu_canvas_';
   static const _keyLyricsOffset = 'kazu_lyrics_offset_ms';
   static const _keyArtistPhotoPrefix = 'kazu_artist_photo_';
@@ -374,16 +577,6 @@ class StorageService {
 
   Future<void> saveTallArtwork(bool enabled) =>
       _prefs.setBool('kmusic_tall_artwork', enabled);
-
-  int loadAnimatedArtworkQuality() {
-    final quality = _prefs.getInt(_keyAnimatedArtworkQuality);
-    return animatedArtworkQualities.contains(quality)
-        ? quality!
-        : defaultAnimatedArtworkQuality;
-  }
-
-  Future<void> saveAnimatedArtworkQuality(int quality) =>
-      _prefs.setInt(_keyAnimatedArtworkQuality, quality);
 
   PlayerBackgroundStyle loadPlayerBackgroundStyle() {
     final raw = _prefs.getString(_keyPlayerBgStyle);
@@ -729,7 +922,8 @@ class StorageService {
 
   Future<void> _historySaveTail = Future.value();
 
-  Future<List<PlayEvent>> loadPlayHistory() {
+  Future<List<PlayEvent>> loadPlayHistory() async {
+    await _historySaveTail;
     final path = _historyFile.path;
     return Isolate.run(() async {
       try {
@@ -779,9 +973,11 @@ class StorageService {
     required List<PlayEvent> history,
     required List<Playlist> playlists,
     required Set<String> favoriteIds,
+    Map<String, Object?>? extras,
   }) {
     return const JsonEncoder.withIndent('  ').convert({
       'version': 1,
+      if (extras != null) 'extras': extras,
       'exportedAt': DateTime.now().toIso8601String(),
       'listeningHistory': history.map((e) => e.toJson()).toList(),
       'playlists': playlists.map((p) => p.toJson()).toList(),
@@ -835,20 +1031,42 @@ class StorageService {
 }
 
 // Only generated downloads are disposable. Keep HLS manifests with their videos.
-bool trimMediaCache(String root, int budget, Set<String> protected) {
+bool trimMediaCache(String root, int budget, Set<String> protected) =>
+    _trimMediaCache(root, budget, protected).removed;
+
+({bool removed, int bytes}) _trimMediaCache(
+  String root,
+  int budget,
+  Set<String> protected, {
+  Set<String> active = const {},
+  bool includeTemporary = false,
+}) {
   final motion = RegExp(r'^am_(?:tall_)?[0-9a-f-]+(?:_\d+)?\.(mp4|m3u8)$');
+  final portraits = RegExp(r'^[0-9a-f-]+(?:_v\d+)?\.(jpg|png)$');
+  final videos = <String>{};
   final groups = <String, List<File>>{};
   final sizes = <String, int>{};
   final dates = <String, DateTime>{};
   var total = 0;
-  for (final folder in ['canvas_cache', 'artist_cache', 'lyrics_cache']) {
-    final dir = Directory(p.join(root, folder));
+  var removed = false;
+  for (final folder in [
+    'canvas_cache',
+    'artist_cache',
+    'lyrics_cache',
+    if (includeTemporary) 'kmusic_portraits',
+  ]) {
+    final dir = Directory(
+      p.join(
+        folder == 'kmusic_portraits' ? Directory.systemTemp.path : root,
+        folder,
+      ),
+    );
     if (!dir.existsSync()) continue;
     for (final file in dir.listSync(followLinks: false).whereType<File>()) {
       final name = p.basename(file.path);
       if (folder == 'canvas_cache' && !motion.hasMatch(name)) continue;
-      if (folder == 'artist_cache' &&
-          !RegExp(r'^[0-9a-f-]+(?:_v\d+)?\.(jpg|png)$').hasMatch(name))
+      if ((folder == 'artist_cache' || folder == 'kmusic_portraits') &&
+          !portraits.hasMatch(name))
         continue;
       if (folder == 'lyrics_cache' &&
           (name.contains('.user.') ||
@@ -859,19 +1077,24 @@ bool trimMediaCache(String root, int budget, Set<String> protected) {
       final key = folder == 'canvas_cache'
           ? p.withoutExtension(file.path)
           : file.path;
+      if (folder == 'canvas_cache') videos.add(key);
       (groups[key] ??= []).add(file);
-      total += stat.size;
+      if (!protected.contains(file.path)) total += stat.size;
       sizes[key] = (sizes[key] ?? 0) + stat.size;
       if (dates[key] == null || dates[key]!.isBefore(stat.modified)) {
         dates[key] = stat.modified;
       }
     }
   }
-  if (total <= budget) return false;
-  final preserved = protected.map(p.normalize).toSet();
+  if (total <= budget) return (removed: removed, bytes: total);
+  final preserved = {...protected, ...active}.map(p.normalize).toSet();
   final oldest = groups.keys.toList()
-    ..sort((a, b) => dates[a]!.compareTo(dates[b]!));
-  var removed = false;
+    ..sort((a, b) {
+      // Free large videos before evicting hundreds of small photos and lyrics.
+      if (videos.contains(a) != videos.contains(b))
+        return videos.contains(a) ? -1 : 1;
+      return dates[a]!.compareTo(dates[b]!);
+    });
   for (final key in oldest) {
     if (total <= budget) break;
     final files = groups[key]!;
@@ -888,5 +1111,5 @@ bool trimMediaCache(String root, int budget, Set<String> protected) {
       continue;
     }
   }
-  return removed;
+  return (removed: removed, bytes: total);
 }

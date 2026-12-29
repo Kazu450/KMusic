@@ -26,6 +26,10 @@ typedef _LyricScrollTarget = ({int index, bool isGap});
 class SyncedLyricsView extends StatefulWidget {
   const SyncedLyricsView({
     super.key,
+    this.centered = false,
+    this.forceLeft = false,
+    this.tapToSeek = true,
+    this.fontSize = 25,
     required this.loadState,
     required this.document,
     required this.isPlaying,
@@ -42,6 +46,8 @@ class SyncedLyricsView extends StatefulWidget {
   final LyricsLoadState loadState;
   final LyricsDocument? document;
   final bool isPlaying;
+  final bool centered, forceLeft, tapToSeek;
+  final double fontSize;
 
   /// Returns the live (frame-accurate) playback position, already adjusted by
   /// the user's lyrics offsets.
@@ -59,7 +65,7 @@ class SyncedLyricsView extends StatefulWidget {
 }
 
 class _SyncedLyricsViewState extends State<SyncedLyricsView>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final ScrollController _scrollController = ScrollController();
   final Map<int, GlobalKey> _lineKeys = {};
   final Map<int, GlobalKey> _gapKeys = {};
@@ -84,7 +90,24 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
   double _scrollVelocity = 0.0;
   bool _userScrolling = false;
   bool _isAwayFromCurrent = false;
+  bool _appResumed = true;
   Timer? _resumeTimer;
+
+  bool get _hasSyncedLyrics => widget.document?.isSynced ?? false;
+  bool get _shouldTick =>
+      _appResumed && _hasSyncedLyrics && (widget.isPlaying || _isSpringActive);
+
+  void _syncTicker() {
+    if (_shouldTick) {
+      if (!_ticker.isActive) {
+        _lastTickElapsed = null;
+        _ticker.start();
+      }
+    } else if (_ticker.isActive) {
+      _ticker.stop();
+      _lastTickElapsed = null;
+    }
+  }
 
   static const double _springOmega = 6.2;
   static const _countdownLength = Duration(seconds: 3);
@@ -93,6 +116,12 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appResumed =
+        lifecycle == null ||
+        lifecycle == AppLifecycleState.resumed ||
+        lifecycle == AppLifecycleState.inactive;
     _updateInstrumentalGaps();
     _syncState(widget.positionProvider(), allowScroll: false);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -107,13 +136,25 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
       }
     });
     _ticker = createTicker(_onTick);
-    if (widget.isPlaying) {
-      _ticker.start();
+    _syncTicker();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed =
+        state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+    if (_appResumed == resumed) return;
+    _appResumed = resumed;
+    if (_appResumed && mounted) {
+      _syncState(widget.positionProvider(), allowScroll: true);
     }
+    _syncTicker();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
     _resumeTimer?.cancel();
     _scrollController.dispose();
@@ -209,19 +250,13 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
   void _startSpring(_LyricScrollTarget target) {
     _springTarget = target;
     _isSpringActive = true;
-    if (!_ticker.isActive) {
-      _lastTickElapsed = null;
-      _ticker.start();
-    }
+    _syncTicker();
   }
 
   void _stopSpring() {
     _isSpringActive = false;
     _scrollVelocity = 0.0;
-    if (!widget.isPlaying && _ticker.isActive) {
-      _ticker.stop();
-      _lastTickElapsed = null;
-    }
+    _syncTicker();
   }
 
   void _stepSpring(Duration elapsed) {
@@ -298,13 +333,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
       if (_scrollController.hasClients) _scrollController.jumpTo(0);
     }
     _syncState(widget.positionProvider(), allowScroll: false);
-    if ((widget.isPlaying || _isSpringActive) && !_ticker.isActive) {
-      _lastTickElapsed = null;
-      _ticker.start();
-    } else if (!widget.isPlaying && !_isSpringActive && _ticker.isActive) {
-      _ticker.stop();
-      _lastTickElapsed = null;
-    }
+    _syncTicker();
   }
 
   double? _targetOffset(_LyricScrollTarget target) {
@@ -408,27 +437,32 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
   }
 
   Widget _buildEmpty() {
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        EmptyStateView(
-          title: 'No lyrics found for this track',
-          description: 'Fetch synced lyrics online, import a local .lrc / .ttml file, or paste your own lyrics.',
-          primaryLabel: 'Fetch online',
-          onPrimaryPressed: widget.onFetchOnline,
-          secondaryLabel: widget.onEditLyrics != null
-              ? 'Paste / edit lyrics'
-              : 'Import file',
-          onSecondaryPressed: widget.onEditLyrics ?? widget.onImportFile,
+    return Center(
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            EmptyStateView(
+              title: 'No lyrics found for this track',
+              description: 'Fetch synced lyrics online, import a local .lrc / .ttml file, or paste your own lyrics.',
+              primaryLabel: 'Fetch online',
+              onPrimaryPressed: widget.onFetchOnline,
+              secondaryLabel: widget.onEditLyrics != null
+                  ? 'Paste / edit lyrics'
+                  : 'Import file',
+              onSecondaryPressed: widget.onEditLyrics ?? widget.onImportFile,
+            ),
+            if (widget.onEditLyrics != null) ...[
+              const SizedBox(height: 4),
+              TextButton(
+                onPressed: widget.onImportFile,
+                child: const Text('Import .lrc or .ttml file'),
+              ),
+            ],
+          ],
         ),
-        if (widget.onEditLyrics != null) ...[
-          const SizedBox(height: 4),
-          TextButton(
-            onPressed: widget.onImportFile,
-            child: const Text('Import .lrc or .ttml file'),
-          ),
-        ],
-      ],
+      ),
     );
   }
 
@@ -474,11 +508,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
-                          colors: [
-                            tone,
-                            tone,
-                            tone.withValues(alpha: 0.35),
-                          ],
+                          colors: [tone, tone, tone.withValues(alpha: 0.35)],
                           stops: const [0.0, 0.84, 1.0],
                         ),
                       ),
@@ -580,8 +610,16 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
                     ).createShader(bounds);
                   },
                   child: RepaintBoundary(
-                    child: SingleChildScrollView(
-                      controller: _scrollController,
+                    child: MediaQuery(
+                      data: MediaQuery.of(context).copyWith(
+                        textScaler: TextScaler.linear(
+                          MediaQuery.textScalerOf(context).scale(25) *
+                              widget.fontSize /
+                              625,
+                        ),
+                      ),
+                      child: SingleChildScrollView(
+                        controller: _scrollController,
                       physics: const BouncingScrollPhysics(
                         parent: AlwaysScrollableScrollPhysics(),
                       ),
@@ -615,6 +653,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
                           );
                         },
                       ),
+                    ),
                     ),
                   ),
                 ),
@@ -734,7 +773,11 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
   }) {
     final line = doc.lines[index];
     final key = _lineKeys.putIfAbsent(index, () => GlobalKey());
-    final alignment = line.alignRight
+    final centered = widget.centered;
+    final forceLeft = widget.forceLeft;
+    final alignment = centered
+        ? Alignment.center
+        : (!forceLeft && line.alignRight)
         ? Alignment.centerRight
         : Alignment.centerLeft;
 
@@ -751,6 +794,8 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
     final Widget mainContent;
     if (isActive && doc.isSynced) {
       mainContent = _ActiveWordSyncedLine(
+        centered: centered,
+        forceLeft: forceLeft,
         line: line,
         clock: _clock,
         palette: p,
@@ -775,14 +820,19 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
             (doc.isSynced && line.hasExactWordTimings && line.words.isNotEmpty)
             ? _buildStaticWordWrap(
                 line.words,
-                alignRight: line.alignRight,
+                centered: centered,
+                alignRight: (!forceLeft && line.alignRight),
                 fontSize: mainFontSize,
                 fontWeight: mainWeight,
                 color: mainColor,
               )
             : Text(
                 line.text,
-                textAlign: line.alignRight ? TextAlign.right : TextAlign.left,
+                textAlign: centered
+                    ? TextAlign.center
+                    : (!forceLeft && line.alignRight)
+                    ? TextAlign.right
+                    : TextAlign.left,
                 style: TextStyle(
                   fontSize: mainFontSize,
                   height: 1.32,
@@ -797,7 +847,9 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
           return mainText;
         }
         return Column(
-          crossAxisAlignment: line.alignRight
+          crossAxisAlignment: centered
+              ? CrossAxisAlignment.center
+              : (!forceLeft && line.alignRight)
               ? CrossAxisAlignment.end
               : CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
@@ -806,7 +858,11 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
             const SizedBox(height: 4),
             Text(
               bg,
-              textAlign: line.alignRight ? TextAlign.right : TextAlign.left,
+              textAlign: centered
+                  ? TextAlign.center
+                  : (!forceLeft && line.alignRight)
+                  ? TextAlign.right
+                  : TextAlign.left,
               style: TextStyle(
                 fontSize: 16,
                 height: 1.3,
@@ -821,13 +877,17 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
 
     final Widget content = hasWordSyncedBg
         ? Column(
-            crossAxisAlignment: line.alignRight
+            crossAxisAlignment: centered
+                ? CrossAxisAlignment.center
+                : (!forceLeft && line.alignRight)
                 ? CrossAxisAlignment.end
                 : CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
               mainContent,
               _PersistentBgVocalRow(
+                centered: centered,
+                forceLeft: forceLeft,
                 line: line,
                 isActive: isActive,
                 isPast: isPast,
@@ -839,7 +899,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
         : mainContent;
 
     final lineWidget = InkWell(
-      onTap: doc.isSynced
+      onTap: widget.tapToSeek && doc.isSynced
           ? () {
               _resumeTimer?.cancel();
               if (_userScrolling || _isAwayFromCurrent) {
@@ -905,6 +965,8 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
 
 class _PersistentBgVocalRow extends StatelessWidget {
   const _PersistentBgVocalRow({
+    required this.centered,
+    required this.forceLeft,
     required this.line,
     required this.isActive,
     required this.isPast,
@@ -912,6 +974,7 @@ class _PersistentBgVocalRow extends StatelessWidget {
     required this.palette,
   });
 
+  final bool centered, forceLeft;
   final LyricLine line;
   final bool isActive;
   final bool isPast;
@@ -919,7 +982,11 @@ class _PersistentBgVocalRow extends StatelessWidget {
   final KazuPalette palette;
 
   Widget _buildContainer(bool visible, Widget child) {
-    final bgAlign = line.alignRight ? Alignment.topRight : Alignment.topLeft;
+    final bgAlign = centered
+        ? Alignment.topCenter
+        : (!forceLeft && line.alignRight)
+        ? Alignment.topRight
+        : Alignment.topLeft;
     return ClipRect(
       child: AnimatedAlign(
         duration: Duration(milliseconds: visible ? 300 : 360),
@@ -954,14 +1021,19 @@ class _PersistentBgVocalRow extends StatelessWidget {
       final fallbackWidget = line.bgWords.isNotEmpty
           ? _buildStaticWordWrap(
               line.bgWords,
-              alignRight: line.alignRight,
+              centered: centered,
+              alignRight: (!forceLeft && line.alignRight),
               fontSize: 16.0,
               fontWeight: FontWeight.w600,
               color: pastColor,
             )
           : Text(
               line.bgText ?? line.bgWords.map((w) => w.text).join().trim(),
-              textAlign: line.alignRight ? TextAlign.right : TextAlign.left,
+              textAlign: centered
+                  ? TextAlign.center
+                  : (!forceLeft && line.alignRight)
+                  ? TextAlign.right
+                  : TextAlign.left,
               style: TextStyle(
                 fontSize: 16,
                 height: 1.3,
@@ -983,7 +1055,8 @@ class _PersistentBgVocalRow extends StatelessWidget {
         final Widget bgWidget = line.bgWords.isNotEmpty
             ? _buildLyricWrap(
                 line.bgWords,
-                alignRight: line.alignRight,
+                centered: centered,
+                alignRight: (!forceLeft && line.alignRight),
                 buildFragment: (word) => _SweepingWord(
                   text: word.text,
                   progress: word.progressAt(position),
@@ -995,7 +1068,11 @@ class _PersistentBgVocalRow extends StatelessWidget {
               )
             : Text(
                 line.bgText!,
-                textAlign: line.alignRight ? TextAlign.right : TextAlign.left,
+                textAlign: centered
+                    ? TextAlign.center
+                    : (!forceLeft && line.alignRight)
+                    ? TextAlign.right
+                    : TextAlign.left,
                 style: TextStyle(
                   fontSize: 16,
                   height: 1.3,
@@ -1012,12 +1089,15 @@ class _PersistentBgVocalRow extends StatelessWidget {
 
 class _ActiveWordSyncedLine extends StatelessWidget {
   const _ActiveWordSyncedLine({
+    required this.centered,
+    required this.forceLeft,
     required this.line,
     required this.clock,
     required this.palette,
     this.includeBgVocals = true,
   });
 
+  final bool centered, forceLeft;
   final LyricLine line;
   final ValueListenable<Duration> clock;
   final KazuPalette palette;
@@ -1033,7 +1113,8 @@ class _ActiveWordSyncedLine extends StatelessWidget {
   }) {
     return _buildLyricWrap(
       words,
-      alignRight: line.alignRight,
+      centered: centered,
+      alignRight: (!forceLeft && line.alignRight),
       buildFragment: (word) => _SweepingWord(
         text: word.text,
         progress: word.progressAt(position),
@@ -1061,7 +1142,11 @@ class _ActiveWordSyncedLine extends StatelessWidget {
       ];
       final mainWidget = Text(
         line.text,
-        textAlign: line.alignRight ? TextAlign.right : TextAlign.left,
+        textAlign: centered
+            ? TextAlign.center
+            : (!forceLeft && line.alignRight)
+            ? TextAlign.right
+            : TextAlign.left,
         style: TextStyle(
           fontSize: mainFontSize,
           height: 1.32,
@@ -1074,7 +1159,9 @@ class _ActiveWordSyncedLine extends StatelessWidget {
         return mainWidget;
       }
       return Column(
-        crossAxisAlignment: line.alignRight
+        crossAxisAlignment: centered
+            ? CrossAxisAlignment.center
+            : (!forceLeft && line.alignRight)
             ? CrossAxisAlignment.end
             : CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -1083,7 +1170,11 @@ class _ActiveWordSyncedLine extends StatelessWidget {
           const SizedBox(height: 4),
           Text(
             line.bgText!,
-            textAlign: line.alignRight ? TextAlign.right : TextAlign.left,
+            textAlign: centered
+                ? TextAlign.center
+                : (!forceLeft && line.alignRight)
+                ? TextAlign.right
+                : TextAlign.left,
             style: TextStyle(
               fontSize: 16,
               height: 1.3,
@@ -1101,7 +1192,11 @@ class _ActiveWordSyncedLine extends StatelessWidget {
         final Widget mainWidget = line.words.isEmpty
             ? Text(
                 line.text,
-                textAlign: line.alignRight ? TextAlign.right : TextAlign.left,
+                textAlign: centered
+                    ? TextAlign.center
+                    : (!forceLeft && line.alignRight)
+                    ? TextAlign.right
+                    : TextAlign.left,
                 style: TextStyle(
                   fontSize: mainFontSize,
                   height: 1.32,
@@ -1145,7 +1240,11 @@ class _ActiveWordSyncedLine extends StatelessWidget {
               )
             : Text(
                 line.bgText!,
-                textAlign: line.alignRight ? TextAlign.right : TextAlign.left,
+                textAlign: centered
+                    ? TextAlign.center
+                    : (!forceLeft && line.alignRight)
+                    ? TextAlign.right
+                    : TextAlign.left,
                 style: TextStyle(
                   fontSize: 16,
                   height: 1.3,
@@ -1154,12 +1253,16 @@ class _ActiveWordSyncedLine extends StatelessWidget {
                 ),
               );
 
-        final bgAlign = line.alignRight
+        final bgAlign = centered
+            ? Alignment.topCenter
+            : (!forceLeft && line.alignRight)
             ? Alignment.topRight
             : Alignment.topLeft;
 
         return Column(
-          crossAxisAlignment: line.alignRight
+          crossAxisAlignment: centered
+              ? CrossAxisAlignment.center
+              : (!forceLeft && line.alignRight)
               ? CrossAxisAlignment.end
               : CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
@@ -1337,10 +1440,15 @@ List<List<LyricWord>> _groupLyricWords(List<LyricWord> source) {
 
 Widget _buildLyricWrap(
   List<LyricWord> words, {
+  required bool centered,
   required bool alignRight,
   required Widget Function(LyricWord) buildFragment,
 }) {
-  final alignment = alignRight ? WrapAlignment.end : WrapAlignment.start;
+  final alignment = centered
+      ? WrapAlignment.center
+      : alignRight
+      ? WrapAlignment.end
+      : WrapAlignment.start;
   return Wrap(
     alignment: alignment,
     runSpacing: 2,
@@ -1363,6 +1471,7 @@ Widget _buildLyricWrap(
 /// lines when transitioning active ↔ inactive.
 Widget _buildStaticWordWrap(
   List<LyricWord> words, {
+  required bool centered,
   required bool alignRight,
   required double fontSize,
   required FontWeight fontWeight,
@@ -1370,6 +1479,7 @@ Widget _buildStaticWordWrap(
 }) {
   return _buildLyricWrap(
     words,
+    centered: centered,
     alignRight: alignRight,
     buildFragment: (word) => _SweepingWord(
       text: word.text,

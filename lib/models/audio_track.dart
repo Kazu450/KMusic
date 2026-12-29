@@ -53,6 +53,7 @@ class AudioTrack {
     required this.durationMs,
     required this.format,
     required this.fileSizeBytes,
+    this.scannedModifiedUs,
     required this.folderPath,
     required this.dateAdded,
     this.trackNumber,
@@ -90,6 +91,8 @@ class AudioTrack {
   final int? bitrateKbps;
   final int? sampleRateHz;
   final int fileSizeBytes;
+  // Independent of dateAdded, which must stay stable after tag edits.
+  final int? scannedModifiedUs;
   final String folderPath;
   final DateTime dateAdded;
   final String? artworkPath;
@@ -372,6 +375,7 @@ class AudioTrack {
     int? bitrateKbps,
     int? sampleRateHz,
     int? fileSizeBytes,
+    int? scannedModifiedUs,
     String? folderPath,
     DateTime? dateAdded,
     String? artworkPath,
@@ -405,6 +409,7 @@ class AudioTrack {
       bitrateKbps: bitrateKbps ?? this.bitrateKbps,
       sampleRateHz: sampleRateHz ?? this.sampleRateHz,
       fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes,
+      scannedModifiedUs: scannedModifiedUs ?? this.scannedModifiedUs,
       folderPath: folderPath ?? this.folderPath,
       dateAdded: dateAdded ?? this.dateAdded,
       artworkPath: clearArtwork ? null : (artworkPath ?? this.artworkPath),
@@ -434,6 +439,7 @@ class AudioTrack {
       'bitrateKbps': bitrateKbps,
       'sampleRateHz': sampleRateHz,
       'fileSizeBytes': fileSizeBytes,
+      'scannedModifiedUs': scannedModifiedUs,
       'folderPath': folderPath,
       'dateAdded': dateAdded.toIso8601String(),
       'artworkPath': artworkPath,
@@ -473,6 +479,7 @@ class AudioTrack {
       bitrateKbps: json['bitrateKbps'] as int?,
       sampleRateHz: json['sampleRateHz'] as int?,
       fileSizeBytes: json['fileSizeBytes'] as int? ?? 0,
+      scannedModifiedUs: json['scannedModifiedUs'] as int?,
       folderPath: json['folderPath'] as String? ?? '',
       dateAdded:
           DateTime.tryParse(json['dateAdded'] as String? ?? '') ??

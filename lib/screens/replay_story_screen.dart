@@ -302,8 +302,7 @@ class _ReplayStoryScreenState extends State<ReplayStoryScreen>
                           ),
                         ),
                         const Spacer(),
-                        Text(
-                          appName,
+                        AppWordmark(
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,

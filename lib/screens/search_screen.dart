@@ -1,3 +1,7 @@
+import 'dart:math' as math;
+
+import '../widgets/confirm_removal.dart';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -12,6 +16,18 @@ import '../widgets/track_actions_sheet.dart';
 import '../widgets/track_tile.dart';
 import 'album_detail_screen.dart';
 import 'artist_detail_screen.dart';
+import 'playlist_detail_screen.dart';
+
+enum _Category {
+  all('All'),
+  songs('Songs'),
+  artists('Artists'),
+  albums('Albums'),
+  playlists('Playlists');
+
+  const _Category(this.label);
+  final String label;
+}
 
 class SearchScreen extends StatefulWidget {
   const SearchScreen({super.key});
@@ -24,6 +40,126 @@ class SearchScreenState extends State<SearchScreen> {
   final _textController = TextEditingController();
   final _focusNode = FocusNode();
   String _query = '';
+  String? _genre;
+  List<AudioTrack>? _genreSource;
+  List<AudioTrack> _songs = [];
+  void _openGenre(String label, List<AudioTrack> source) {
+    _focusNode.unfocus();
+    setState(() {
+      _genre = label;
+      _genreSource = source;
+      _songs = List.of(source)..shuffle();
+    });
+  }
+
+  Widget _genreView(KazuPalette p, MusicController controller, String genre) {
+    final source = controller.genreTracks[genre] ?? const <AudioTrack>[];
+    if (!identical(source, _genreSource)) {
+      final available = {for (final t in source) t.id: t};
+      _songs = [
+        for (final t in _songs) ?available.remove(t.id),
+        ...available.values,
+      ];
+      _genreSource = source;
+    }
+    final songs = _songs;
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 10, 12, 10),
+          child: Row(
+            children: [
+              IconButton(
+                tooltip: 'Back to genres',
+                onPressed: handleBack,
+                icon: Icon(Icons.arrow_back_rounded, color: p.iconActive),
+              ),
+              Expanded(
+                child: Text(
+                  genre,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 23,
+                  ),
+                ),
+              ),
+              Text(
+                songs.length == 1
+                    ? '1 song'
+                    : songs.length.toString() + ' songs',
+                style: TextStyle(color: p.textMuted),
+              ),
+              if (songs.length > 1)
+                IconButton(
+                  tooltip: 'Shuffle songs',
+                  onPressed: () => _openGenre(genre, source),
+                  icon: Icon(Icons.shuffle_rounded, color: p.iconActive),
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: songs.isEmpty
+              ? const Center(child: Text('No songs in this genre'))
+              : ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                  itemCount: songs.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (context, index) {
+                    final track = songs[index];
+                    return TrackTile(
+                      key: ValueKey(track.id),
+                      track: track,
+                      isActive: controller.currentTrack?.id == track.id,
+                      isPlaying: controller.isPlaying,
+                      onSwipeQueue: () =>
+                          queueTrackWithToast(context, controller, track),
+                      onMoreTap: () => showTrackActionsSheet(context, track),
+                      onTap: () => controller.playTracks(
+                        songs,
+                        initialIndex: index,
+                        respectShuffle: false,
+                        source: PlaybackSource(
+                          label: 'PLAYING FROM GENRE',
+                          title: genre,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  // Use a stable seed independent of platform hash codes and library order.
+  static Color genreColor(String label) {
+    final key = label.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+    var seed = 17;
+    for (final unit in key.codeUnits) {
+      seed = (seed * 131 + unit) & 0x7fffffff;
+    }
+    final hue = (seed * 137) % 360;
+    final saturation = .53 + ((seed ~/ 360) % 26) / 100;
+    var shade = HSLColor.fromAHSL(1, hue.toDouble(), saturation, .43);
+    // Keep the white labels readable even on yellow and green cards.
+    while (shade.toColor().computeLuminance() > .18) {
+      shade = shade.withLightness(shade.lightness - .025);
+    }
+    return shade.toColor();
+  }
+
+  _Category? _category;
+  void _submit(String value) {
+    _focusNode.unfocus();
+    setState(() {
+      _query = value;
+      _category = value.trim().isEmpty ? null : _Category.all;
+    });
+  }
+
   bool _isSearchActive = false;
   (String, List<AudioTrack>, List<AlbumGroup>, List<ArtistGroup>)?
   _resultInputs;
@@ -57,6 +193,7 @@ class SearchScreenState extends State<SearchScreen> {
   void _applyQuery(String value) {
     setState(() {
       _query = value;
+      _category = null;
       if (value.isNotEmpty) _isSearchActive = true;
     });
   }
@@ -66,11 +203,20 @@ class SearchScreenState extends State<SearchScreen> {
     _focusNode.unfocus();
     setState(() {
       _query = '';
+      _category = null;
       _isSearchActive = false;
     });
   }
 
   bool handleBack() {
+    if (_genre != null) {
+      setState(() {
+        _genre = null;
+        _genreSource = null;
+        _songs = [];
+      });
+      return true;
+    }
     if (!_isSearchActive) return false;
     _exitSearchMode();
     return true;
@@ -82,6 +228,8 @@ class SearchScreenState extends State<SearchScreen> {
 
     return Consumer<MusicController>(
       builder: (context, controller, _) {
+        if (_genre case final String genre)
+          return _genreView(p, controller, genre);
         final allTracks = controller.allTracks;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -129,9 +277,10 @@ class SearchScreenState extends State<SearchScreen> {
                         }
                       },
                       onChanged: _applyQuery,
+                      onSubmitted: _submit,
                       textInputAction: TextInputAction.search,
                       decoration: InputDecoration(
-                        hintText: 'Songs, artists, or albums',
+                        hintText: 'Songs, artists, albums, playlists',
                         prefixIcon: Icon(
                           Icons.search_rounded,
                           size: 18,
@@ -156,9 +305,38 @@ class SearchScreenState extends State<SearchScreen> {
                 ],
               ),
             ),
+            if (_category != null)
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
+                child: Row(
+                  children: [
+                    for (final category in _Category.values)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(category.label),
+                          showCheckmark: false,
+                          selected: category == _category,
+                          selectedColor: p.textPrimary,
+                          backgroundColor: p.surface,
+                          side: BorderSide.none,
+                          labelStyle: TextStyle(
+                            color: category == _category
+                                ? p.canvas
+                                : p.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          onSelected: (_) =>
+                              setState(() => _category = category),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             const SizedBox(height: 14),
             Expanded(
-              child: allTracks.isEmpty
+              child: allTracks.isEmpty && controller.playlists.isEmpty
                   ? EmptyStateView(
                       title: 'Nothing to search yet',
                       description: 'Scan or import local FLAC, MP3, WAV, or M4A music files first.',
@@ -230,7 +408,17 @@ class SearchScreenState extends State<SearchScreen> {
         if (index == recents.length + 1) {
           return Center(
             child: TextButton(
-              onPressed: controller.clearRecentSearches,
+              onPressed: () async {
+                if (await confirmRemoval(
+                      context,
+                      'Clear recent searches?',
+                      'All recent search entries will be removed.',
+                      'Clear',
+                    ) &&
+                    context.mounted) {
+                  controller.clearRecentSearches();
+                }
+              },
               child: Text(
                 'Clear recent searches',
                 style: TextStyle(
@@ -427,25 +615,21 @@ class SearchScreenState extends State<SearchScreen> {
         return;
       case RecentSearchType.query:
         _textController.text = item.title;
-        _applyQuery(item.title);
+        _submit(item.title);
         return;
     }
   }
 
   Widget _buildBrowseCategories(KazuPalette p, MusicController controller) {
-    final genreCounts = <String, int>{};
-    for (final album in controller.albums) {
-      final g = album.effectiveGenre;
-      if (g != null && g.trim().isNotEmpty) {
-        genreCounts[g] = (genreCounts[g] ?? 0) + album.tracks.length;
-      }
-    }
-    final genres = genreCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
+    final genres = controller.genreTracks.entries.toList()
+      ..sort((a, b) => b.value.length.compareTo(a.value.length));
 
     final useGenres = genres.isNotEmpty;
     final items = useGenres
-        ? genres.take(12).map((e) => (label: e.key, count: e.value)).toList()
+        ? genres
+              .take(12)
+              .map((e) => (label: e.key, count: e.value.length))
+              .toList()
         : controller.artists
               .take(12)
               .map((a) => (label: a.name, count: a.tracks.length))
@@ -463,54 +647,86 @@ class SearchScreenState extends State<SearchScreen> {
           ),
         ),
         const SizedBox(height: 12),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
-            mainAxisSpacing: 10,
-            crossAxisSpacing: 10,
-            mainAxisExtent: 74,
-          ),
-          itemCount: items.length,
-          itemBuilder: (_, idx) {
-            final entry = items[idx];
-            return InkWell(
-              onTap: () {
-                _textController.text = entry.label;
-                _applyQuery(entry.label);
-              },
-              borderRadius: BorderRadius.circular(KazuPalette.radiusCompact),
-              child: Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: p.surface,
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final columns = width >= 900
+                ? 4
+                : width >= 540
+                ? 3
+                : 2;
+            final textScaler = MediaQuery.textScalerOf(context);
+            final extent = math.max(
+              74.0,
+              (34.0 +
+                      textScaler.scale(15) * 1.3 +
+                      textScaler.scale(12) * 1.3)
+                  .ceilToDouble(),
+            );
+            return GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: columns,
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                mainAxisExtent: extent,
+              ),
+              itemCount: items.length,
+              itemBuilder: (_, idx) {
+                final entry = items[idx];
+                return InkWell(
+                  onTap: () {
+                    if (useGenres) {
+                      _openGenre(
+                        entry.label,
+                        controller.genreTracks[entry.label]!,
+                      );
+                      return;
+                    }
+                    _textController.text = entry.label;
+                    _applyQuery(entry.label);
+                  },
                   borderRadius: BorderRadius.circular(
                     KazuPalette.radiusCompact,
                   ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      entry.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: p.textPrimary,
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: useGenres ? genreColor(entry.label) : p.surface,
+                      borderRadius: BorderRadius.circular(
+                        KazuPalette.radiusCompact,
                       ),
                     ),
-                    const SizedBox(height: 3),
-                    Text(
-                      '${entry.count} tracks',
-                      style: TextStyle(fontSize: 12, color: p.textMuted),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          entry.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: useGenres ? Colors.white : p.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          '${entry.count} tracks',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: useGenres ? Colors.white : p.textMuted,
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             );
           },
         ),
@@ -567,14 +783,30 @@ class SearchScreenState extends State<SearchScreen> {
     MusicController controller,
   ) {
     _updateResults(controller);
-    final (
-      tracks: matchedTracks,
-      albums: matchedAlbums,
-      artists: matchedArtists,
-    ) = _results!;
+    bool show(_Category category) =>
+        _category == null ||
+        _category == _Category.all ||
+        _category == category;
+    final matchedTracks = show(_Category.songs)
+        ? _results!.tracks
+        : const <AudioTrack>[];
+    final matchedAlbums = show(_Category.albums)
+        ? _results!.albums
+        : const <AlbumGroup>[];
+    final matchedArtists = show(_Category.artists)
+        ? _results!.artists
+        : const <ArtistGroup>[];
+    final q = _query.trim().toLowerCase();
+    final matchedPlaylists = controller.sortedPlaylists
+        .where(
+          (pl) =>
+              show(_Category.playlists) && pl.name.toLowerCase().contains(q),
+        )
+        .toList();
     if (matchedTracks.isEmpty &&
         matchedAlbums.isEmpty &&
-        matchedArtists.isEmpty) {
+        matchedArtists.isEmpty &&
+        matchedPlaylists.isEmpty) {
       return Center(
         child: Text(
           'No results for "${_query.trim()}".',
@@ -585,6 +817,7 @@ class SearchScreenState extends State<SearchScreen> {
 
     final currentId = controller.currentTrack?.id;
     return CustomScrollView(
+      key: ValueKey((_category, q)),
       slivers: [
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
@@ -808,6 +1041,40 @@ class SearchScreenState extends State<SearchScreen> {
                         ),
                       ),
                     ),
+                  );
+                }),
+              if (matchedPlaylists.isNotEmpty)
+                _resultSection(p, 'Playlists', matchedPlaylists.length, (
+                  context,
+                  i,
+                ) {
+                  final playlist = matchedPlaylists[i];
+                  return ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: ArtworkBox(
+                      artworkPath: playlist.artworkPath,
+                      size: 48,
+                      radius: KazuPalette.radiusControl,
+                      iconSize: 24,
+                    ),
+                    title: Text(
+                      playlist.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    onTap: () {
+                      _focusNode.unfocus();
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              PlaylistDetailScreen(playlistId: playlist.id),
+                        ),
+                      );
+                    },
                   );
                 }),
             ],

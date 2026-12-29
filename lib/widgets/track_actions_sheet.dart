@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../app_brand.dart';
 import '../models/audio_track.dart';
 import '../models/playlist.dart';
 import '../screens/album_detail_screen.dart';
@@ -229,9 +230,11 @@ Future<void> _confirmDeleteFromDevice(
     context: context,
     builder: (context) => AlertDialog(
       title: const Text('Delete from device?'),
-      content: Text(
-        'Permanently delete "${track.title}" from this device? '
-        'It will also be removed from your KMusic library and playlists.',
+      content: AppWordmark(
+        prefix:
+            'Permanently delete "${track.title}" from this device? '
+            'It will also be removed from your ',
+        suffix: ' library and playlists.',
       ),
       actions: [
         TextButton(

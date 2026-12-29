@@ -4,11 +4,116 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazu_music/models/listening_history.dart';
 import 'package:kazu_music/services/storage_service.dart';
+import 'package:kazu_music/services/catalog_scan_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('cache size tracks downloads only and clearing preserves catalog credits and genres', () async {
+    SharedPreferences.setMockInitialValues({});
+    final dir = await Directory.systemTemp.createTemp('kmusic_metadata');
+    addTearDown(() => dir.delete(recursive: true));
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs, dir);
+    final key = CatalogScanService.albumKey('Together', 'First');
+    await storage.saveCatalogScanCache({
+      'albums': {
+        key: AlbumScanResult(
+          releaseType: 'EP',
+          genre: 'Soul',
+          albumArtists: ['First', 'Second'],
+          source: 'test',
+          scannedAt: DateTime.now(),
+        ).toJson(),
+      },
+      'artists': {
+        CatalogScanService.artistKey('First'): ArtistGenreResult(
+          genres: ['Jazz'],
+          source: 'test',
+          scannedAt: DateTime.now(),
+        ).toJson(),
+      },
+    });
+    await storage.saveCustomAlbumReleaseType('manual', 'Single');
+    await storage.saveCustomArtistGenre('manual', 'Pop');
+    final lyrics = await storage.lyricsCacheDir;
+    await File('${lyrics.path}/song.user.lrc').writeAsString('my edits');
+    final file = File('${lyrics.path}/song.lrc');
+    await file.writeAsString('song');
+    await storage.saveCacheLimit(0);
+    await storage.trimDownloads({});
+    expect(storage.downloadBytes.value, 4);
+    await storage.saveDownloadedLyrics(file, 'new');
+    expect(storage.downloadBytes.value, 3);
+    await storage.removeDownload(file);
+    expect(storage.downloadBytes.value, 0);
+    for (final limit in [0, 100, -1]) {
+      await storage.saveDownloadedLyrics(file, 'song');
+      await storage.saveCacheLimit(limit);
+      await storage.trimDownloads({}, clear: limit == 0);
+      expect(storage.downloadBytes.value, limit == 100 ? 4 : 0);
+      final reopened = StorageService(prefs, dir);
+      final catalog = CatalogScanService(reopened);
+      await catalog.loadCache();
+      final album = catalog.getCachedAlbum('Together', 'First')!;
+      expect(album.releaseType, 'EP');
+      expect(album.albumArtists, ['First', 'Second']);
+      expect(album.genre, 'Soul');
+      expect(catalog.getCachedArtist('First')!.genres, ['Jazz']);
+      expect(reopened.loadCustomAlbumReleaseType('manual'), 'Single');
+      expect(reopened.loadCustomArtistGenre('manual'), 'Pop');
+    }
+  });
+
+  test(
+    'full cache stops scans and lowering the limit reclaims space',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final dir = await Directory.systemTemp.createTemp('kmusic_limit');
+      addTearDown(() => dir.delete(recursive: true));
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        dir,
+      );
+      await storage.saveCacheLimit(100);
+      final file = File('${(await storage.lyricsCacheDir).path}/test.txt');
+      final handle = await file.open(mode: FileMode.write);
+      await handle.truncate(100 * 1024 * 1024 - 1);
+      await handle.close();
+      await storage.trimDownloads({});
+      expect(storage.canScan, isTrue);
+      final extra = File('${file.parent.path}/extra.txt');
+      await storage.runDownloadScan(() async {
+        expect(
+          await storage.saveDownload({
+            extra: [1, 2],
+          }),
+          isFalse,
+        );
+        expect(storage.scanCancelled, isTrue);
+      });
+      expect(extra.existsSync(), isFalse);
+      await storage.trimDownloads({});
+      expect(
+        await storage.saveDownload({
+          extra: [1],
+        }),
+        isTrue,
+      );
+      expect(storage.cacheFull, isTrue);
+      await storage.saveCacheLimit(0);
+      expect(storage.canScan, isTrue);
+      await storage.saveDownloadedLyrics(extra, 'longer');
+      await storage.saveCacheLimit(100);
+      expect(await storage.trimDownloads({}), isTrue);
+      expect(storage.cacheFull, isFalse);
+      await storage.saveCacheLimit(-1);
+      expect(await storage.trimDownloads({}), isTrue);
+      expect(storage.canScan, isFalse);
+      expect(file.existsSync() || extra.existsSync(), isFalse);
+    },
+  );
   test(
     'cache budget removes paired downloads and protects user files',
     () async {
@@ -17,7 +122,14 @@ void main() {
       addTearDown(() => dir.delete(recursive: true));
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs, dir);
-      expect(storage.cacheLimitMb, 1024);
+      expect(storage.cacheLimitMb, 5120);
+      await storage.saveCacheLimit(100);
+      await storage.saveCacheLimit(-1);
+      expect(storage.canScan, isFalse);
+      final downloaded = File('${dir.path}/example.lrc');
+      await storage.saveDownloadedLyrics(downloaded, 'lyrics');
+      expect(downloaded.existsSync(), isFalse);
+      expect(await storage.trimDownloads({}), isFalse);
       final canvas = await storage.canvasCacheDir;
       final lyrics = await storage.lyricsCacheDir;
       final video = File('${canvas.path}/am_tall_123abc_720.mp4');
@@ -31,7 +143,16 @@ void main() {
       expect(StorageService(prefs, dir).cacheLimitMb, 0);
       expect(await storage.trimDownloads({}), isFalse);
       expect(trimMediaCache(dir.path, 1, {manifest.path}), isFalse);
-      expect(trimMediaCache(dir.path, 1, {}), isTrue);
+      await storage.runDownloadScan(() async {
+        expect(await storage.trimDownloads({}, clear: true), isTrue);
+        expect(storage.scanCancelled, isTrue);
+        expect(
+          await storage.saveDownload({
+            video: [1],
+          }),
+          isFalse,
+        );
+      });
       expect(video.existsSync(), isFalse);
       expect(manifest.existsSync(), isFalse);
       expect(custom.existsSync(), isTrue);

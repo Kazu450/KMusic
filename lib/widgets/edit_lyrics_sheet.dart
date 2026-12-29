@@ -1,3 +1,5 @@
+import '../widgets/confirm_removal.dart';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -9,7 +11,10 @@ import '../theme/app_tokens.dart';
 import 'clean_bottom_sheet.dart';
 import 'clean_toast.dart';
 
-Future<void> showEditLyricsSheet(BuildContext context, {AudioTrack? track}) async {
+Future<void> showEditLyricsSheet(
+  BuildContext context, {
+  AudioTrack? track,
+}) async {
   final controller = context.read<MusicController>();
   final target = track ?? controller.currentTrack;
   if (target == null) return;
@@ -30,10 +35,10 @@ Future<void> showEditLyricsSheet(BuildContext context, {AudioTrack? track}) asyn
         (trimmed.contains('<p') && trimmed.contains('begin='))) {
       return 'Word-synced TTML detected';
     }
-    final hasLineTags =
-        RegExp(r'\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]').hasMatch(trimmed);
-    final hasWordTags =
-        RegExp(r'<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>').hasMatch(trimmed);
+    final hasLineTags = RegExp(r'\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]')
+        .hasMatch(trimmed);
+    final hasWordTags = RegExp(r'<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>')
+        .hasMatch(trimmed);
     if (hasLineTags && hasWordTags) {
       return 'Enhanced word-by-word synced LRC detected';
     }
@@ -51,9 +56,8 @@ Future<void> showEditLyricsSheet(BuildContext context, {AudioTrack? track}) asyn
     final value = textCtrl.value;
     final sel = value.selection;
     if (!sel.isValid) {
-      final prefix = !wordTag &&
-              value.text.isNotEmpty &&
-              !value.text.endsWith('\n')
+      final prefix =
+          !wordTag && value.text.isNotEmpty && !value.text.endsWith('\n')
           ? '\n'
           : '';
       final next = '${value.text}$prefix$stamp';
@@ -94,8 +98,10 @@ Future<void> showEditLyricsSheet(BuildContext context, {AudioTrack? track}) asyn
           final canUsePlaybackTime = ctx.select(
             (MusicController music) => music.currentTrack?.id == target.id,
           );
-          final maxEditorHeight =
-              (MediaQuery.sizeOf(ctx).height * 0.42).clamp(180.0, 360.0);
+          final maxEditorHeight = (MediaQuery.sizeOf(ctx).height * 0.42).clamp(
+            180.0,
+            360.0,
+          );
           return BottomSheetSafeArea(
             extraBottom: 0,
             child: Padding(
@@ -239,8 +245,17 @@ Future<void> showEditLyricsSheet(BuildContext context, {AudioTrack? track}) asyn
                             onPressed: saving
                                 ? null
                                 : () async {
+                                    if (!await confirmRemoval(
+                                          ctx,
+                                          "Reset lyrics?",
+                                          "Remove your custom lyrics for this track and return to automatic lyrics?",
+                                          "Reset",
+                                        ) ||
+                                        !ctx.mounted)
+                                      return;
                                     setSheetState(() => saving = true);
-                                    final error = await controller.clearCustomLyrics(target);
+                                    final error = await controller
+                                        .clearCustomLyrics(target);
                                     if (!ctx.mounted) return;
                                     if (error != null) {
                                       setSheetState(() {
@@ -289,8 +304,7 @@ Future<void> showEditLyricsSheet(BuildContext context, {AudioTrack? track}) asyn
                           color: p.textPrimary,
                         ),
                         decoration: const InputDecoration(
-                          hintText:
-                              'Paste or type lyrics here...\n\nTip: Use [00:12.50] at the start of lines for synced lyrics.',
+                          hintText: 'Paste or type lyrics here...\n\nTip: Use [00:12.50] at the start of lines for synced lyrics.',
                           alignLabelWithHint: true,
                           contentPadding: EdgeInsets.all(12),
                         ),
@@ -328,13 +342,15 @@ Future<void> showEditLyricsSheet(BuildContext context, {AudioTrack? track}) asyn
                                       saving = true;
                                       saveError = null;
                                     });
-                                    final result = await controller.saveCustomLyrics(
-                                      target, textCtrl.text,
-                                    ).catchError((Object _) => (
-                                      saved: false,
-                                      wroteFile: false,
-                                      error: 'Could not finish saving the lyrics.',
-                                    ));
+                                    final result = await controller
+                                        .saveCustomLyrics(target, textCtrl.text)
+                                        .catchError(
+                                          (Object _) => (
+                                            saved: false,
+                                            wroteFile: false,
+                                            error: 'Could not finish saving the lyrics.',
+                                          ),
+                                        );
                                     if (!ctx.mounted) return;
                                     if (result.error != null) {
                                       setSheetState(() {
@@ -355,7 +371,10 @@ Future<void> showEditLyricsSheet(BuildContext context, {AudioTrack? track}) asyn
                                       );
                                     }
                                   },
-                            child: SaveButtonLabel(saving: saving, label: 'Save lyrics'),
+                            child: SaveButtonLabel(
+                              saving: saving,
+                              label: 'Save lyrics',
+                            ),
                           ),
                         ),
                       ],

@@ -44,6 +44,13 @@ class LibraryScreen extends StatefulWidget {
 class LibraryScreenState extends State<LibraryScreen> {
   _LibraryTab _tab = _LibraryTab.songs;
   final Set<String> _selectedSongIds = <String>{};
+  final ScrollController _songsScrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _songsScrollController.dispose();
+    super.dispose();
+  }
 
   bool get _isSelectingSongs => _selectedSongIds.isNotEmpty;
 
@@ -465,7 +472,10 @@ class LibraryScreenState extends State<LibraryScreen> {
             ),
           ),
         Expanded(
+          key: const ValueKey('library_songs_list_expanded'),
           child: ListView.separated(
+            key: const PageStorageKey<String>('library_songs_list'),
+            controller: _songsScrollController,
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
             itemCount: tracks.length + (_isSelectingSongs ? 0 : 1),
             separatorBuilder: (_, _) => const SizedBox(height: 8),
@@ -566,11 +576,13 @@ class LibraryScreenState extends State<LibraryScreen> {
                   if (_isSelectingSongs) {
                     _toggleSongSelection(track.id);
                   } else {
-                    controller.playSmartRadio(
-                      track,
+                    controller.playTracks(
+                      tracks,
+                      initialIndex: trackIdx,
                       source: const PlaybackSource(
                         label: 'PLAYING FROM LIBRARY',
                         title: 'Songs',
+                        contextKey: PlaybackSource.songsKey,
                       ),
                     );
                   }

@@ -4,7 +4,7 @@ import 'package:provider/provider.dart';
 import '../models/audio_track.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
-import '../widgets/animated_artwork_canvas.dart';
+import '../widgets/music_icon.dart';
 import '../widgets/mini_player.dart';
 import 'home_screen.dart';
 import 'library_screen.dart';
@@ -23,6 +23,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _selectedIndex = 0;
   final _searchKey = GlobalKey<SearchScreenState>();
   final _libraryKey = GlobalKey<LibraryScreenState>();
+  DateTime? _lastResumePruneAt;
+  static const _resumePruneInterval = Duration(minutes: 5);
 
   @override
   void initState() {
@@ -39,14 +41,19 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!mounted) return;
+    final controller = context.read<MusicController>();
     if (state == AppLifecycleState.resumed) {
-      final controller = context.read<MusicController>();
       controller.onAppResumed();
-      controller.pruneMissingTracks();
-      controller.prewarmCurrentCanvasIfClosed();
-    } else if (state == AppLifecycleState.paused ||
+      final now = DateTime.now();
+      if (_lastResumePruneAt == null ||
+          now.difference(_lastResumePruneAt!) >= _resumePruneInterval) {
+        _lastResumePruneAt = now;
+        controller.pruneMissingTracks();
+      }
+    } else if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      AnimatedCanvasCache.clearAll();
+      controller.onAppBackgrounded();
     }
   }
 
@@ -126,12 +133,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               isFavorite: state.isFavorite,
               onToggleFavorite: () =>
                   controller.toggleFavorite(currentTrack.id),
+              onOpenStart: controller.prepareNowPlayingOpen,
               onTap: () {
-                if (controller.animatedCanvasEnabled) {
-                  AnimatedCanvasCache.prewarmLocal(
-                    controller.currentPreferredCanvasPath,
-                  );
-                }
                 Navigator.push(context, NowPlayingScreen.route());
               },
               onPlayPause: controller.togglePlayPause,
@@ -188,18 +191,27 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                     ),
                     destinations: const [
                       NavigationRailDestination(
-                        icon: Icon(Icons.home_outlined),
-                        selectedIcon: Icon(Icons.home_rounded),
+                        icon: MusicIcon(MusicSymbol.home),
+                        selectedIcon: MusicIcon(
+                          MusicSymbol.home,
+                          selected: true,
+                        ),
                         label: Text('Home'),
                       ),
                       NavigationRailDestination(
-                        icon: Icon(Icons.search_rounded),
-                        selectedIcon: Icon(Icons.search_rounded),
+                        icon: MusicIcon(MusicSymbol.search),
+                        selectedIcon: MusicIcon(
+                          MusicSymbol.search,
+                          selected: true,
+                        ),
                         label: Text('Search'),
                       ),
                       NavigationRailDestination(
-                        icon: Icon(Icons.library_music_outlined),
-                        selectedIcon: Icon(Icons.library_music_rounded),
+                        icon: MusicIcon(MusicSymbol.library),
+                        selectedIcon: MusicIcon(
+                          MusicSymbol.library,
+                          selected: true,
+                        ),
                         label: Text('Library'),
                       ),
                       NavigationRailDestination(
@@ -229,34 +241,43 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ),
           child: SafeArea(
             top: false,
-            child: SizedBox(
-              height: 60,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 60),
               child: Row(
                 children: [
                   _NavItem(
-                    icon: Icons.home_outlined,
-                    activeIcon: Icons.home_rounded,
+                    icon: const MusicIcon(MusicSymbol.home),
+                    activeIcon: const MusicIcon(
+                      MusicSymbol.home,
+                      selected: true,
+                    ),
                     label: 'Home',
                     active: _selectedIndex == 0,
                     onTap: () => setState(() => _selectedIndex = 0),
                   ),
                   _NavItem(
-                    icon: Icons.search_rounded,
-                    activeIcon: Icons.search_rounded,
+                    icon: const MusicIcon(MusicSymbol.search),
+                    activeIcon: const MusicIcon(
+                      MusicSymbol.search,
+                      selected: true,
+                    ),
                     label: 'Search',
                     active: _selectedIndex == 1,
                     onTap: () => setState(() => _selectedIndex = 1),
                   ),
                   _NavItem(
-                    icon: Icons.library_music_outlined,
-                    activeIcon: Icons.library_music_rounded,
+                    icon: const MusicIcon(MusicSymbol.library),
+                    activeIcon: const MusicIcon(
+                      MusicSymbol.library,
+                      selected: true,
+                    ),
                     label: 'Library',
                     active: _selectedIndex == 2,
                     onTap: () => setState(() => _selectedIndex = 2),
                   ),
                   _NavItem(
-                    icon: Icons.settings_outlined,
-                    activeIcon: Icons.settings_rounded,
+                    icon: const Icon(Icons.settings_outlined),
+                    activeIcon: const Icon(Icons.settings_rounded),
                     label: 'Settings',
                     active: _selectedIndex == 3,
                     onTap: () => setState(() => _selectedIndex = 3),
@@ -280,8 +301,8 @@ class _NavItem extends StatelessWidget {
     required this.onTap,
   });
 
-  final IconData icon;
-  final IconData activeIcon;
+  final Widget icon;
+  final Widget activeIcon;
   final String label;
   final bool active;
   final VoidCallback onTap;
@@ -292,33 +313,42 @@ class _NavItem extends StatelessWidget {
     return Expanded(
       child: InkWell(
         onTap: onTap,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              width: 24,
-              height: 2,
-              margin: const EdgeInsets.only(bottom: 6),
-              decoration: BoxDecoration(
-                color: active ? p.brandAccent : Colors.transparent,
-                borderRadius: BorderRadius.circular(1),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(
+                width: 24,
+                height: 2,
+                margin: const EdgeInsets.only(bottom: 6),
+                decoration: BoxDecoration(
+                  color: active ? p.brandAccent : Colors.transparent,
+                  borderRadius: BorderRadius.circular(1),
+                ),
               ),
-            ),
-            Icon(
-              active ? activeIcon : icon,
-              size: 21,
-              color: active ? p.textPrimary : p.iconIdle,
-            ),
-            const SizedBox(height: 3),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                color: active ? p.textPrimary : p.textMuted,
+              IconTheme.merge(
+                data: IconThemeData(
+                  size: 21,
+                  color: active ? p.textPrimary : p.iconIdle,
+                ),
+                child: active ? activeIcon : icon,
               ),
-            ),
-          ],
+              const SizedBox(height: 3),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                softWrap: false,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                  color: active ? p.textPrimary : p.textMuted,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

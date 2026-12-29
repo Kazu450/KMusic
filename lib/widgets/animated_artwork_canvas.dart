@@ -21,6 +21,11 @@ final RouteObserver<PageRoute<void>> appRouteObserver =
 bool _isRemoteUrl(String path) =>
     path.startsWith('http://') || path.startsWith('https://');
 
+bool _isCanvasForeground() {
+  final life = WidgetsBinding.instance.lifecycleState;
+  return life == null || life == AppLifecycleState.resumed;
+}
+
 bool _isVideoPath(String path) {
   final clean = path.split('?').first;
   final ext = p_path.extension(clean).toLowerCase();
@@ -67,12 +72,11 @@ VideoPlayerController _createCanvasVideoController(String source) {
 /// Strictly bounded paused video controller cache (never plays in the
 /// background):
 /// - Parked slot: keeps the recently closed Now Playing cover paused for up to
-///   12 seconds so reopening the Mini Player resumes instantly, then disposes
+///   30 seconds so reopening the Mini Player resumes instantly, then disposes
 ///   itself automatically when idle or when the app backgrounds.
-/// - Prewarm slot: while Now Playing is actively open, pre-initializes ONLY the
-///   next queued local cover paused at frame 0 so skipping tracks feels
-///   instant; immediately disposed as soon as Now Playing closes.
+/// - Prewarm slot: holds the current or next cover until taken or idle.
 class AnimatedCanvasCache {
+  static const _idleTimeout = Duration(seconds: 30);
   static String? _parkedSource;
   static bool _parkedFromPlayer = false;
   static VideoPlayerController? _parkedController;
@@ -85,18 +89,54 @@ class AnimatedCanvasCache {
   static Timer? _prewarmIdleTimer;
   static int _prewarmToken = 0;
 
+  static String? _playingSource;
+
+  // Only the foreground song may retain a paused decoder past idle expiry.
+  static void setPlayingSource(String? path) {
+    final source = path == null || path.isEmpty
+        ? null
+        : _resolvePreferredVideoSource(path);
+    if (source == _playingSource) return;
+    final previous = _playingSource;
+    _playingSource = source;
+    if (_parkedSource != null &&
+        (_parkedSource == previous || _parkedSource == source)) {
+      _parkedIdleTimer?.cancel();
+      _parkedIdleTimer = _parkedSource == source
+          ? null
+          : Timer(_idleTimeout, releaseParked);
+    }
+    if (_prewarmSource != null &&
+        (_prewarmSource == previous || _prewarmSource == source)) {
+      _prewarmIdleTimer?.cancel();
+      _prewarmIdleTimer = _prewarmSource == source
+          ? null
+          : Timer(_idleTimeout, releasePrewarm);
+    }
+  }
+
+  static bool get _preparingCurrent =>
+      _playingSource != null &&
+      (_prewarmingSource == _playingSource || _prewarmSource == _playingSource);
+
   static bool _nowPlayingOpen = false;
   static final Set<String> _activeSources = <String>{};
   static final Set<String> _verifiedExistingFiles = <String>{};
+
+  // Include mounted views even while their video controller is initializing.
+  static final _mountedPaths = <Object, String>{};
+  static Set<String> get protectedPaths => {
+    ..._mountedPaths.values,
+    ..._activeSources,
+    ?_parkedSource,
+    ?_prewarmSource,
+    ?_prewarmingSource,
+  };
 
   static bool get isNowPlayingOpen => _nowPlayingOpen;
 
   static void setNowPlayingOpen(bool open) {
     _nowPlayingOpen = open;
-    if (open) {
-      _prewarmIdleTimer?.cancel();
-      _prewarmIdleTimer = null;
-    }
   }
 
   static void markActiveSource(String? source) {
@@ -152,23 +192,18 @@ class AnimatedCanvasCache {
     return null;
   }
 
-  static Future<VideoPlayerController?> takeOrAwaitPrewarm(
-    String source,
-  ) async {
-    final immediate = take(source);
-    if (immediate != null) return immediate;
-    if (_prewarmingSource == source && _prewarmFuture != null) {
-      await _prewarmFuture;
-      return take(source);
-    }
-    return null;
-  }
+  static Future<void>? pendingPrewarm(String source) =>
+      _prewarmingSource == source ? _prewarmFuture : null;
 
   static void park(
     String source,
     VideoPlayerController controller, {
     required bool fromPlayer,
   }) {
+    if (!_isCanvasForeground()) {
+      unawaited(controller.dispose());
+      return;
+    }
     // A covered album must not evict the song waiting in the mini player.
     if (!fromPlayer &&
         _parkedFromPlayer &&
@@ -183,7 +218,9 @@ class AnimatedCanvasCache {
       return;
     }
     _parkedIdleTimer?.cancel();
-    _parkedIdleTimer = null;
+    _parkedIdleTimer = source == _playingSource
+        ? null
+        : Timer(_idleTimeout, releaseParked);
     final old = _parkedController;
     _parkedFromPlayer = fromPlayer;
     _parkedSource = source;
@@ -194,24 +231,26 @@ class AnimatedCanvasCache {
     unawaited(controller.pause());
   }
 
-  /// Pre-initializes ONLY the active track's local animated cover paused at
+  /// Pre-initializes ONLY the active track's animated cover paused at
   /// frame 0 while Now Playing is closed (0% CPU while paused), so opening
   /// Now Playing after an automatic track advance or song tap is instant.
   /// Automatically cleared when the app backgrounds.
   static void prewarmForClosedPlayer(String? rawPath) {
     if (_nowPlayingOpen) return;
     if (rawPath == null || rawPath.isEmpty) return;
-    prewarmLocal(rawPath);
+    prewarmLocal(rawPath, allowStream: true);
   }
 
   static void prewarmLocal(
     String? rawPath, {
     String? activeSource,
-    Duration? autoReleaseAfter,
+    bool allowStream = false,
   }) {
+    if (!_isCanvasForeground()) return;
+    if (_preparingCurrent) return;
     if (rawPath == null ||
         rawPath.isEmpty ||
-        _isRemoteUrl(rawPath) ||
+        (_isRemoteUrl(rawPath) && !allowStream) ||
         !_isVideoPath(rawPath)) {
       releasePrewarm();
       return;
@@ -224,7 +263,7 @@ class AnimatedCanvasCache {
         source == _prewarmingSource) {
       return;
     }
-    if (!hasLocalFile(source)) {
+    if (!_isRemoteUrl(source) && !hasLocalFile(source)) {
       releasePrewarm();
       return;
     }
@@ -234,7 +273,7 @@ class AnimatedCanvasCache {
     final controller = _createCanvasVideoController(source);
     final future = () async {
       try {
-        await controller.initialize();
+        await controller.initialize().timeout(const Duration(seconds: 10));
         if (token != _prewarmToken) {
           await controller.dispose();
           return;
@@ -257,14 +296,13 @@ class AnimatedCanvasCache {
         }
         _prewarmSource = source;
         _prewarmController = controller;
-        if (autoReleaseAfter != null && !_nowPlayingOpen) {
-          _prewarmIdleTimer?.cancel();
-          _prewarmIdleTimer = Timer(autoReleaseAfter, releasePrewarm);
-        }
+        _prewarmIdleTimer = source == _playingSource
+            ? null
+            : Timer(_idleTimeout, releasePrewarm);
       } catch (_) {
         await controller.dispose();
       } finally {
-        if (_prewarmingSource == source) {
+        if (token == _prewarmToken && _prewarmingSource == source) {
           _prewarmingSource = null;
           _prewarmFuture = null;
         }
@@ -286,6 +324,7 @@ class AnimatedCanvasCache {
   }
 
   static void releasePrewarm() {
+    if (_preparingCurrent) return;
     _prewarmIdleTimer?.cancel();
     _prewarmIdleTimer = null;
     _prewarmToken++;
@@ -300,6 +339,7 @@ class AnimatedCanvasCache {
   }
 
   static void clearAll() {
+    _playingSource = null;
     releaseParked();
     releasePrewarm();
     _verifiedExistingFiles.clear();
@@ -337,6 +377,10 @@ class _VideoCanvasState extends State<_VideoCanvas>
   VideoPlayerController? _controller;
   String? _activeSource;
   bool _failed = false;
+  Timer? _recovery;
+  Timer? _switchInitTimer;
+  Timer? _nextPrewarmTimer;
+  int _retries = 0;
   int _initToken = 0;
   List<String> _candidates = const [];
   int _candidateIndex = 0;
@@ -349,10 +393,13 @@ class _VideoCanvasState extends State<_VideoCanvas>
   @override
   void initState() {
     super.initState();
+    AnimatedCanvasCache._mountedPaths[this] = widget.path;
     WidgetsBinding.instance.addObserver(this);
     final life = WidgetsBinding.instance.lifecycleState;
     _appResumed = life == null || life == AppLifecycleState.resumed;
-    _startInitialization();
+    if (_appResumed) {
+      _startInitialization();
+    }
   }
 
   @override
@@ -373,6 +420,10 @@ class _VideoCanvasState extends State<_VideoCanvas>
   @override
   void didPushNext() {
     _routeVisible = false;
+    _switchInitTimer?.cancel();
+    _switchInitTimer = null;
+    _nextPrewarmTimer?.cancel();
+    _nextPrewarmTimer = null;
     if (widget.releaseWhenCovered) {
       _initToken++;
       // Park paused for instant handoff when Now Playing opens over Album
@@ -388,7 +439,9 @@ class _VideoCanvasState extends State<_VideoCanvas>
   void didPopNext() {
     _routeVisible = true;
     if (widget.releaseWhenCovered && _controller == null) {
-      _startInitialization();
+      if (_appResumed) {
+        _startInitialization();
+      }
     } else {
       _syncPlaybackState();
       _maybePrewarmNext();
@@ -410,6 +463,12 @@ class _VideoCanvasState extends State<_VideoCanvas>
   }
 
   void _syncPlaybackState() {
+    if (!_shouldPlay) {
+      _cancelRecovery();
+    } else if (_failed) {
+      _retryStream();
+      return;
+    }
     final c = _controller;
     if (c == null || !c.value.isInitialized) return;
     if (_shouldPlay) {
@@ -423,17 +482,50 @@ class _VideoCanvasState extends State<_VideoCanvas>
     }
   }
 
+  void _cancelRecovery() {
+    _recovery?.cancel();
+    _recovery = null;
+  }
+
+  void _retryStream() {
+    if (!_shouldPlay ||
+        _recovery != null ||
+        _retries >= 2 ||
+        !_candidates.any(_isRemoteUrl))
+      return;
+    _recovery = Timer(Duration(milliseconds: 450 * (1 + _retries)), () {
+      _recovery = null;
+      if (!mounted || !_shouldPlay) return;
+      _retries++;
+      _releaseActiveControllerAsync();
+      unawaited(_tryCandidate(_candidates.indexWhere(_isRemoteUrl)));
+    });
+  }
+
   void _maybePrewarmNext() {
+    _nextPrewarmTimer?.cancel();
+    _nextPrewarmTimer = null;
     if (!widget.keepWarmOnDispose || !_routeVisible || !_appResumed) return;
     final nextPath = widget.prewarmNextPath;
     if (nextPath != null && nextPath.isNotEmpty) {
-      AnimatedCanvasCache.prewarmLocal(nextPath, activeSource: _activeSource);
+      _nextPrewarmTimer = Timer(const Duration(milliseconds: 250), () {
+        _nextPrewarmTimer = null;
+        if (!mounted ||
+            !widget.keepWarmOnDispose ||
+            !_routeVisible ||
+            !_appResumed ||
+            widget.prewarmNextPath != nextPath) {
+          return;
+        }
+        AnimatedCanvasCache.prewarmLocal(nextPath, activeSource: _activeSource);
+      });
     } else {
       AnimatedCanvasCache.releasePrewarm();
     }
   }
 
   void _releaseActiveControllerAsync({bool allowPark = false}) {
+    _cancelRecovery();
     final old = _controller;
     final oldSource = _activeSource;
     _controller = null;
@@ -452,7 +544,15 @@ class _VideoCanvasState extends State<_VideoCanvas>
     }
   }
 
-  Future<void> _startInitialization() async {
+  Future<void> _startInitialization({bool debounceUncached = false}) async {
+    _switchInitTimer?.cancel();
+    _switchInitTimer = null;
+    if (!_appResumed) {
+      _initToken++;
+      _releaseActiveControllerAsync(allowPark: false);
+      return;
+    }
+    _retries = 0;
     _candidates = _buildCandidates();
     _candidateIndex = 0;
 
@@ -487,11 +587,12 @@ class _VideoCanvasState extends State<_VideoCanvas>
     // 2. Join any in-flight prewarm if one is already initializing this source.
     for (var i = 0; i < _candidates.length; i++) {
       final candidate = _candidates[i];
-      final cached = await AnimatedCanvasCache.takeOrAwaitPrewarm(candidate);
-      if (!mounted || token != _initToken) {
-        if (cached != null) unawaited(cached.dispose());
-        return;
-      }
+      final pending = AnimatedCanvasCache.pendingPrewarm(candidate);
+      if (pending == null) continue;
+      await pending;
+      // An old route must never consume a decoder needed by its replacement.
+      if (!mounted || !_appResumed || token != _initToken) return;
+      final cached = AnimatedCanvasCache.take(candidate);
       if (cached != null) {
         _candidateIndex = i;
         _activeSource = candidate;
@@ -506,6 +607,15 @@ class _VideoCanvasState extends State<_VideoCanvas>
       }
     }
 
+    if (debounceUncached) {
+      _switchInitTimer = Timer(const Duration(milliseconds: 90), () {
+        _switchInitTimer = null;
+        if (!mounted || !_appResumed || token != _initToken) return;
+        unawaited(_tryCandidate(0));
+      });
+      return;
+    }
+
     await _tryCandidate(0);
   }
 
@@ -515,10 +625,11 @@ class _VideoCanvasState extends State<_VideoCanvas>
     _releaseActiveControllerAsync(
       allowPark: index == 0 && widget.keepWarmOnDispose && _appResumed,
     );
-    if (!mounted || token != _initToken) return;
+    if (!mounted || !_appResumed || token != _initToken) return;
 
     if (index >= _candidates.length) {
       setState(() => _failed = true);
+      _retryStream();
       return;
     }
 
@@ -526,8 +637,8 @@ class _VideoCanvasState extends State<_VideoCanvas>
     final source = _candidates[index];
     final controller = _createCanvasVideoController(source);
     try {
-      await controller.initialize();
-      if (!mounted || token != _initToken) {
+      await controller.initialize().timeout(const Duration(seconds: 10));
+      if (!mounted || !_appResumed || token != _initToken) {
         unawaited(controller.dispose());
         return;
       }
@@ -541,7 +652,7 @@ class _VideoCanvasState extends State<_VideoCanvas>
         return;
       }
       await Future.wait([controller.setLooping(true), controller.setVolume(0)]);
-      if (!mounted || token != _initToken) {
+      if (!mounted || !_appResumed || token != _initToken) {
         unawaited(controller.dispose());
         return;
       }
@@ -570,46 +681,110 @@ class _VideoCanvasState extends State<_VideoCanvas>
       if (nextIndex < _candidates.length) {
         _tryCandidate(nextIndex);
       } else if (!_failed) {
+        _cancelRecovery();
         setState(() => _failed = true);
+        _retryStream();
       }
       return;
     }
-    if (_shouldPlay &&
-        val.isInitialized &&
-        !val.isPlaying &&
-        val.duration > Duration.zero &&
-        val.position >= val.duration - const Duration(milliseconds: 120)) {
-      c.seekTo(Duration.zero).then((_) {
-        if (mounted && _controller == c && _shouldPlay) {
-          c.play();
-        }
-      });
+    if (!_shouldPlay ||
+        !val.isInitialized ||
+        (val.isPlaying && !val.isBuffering)) {
+      _cancelRecovery();
+      return;
     }
+    // A paused decoder can be handed off as the album route is covered.
+    // Give normal buffering time to finish before rebuilding a stalled stream.
+    _recovery ??= Timer(
+      Duration(milliseconds: val.isBuffering ? 6500 : 300),
+      () async {
+        _recovery = null;
+        if (!mounted || !_shouldPlay || _controller != c) return;
+        final state = c.value;
+        if (state.isBuffering) {
+          _retryStream();
+          return;
+        }
+        if (state.isPlaying) return;
+        try {
+          if (state.duration > Duration.zero &&
+              state.position >=
+                  state.duration - const Duration(milliseconds: 120)) {
+            await c.seekTo(Duration.zero);
+          }
+          if (mounted && _controller == c && _shouldPlay) await c.play();
+        } catch (_) {
+          if (mounted && _controller == c) _retryStream();
+        }
+      },
+    );
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _appResumed = true;
-      _syncPlaybackState();
-      _maybePrewarmNext();
+      if (_controller == null && _routeVisible) {
+        _failed = false;
+        _startInitialization();
+      } else {
+        _syncPlaybackState();
+        _maybePrewarmNext();
+      }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _appResumed = false;
+      _switchInitTimer?.cancel();
+      _switchInitTimer = null;
+      _nextPrewarmTimer?.cancel();
+      _nextPrewarmTimer = null;
+      _initToken++;
+      _releaseActiveControllerAsync(allowPark: false);
+      AnimatedCanvasCache.clearAll();
+      if (mounted) setState(() {});
     } else {
       _appResumed = false;
+      _switchInitTimer?.cancel();
+      _switchInitTimer = null;
+      _nextPrewarmTimer?.cancel();
+      _nextPrewarmTimer = null;
       _syncPlaybackState();
-      AnimatedCanvasCache.clearAll();
     }
   }
 
   @override
   void didUpdateWidget(covariant _VideoCanvas oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.path != widget.path ||
-        oldWidget.fallbackUrl != widget.fallbackUrl) {
+    AnimatedCanvasCache._mountedPaths[this] = widget.path;
+    final changed =
+        oldWidget.path != widget.path ||
+        oldWidget.fallbackUrl != widget.fallbackUrl;
+    if (changed &&
+        !_failed &&
+        _controller?.value.isInitialized == true &&
+        _controller?.value.hasError == false &&
+        _buildCandidates().contains(_activeSource)) {
+      _candidates = _buildCandidates();
+      _candidateIndex = _candidates.indexOf(_activeSource!);
+    } else if (changed) {
+      final shouldDebounce = _controller != null || _switchInitTimer != null;
       _failed = false;
-      _startInitialization();
+      _switchInitTimer?.cancel();
+      _switchInitTimer = null;
+      _nextPrewarmTimer?.cancel();
+      _nextPrewarmTimer = null;
+      if (!_appResumed) {
+        _initToken++;
+        _releaseActiveControllerAsync(allowPark: false);
+        if (mounted) setState(() {});
+        return;
+      }
+      _startInitialization(debounceUncached: shouldDebounce);
       return;
     }
     if (oldWidget.isPlaying != widget.isPlaying) {
+      if (widget.isPlaying) _retries = 0;
       _syncPlaybackState();
     }
     if (oldWidget.prewarmNextPath != widget.prewarmNextPath) {
@@ -619,10 +794,15 @@ class _VideoCanvasState extends State<_VideoCanvas>
 
   @override
   void dispose() {
+    _switchInitTimer?.cancel();
+    _switchInitTimer = null;
+    _nextPrewarmTimer?.cancel();
+    _nextPrewarmTimer = null;
     if (_subscribedRoute != null) {
       appRouteObserver.unsubscribe(this);
       _subscribedRoute = null;
     }
+    AnimatedCanvasCache._mountedPaths.remove(this);
     WidgetsBinding.instance.removeObserver(this);
     _initToken++;
     _releaseActiveControllerAsync(
@@ -1326,6 +1506,26 @@ class FullBleedAnimatedCanvas extends StatelessWidget {
 /// wide gentle ellipse rather than a flat horizontal strip, there is never a
 /// visible straight cutoff line while the upper ~80% of the artwork remains
 /// completely clear and unobstructed.
+class AlbumArtworkFade extends StatelessWidget {
+  const AlbumArtworkFade({super.key, required this.color, required this.child});
+  final Color color;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      // End the video inside the opaque region, so fractional scroll offsets
+      // never expose its edge under a separately composited gradient.
+      Padding(
+        padding: const EdgeInsets.only(bottom: 2),
+        child: ClipRect(child: child),
+      ),
+      CurvedArtworkBlendOverlay(color: color),
+    ],
+  );
+}
+
 class CurvedArtworkBlendOverlay extends StatelessWidget {
   const CurvedArtworkBlendOverlay({
     super.key,
@@ -1391,7 +1591,10 @@ class _CurvedArtworkBlendPainter extends CustomPainter {
     final cy = size.height * 0.25;
     // Slightly shy of 1.0 so subpixel rounding along the bottom edge always
     // lands solidly on 100% [color] with zero 1px seam.
-    final ry = size.height * 0.745;
+    final ry = math.max(
+      size.height * .70,
+      math.min(size.height * .745, size.height * .75 - 4),
+    );
     final rx = size.width * curveTightness.clamp(0.82, 2.50);
 
     // Ensure the top corners (0, 0) and (W, 0) stay strictly outside the fade

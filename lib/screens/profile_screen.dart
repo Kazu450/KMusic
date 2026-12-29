@@ -1,3 +1,5 @@
+import '../widgets/confirm_removal.dart';
+
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -156,6 +158,14 @@ class ProfileScreen extends StatelessWidget {
                     ),
                     onTap: () async {
                       Navigator.pop(ctx);
+                      if (!await confirmRemoval(
+                            context,
+                            "Remove ${isBanner ? 'cover banner' : 'profile picture'}?",
+                            "The original image will stay on your device.",
+                            "Remove",
+                          ) ||
+                          !context.mounted)
+                        return;
                       if (isBanner) {
                         await controller.clearUserBanner();
                       } else {
@@ -264,6 +274,14 @@ class ProfileScreen extends StatelessWidget {
                               if (avatarPath != null)
                                 TextButton(
                                   onPressed: () async {
+                                    if (!await confirmRemoval(
+                                          context,
+                                          "Remove profile picture?",
+                                          "The original image will stay on your device.",
+                                          "Remove",
+                                        ) ||
+                                        !context.mounted)
+                                      return;
                                     await ctrl.clearUserAvatar();
                                     if (context.mounted) {
                                       showCleanToast(
@@ -307,6 +325,14 @@ class ProfileScreen extends StatelessWidget {
                           const SizedBox(width: 6),
                           TextButton(
                             onPressed: () async {
+                              if (!await confirmRemoval(
+                                    context,
+                                    "Remove cover banner?",
+                                    "The original image will stay on your device.",
+                                    "Remove",
+                                  ) ||
+                                  !context.mounted)
+                                return;
                               await ctrl.clearUserBanner();
                               if (context.mounted) {
                                 showCleanToast(context, 'Cover banner removed');

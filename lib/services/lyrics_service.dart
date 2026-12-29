@@ -3,6 +3,9 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
+
+import 'player_options.dart';
+
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
 
@@ -13,7 +16,7 @@ import 'storage_service.dart';
 
 class LyricsService {
   LyricsService(this._storage, {http.Client? client})
-    : _client = client ?? http.Client();
+    : _client = DownloadClient(_storage.options, client ?? http.Client());
 
   final StorageService _storage;
   final http.Client _client;
@@ -118,8 +121,8 @@ class LyricsService {
         final parsed = parseTtml(ttml, source: 'BetterLyrics');
         if (parsed != null) {
           if (isTtmlDurationCompatible(ttml, parsed, track.durationMs)) {
-            await ttmlCache.writeAsString(ttml);
-            _storage.onDownloadCached?.call();
+            if (_storage.downloadsDisabled) return parsed;
+            await _storage.saveDownloadedLyrics(ttmlCache, ttml);
             await _deleteIfExists(lrcCache);
             await _deleteIfExists(txtCache);
             return parsed;
@@ -143,7 +146,7 @@ class LyricsService {
       );
       if (fetched != null) {
         if (fetched.isSynced) {
-          await _deleteIfExists(ttmlCache);
+          if (!_storage.downloadsDisabled) await _deleteIfExists(ttmlCache);
           return fetched;
         }
         plainFallback ??= fetched;
@@ -154,8 +157,7 @@ class LyricsService {
     // no closer duration-matched synced lyrics, use the BetterLyrics TTML.
     if (mismatchedTtmlFallback != null) {
       if (mismatchedTtmlRaw != null) {
-        await ttmlCache.writeAsString(mismatchedTtmlRaw);
-        _storage.onDownloadCached?.call();
+        await _storage.saveDownloadedLyrics(ttmlCache, mismatchedTtmlRaw);
       }
       return mismatchedTtmlFallback;
     }
@@ -173,7 +175,11 @@ class LyricsService {
   Future<void> _deleteIfExists(File file) async {
     try {
       if (await file.exists()) {
-        await file.delete();
+        if (p.basename(file.path).contains('.user.')) {
+          await file.delete();
+        } else {
+          await _storage.removeDownload(file);
+        }
       }
     } catch (_) {}
   }
@@ -664,8 +670,10 @@ class LyricsService {
     if (synced != null && synced.trim().isNotEmpty) {
       final parsed = parseLrc(synced, source: 'LRCLIB');
       if (parsed != null) {
-        await File(p.join(cacheDir.path, '$trackId.lrc')).writeAsString(synced);
-        _storage.onDownloadCached?.call();
+        await _storage.saveDownloadedLyrics(
+          File(p.join(cacheDir.path, '$trackId.lrc')),
+          synced,
+        );
         return parsed;
       }
     }
@@ -674,8 +682,10 @@ class LyricsService {
     if (plain != null && plain.trim().isNotEmpty) {
       final parsed = parsePlainText(plain, source: 'LRCLIB');
       if (parsed != null) {
-        await File(p.join(cacheDir.path, '$trackId.txt')).writeAsString(plain);
-        _storage.onDownloadCached?.call();
+        await _storage.saveDownloadedLyrics(
+          File(p.join(cacheDir.path, '$trackId.txt')),
+          plain,
+        );
         return parsed;
       }
     }

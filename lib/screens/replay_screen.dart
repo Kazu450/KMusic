@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+
+import '../widgets/confirm_removal.dart';
+
 import 'package:provider/provider.dart';
 
 import '../models/listening_history.dart';
@@ -24,12 +27,23 @@ class _ReplayScreenState extends State<ReplayScreen> {
   DateTime _selectedDate = DateTime.now();
 
   Future<void> _handleImport(MusicController controller) async {
+    if (controller.options.flag('extras') &&
+        !await confirmRemoval(
+          context,
+          'Restore backup?',
+          'Merge your history, favorites and playlists. Saved preferences and matching track edits can replace current values.',
+          'Restore',
+        ))
+      return;
     final added = await controller.importHistoryBackup();
     if (!mounted) return;
     if (added < 0) {
       showCleanToast(context, 'Invalid Rewind backup file');
     } else if (added == 0) {
-      showCleanToast(context, 'Backup already up to date');
+      showCleanToast(
+        context,
+        'No new plays. Any included settings and edits have been merged.',
+      );
     } else {
       showCleanToast(context, 'Restored $added listening events');
     }
@@ -107,109 +121,107 @@ class _ReplayScreenState extends State<ReplayScreen> {
     final p = context.palette;
 
     return Consumer<MusicController>(
-      builder: (context, controller, _) {
-        final stats = controller.replayStatsFor(_period, date: _selectedDate);
+      builder: (context, controller, _) => ListenableBuilder(
+        listenable: controller.rewindProgress,
+        builder: (context, _) => _buildRewind(controller, p),
+      ),
+    );
+  }
 
-        return Scaffold(
-          backgroundColor: p.canvas,
-          appBar: AppBar(
-            backgroundColor: p.canvas,
-            title: const Text('Rewind'),
-            actions: [
-              IconButton(
-                onPressed: () => _showBackupSheet(controller),
-                icon: Icon(Icons.backup_outlined, color: p.iconActive),
-                tooltip: 'Backup & restore',
-              ),
-            ],
+  Widget _buildRewind(MusicController controller, KazuPalette p) {
+    final stats = controller.replayStatsFor(_period, date: _selectedDate);
+
+    return Scaffold(
+      backgroundColor: p.canvas,
+      appBar: AppBar(
+        backgroundColor: p.canvas,
+        title: const Text('Rewind'),
+        actions: [
+          IconButton(
+            onPressed: () => _showBackupSheet(controller),
+            icon: Icon(Icons.backup_outlined, color: p.iconActive),
+            tooltip: 'Backup & restore',
           ),
-          body: Column(
-            children: [
-              SizedBox(
-                height: 38,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  itemCount: ReplayPeriod.values.length,
-                  separatorBuilder: (_, _) => const SizedBox(width: 8),
-                  itemBuilder: (_, idx) {
-                    final period = ReplayPeriod.values[idx];
-                    final active = _period == period;
-                    return InkWell(
-                      onTap: () => setState(() => _period = period),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          border: Border(
-                            bottom: BorderSide(
-                              color: active
-                                  ? p.brandAccent
-                                  : Colors.transparent,
-                              width: 2,
-                            ),
-                          ),
-                        ),
-                        child: Text(
-                          period.label,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: active ? p.textPrimary : p.textMuted,
-                          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          SizedBox(
+            height: 38,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: ReplayPeriod.values.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (_, idx) {
+                final period = ReplayPeriod.values[idx];
+                final active = _period == period;
+                return InkWell(
+                  onTap: () => setState(() => _period = period),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      border: Border(
+                        bottom: BorderSide(
+                          color: active ? p.brandAccent : Colors.transparent,
+                          width: 2,
                         ),
                       ),
-                    );
-                  },
-                ),
-              ),
-              if (_period != ReplayPeriod.allTime)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-                  child: Align(
-                    alignment: AlignmentDirectional.centerStart,
-                    child: Wrap(
-                      spacing: 8,
-                      children: [
-                        if (_period == ReplayPeriod.thisMonth)
-                          OutlinedButton.icon(
-                            onPressed: _chooseMonth,
-                            icon: const Icon(
-                              Icons.expand_more_rounded,
-                              size: 17,
-                            ),
-                            label: Text(
-                              ReplayStats.monthName(_selectedDate.month),
-                            ),
-                          ),
-                        OutlinedButton.icon(
-                          onPressed: () => _chooseYear(controller),
-                          icon: const Icon(Icons.expand_more_rounded, size: 17),
-                          label: Text('${_selectedDate.year}'),
-                        ),
-                      ],
+                    ),
+                    child: Text(
+                      period.label,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: active ? p.textPrimary : p.textMuted,
+                      ),
                     ),
                   ),
-                ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: stats.isEmpty
-                    ? EmptyStateView(
-                        title: _period == ReplayPeriod.allTime
-                            ? 'No listening history yet'
-                            : 'No plays for this period',
-                        description: _period == ReplayPeriod.allTime
-                            ? 'Listen to songs to build your Rewind, or import a saved backup.'
-                            : 'Choose a different month or year to see your listening stats.',
-                        primaryLabel: 'Import backup',
-                        onPrimaryPressed: () => _handleImport(controller),
-                      )
-                    : _buildDashboard(context, p, controller, stats),
-              ),
-            ],
+                );
+              },
+            ),
           ),
-        );
-      },
+          if (_period != ReplayPeriod.allTime)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Wrap(
+                  spacing: 8,
+                  children: [
+                    if (_period == ReplayPeriod.thisMonth)
+                      OutlinedButton.icon(
+                        onPressed: _chooseMonth,
+                        icon: const Icon(Icons.expand_more_rounded, size: 17),
+                        label: Text(ReplayStats.monthName(_selectedDate.month)),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: () => _chooseYear(controller),
+                      icon: const Icon(Icons.expand_more_rounded, size: 17),
+                      label: Text('${_selectedDate.year}'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: stats.isEmpty
+                ? EmptyStateView(
+                    title: _period == ReplayPeriod.allTime
+                        ? 'No listening history yet'
+                        : 'No plays for this period',
+                    description: _period == ReplayPeriod.allTime
+                        ? 'Listen to songs to build your Rewind, or import a saved backup.'
+                        : 'Choose a different month or year to see your listening stats.',
+                    primaryLabel: 'Import backup',
+                    onPrimaryPressed: () => _handleImport(controller),
+                  )
+                : _buildDashboard(context, p, controller, stats),
+          ),
+        ],
+      ),
     );
   }
 

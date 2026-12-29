@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -44,8 +47,11 @@ class SwipeToQueueTile extends StatefulWidget {
   final Color? backgroundColor;
   final BorderRadius borderRadius;
 
-  static const double triggerDistance = 72.0;
-  static const double maxVisualOffset = 108.0;
+  static const double triggerDistance = 108.0;
+  static const double maxVisualOffset = 132.0;
+  static const double horizontalSlop = 32.0;
+  static const double edgeExclusionWidth = 28.0;
+  static const double horizontalAngleRatio = 2.2;
 
   @override
   State<SwipeToQueueTile> createState() => _SwipeToQueueTileState();
@@ -97,11 +103,16 @@ class _SwipeToQueueTileState extends State<SwipeToQueueTile>
   double _applyRubberBand(double raw) {
     final sign = raw < 0 ? -1.0 : 1.0;
     final absRaw = raw.abs();
-    if (absRaw <= SwipeToQueueTile.triggerDistance) {
-      return raw;
+    // Subtract initial activation slop so the row starts sliding smoothly from
+    // 0px without jumping once the horizontal drag gesture is accepted.
+    final effective = math.max(0.0, absRaw - SwipeToQueueTile.horizontalSlop);
+    const resistance = 0.85;
+    final weighted = effective * resistance;
+    if (weighted <= SwipeToQueueTile.triggerDistance) {
+      return sign * weighted;
     }
-    final excess = absRaw - SwipeToQueueTile.triggerDistance;
-    final damped = SwipeToQueueTile.triggerDistance + (excess * 0.28);
+    final excess = weighted - SwipeToQueueTile.triggerDistance;
+    final damped = SwipeToQueueTile.triggerDistance + (excess * 0.22);
     return sign * damped.clamp(0.0, SwipeToQueueTile.maxVisualOffset);
   }
 
@@ -109,14 +120,14 @@ class _SwipeToQueueTileState extends State<SwipeToQueueTile>
     if (!widget.enabled) return;
     _snapController.stop();
     _dragging = true;
-    _rawDrag = _dragOffset;
+    _rawDrag = 0.0;
   }
 
   void _handleDragUpdate(DragUpdateDetails details) {
     if (!widget.enabled || !_dragging) return;
     final nextRaw = _rawDrag + details.delta.dx;
     final nextOffset = _applyRubberBand(nextRaw);
-    final nextArmed = nextRaw.abs() >= SwipeToQueueTile.triggerDistance;
+    final nextArmed = nextOffset.abs() >= SwipeToQueueTile.triggerDistance;
     if (nextArmed && !_armed) {
       HapticFeedback.mediumImpact();
     } else if (!nextArmed && _armed) {
@@ -162,13 +173,26 @@ class _SwipeToQueueTileState extends State<SwipeToQueueTile>
     );
 
     final fgBackground = widget.backgroundColor ?? p.canvas;
+    final screenWidth = MediaQuery.sizeOf(context).width;
 
-    return GestureDetector(
+    return RawGestureDetector(
       behavior: HitTestBehavior.translucent,
-      onHorizontalDragStart: _handleDragStart,
-      onHorizontalDragUpdate: _handleDragUpdate,
-      onHorizontalDragEnd: (_) => _finishDrag(allowTrigger: true),
-      onHorizontalDragCancel: () => _finishDrag(allowTrigger: false),
+      gestures: <Type, GestureRecognizerFactory>{
+        _DeliberateHorizontalDragRecognizer:
+            GestureRecognizerFactoryWithHandlers<
+                _DeliberateHorizontalDragRecognizer>(
+              () => _DeliberateHorizontalDragRecognizer(
+                screenWidth: screenWidth,
+              ),
+              (_DeliberateHorizontalDragRecognizer instance) {
+                instance.screenWidth = screenWidth;
+                instance.onStart = _handleDragStart;
+                instance.onUpdate = _handleDragUpdate;
+                instance.onEnd = (_) => _finishDrag(allowTrigger: true);
+                instance.onCancel = () => _finishDrag(allowTrigger: false);
+              },
+            ),
+      },
       child: active
           ? ClipRRect(
               borderRadius: widget.borderRadius,
@@ -235,8 +259,8 @@ class _SwipeQueueBackdrop extends StatelessWidget {
         ? p.brandAccent
         : p.border.withValues(alpha: 0.4 * progress);
 
-    final showLabel = revealedWidth >= 50.0;
-    final labelOpacity = ((revealedWidth - 50.0) / 22.0).clamp(0.0, 1.0);
+    final showLabel = revealedWidth >= 64.0;
+    final labelOpacity = ((revealedWidth - 64.0) / 24.0).clamp(0.0, 1.0);
 
     return AnimatedContainer(
       duration: const Duration(milliseconds: 150),
@@ -285,5 +309,97 @@ class _SwipeQueueBackdrop extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Horizontal drag recognizer that yields immediately to diagonal or vertical
+/// list scrolling, ignores system edge-back zones, and requires a deliberate
+/// horizontal travel distance before claiming the gesture arena.
+class _DeliberateHorizontalDragRecognizer
+    extends HorizontalDragGestureRecognizer {
+  _DeliberateHorizontalDragRecognizer({required this.screenWidth});
+
+  double screenWidth;
+  final Map<int, Offset> _pointerStarts = <int, Offset>{};
+  final Map<int, Offset> _pointerLatest = <int, Offset>{};
+  bool _accepted = false;
+
+  @override
+  bool isPointerAllowed(PointerEvent event) {
+    if (!super.isPointerAllowed(event)) return false;
+    if (screenWidth > SwipeToQueueTile.edgeExclusionWidth * 4) {
+      final x = event.position.dx;
+      if (x < SwipeToQueueTile.edgeExclusionWidth ||
+          x > screenWidth - SwipeToQueueTile.edgeExclusionWidth) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    _pointerStarts[event.pointer] = event.position;
+    _pointerLatest[event.pointer] = event.position;
+    super.addAllowedPointer(event);
+  }
+
+  @override
+  void acceptGesture(int pointer) {
+    _accepted = true;
+    super.acceptGesture(pointer);
+  }
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if (event is PointerMoveEvent) {
+      _pointerLatest[event.pointer] = event.position;
+      if (!_accepted) {
+        final start = _pointerStarts[event.pointer];
+        if (start != null) {
+          final dx = (event.position.dx - start.dx).abs();
+          final dy = (event.position.dy - start.dy).abs();
+          if (dy > 14.0 &&
+              dx < dy * SwipeToQueueTile.horizontalAngleRatio) {
+            resolve(GestureDisposition.rejected);
+            return;
+          }
+        }
+      }
+    } else if (event is PointerUpEvent || event is PointerCancelEvent) {
+      _pointerStarts.remove(event.pointer);
+      _pointerLatest.remove(event.pointer);
+    }
+    super.handleEvent(event);
+  }
+
+  @override
+  bool hasSufficientGlobalDistanceToAccept(
+    PointerDeviceKind pointerDeviceKind,
+    double? deviceTouchSlop,
+  ) {
+    final minSlop = math.max(
+      SwipeToQueueTile.horizontalSlop,
+      computeHitSlop(pointerDeviceKind, gestureSettings),
+    );
+    if (globalDistanceMoved.abs() <= minSlop) return false;
+    for (final entry in _pointerStarts.entries) {
+      final latest = _pointerLatest[entry.key];
+      if (latest == null) continue;
+      final dx = (latest.dx - entry.value.dx).abs();
+      final dy = (latest.dy - entry.value.dy).abs();
+      if (dy > 8.0 && dx < dy * SwipeToQueueTile.horizontalAngleRatio) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  void didStopTrackingLastPointer(int pointer) {
+    _accepted = false;
+    _pointerStarts.clear();
+    _pointerLatest.clear();
+    super.didStopTrackingLastPointer(pointer);
   }
 }

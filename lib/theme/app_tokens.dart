@@ -15,10 +15,7 @@ enum PlayerBackgroundStyle {
 
 enum NowPlayingLayout {
   classic('Standard', 'Framed artwork with a header above the cover'),
-  immersive(
-    'Immersive',
-    'Artwork takes center stage with controls below',
-  );
+  immersive('Immersive', 'Artwork takes center stage with controls below');
 
   const NowPlayingLayout(this.label, this.subtitle);
   final String label;

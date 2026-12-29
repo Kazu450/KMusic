@@ -1,3 +1,5 @@
+import '../widgets/confirm_removal.dart';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -11,18 +13,287 @@ import '../widgets/clean_bottom_sheet.dart';
 import '../widgets/clean_toast.dart';
 import '../widgets/equalizer_sheet.dart';
 import '../widgets/loading_status.dart';
+import '../widgets/mini_player.dart';
 import '../widgets/sleep_timer_sheet.dart';
 import 'listening_history_screen.dart';
 import 'replay_screen.dart';
 
+String _cacheUsageLabel(int? bytes, int limit) {
+  if (limit < 0) return 'Disabled';
+  final label = StorageService.cacheLimits[limit];
+  if (bytes == null) return '$label · Calculating size…';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var amount = bytes.toDouble();
+  var unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) {
+    amount /= 1024;
+    unit++;
+  }
+  final size =
+      '${amount.toStringAsFixed(unit == 0
+          ? 0
+          : unit >= 3
+          ? 2
+          : 1)} ${units[unit]}';
+  return limit > 0 ? '$size used of $label' : '$label · $size used';
+}
+
+enum _Category {
+  playback(
+    'Playback',
+    'Equalizer, crossfade, headphones and sleep timer',
+    Icons.tune_rounded,
+  ),
+  appearance(
+    'Appearance',
+    'Now Playing, artwork and mini player',
+    Icons.palette_outlined,
+  ),
+  lyrics('Lyrics', 'Font size, alignment and timing', Icons.lyrics_outlined),
+  library(
+    'Music library',
+    'Folders, scanning, filters and playlists',
+    Icons.library_music_outlined,
+  ),
+  storage(
+    'Downloads & storage',
+    'Wi-Fi preferences and cache',
+    Icons.cloud_download_outlined,
+  ),
+  rewind(
+    'Rewind & backup',
+    'Listening history, privacy and backups',
+    Icons.history_rounded,
+  );
+
+  const _Category(this.title, this.subtitle, this.icon);
+  final String title, subtitle;
+  final IconData icon;
+}
+
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(0, 14, 0, 36),
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text(
+            'Settings',
+            style: TextStyle(
+              fontSize: 24,
+              fontWeight: FontWeight.w700,
+              color: p.textPrimary,
+              letterSpacing: -0.4,
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        for (final category in _Category.values) ...[
+          ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 18,
+              vertical: 6,
+            ),
+            leading: Icon(category.icon, color: p.iconActive, size: 24),
+            title: Text(
+              category.title,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                color: p.textPrimary,
+              ),
+            ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                category.subtitle,
+                style: TextStyle(fontSize: 13, color: p.textMuted),
+              ),
+            ),
+            trailing: Icon(
+              Icons.chevron_right_rounded,
+              color: p.iconIdle,
+              size: 22,
+            ),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => _CategoryPage(category)),
+            ),
+          ),
+          Divider(
+            height: 1,
+            indent: 72,
+            endIndent: 16,
+            color: p.border.withValues(alpha: 0.45),
+          ),
+        ],
+        const SizedBox(height: 24),
+        const _SectionHeader(label: 'About'),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              AppWordmark(
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: p.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Version 1.3.0 · Local lossless and compressed audio player',
+                style: TextStyle(fontSize: 12, color: p.textMuted),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
 
+class _CategoryPage extends StatelessWidget {
+  const _CategoryPage(this.category);
+  final _Category category;
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
     return Consumer<MusicController>(
       builder: (context, controller, _) {
+        final o = controller.options;
+        Widget toggle(String key, String title, String subtitle) =>
+            _SettingsSwitchRow(
+              title: title,
+              subtitle: subtitle,
+              value: o.flag(key),
+              onChanged: (value) => controller.setOption(key, value),
+            );
+        Widget choose(String key, String title, Map<int, String> values) =>
+            _SettingsActionRow(
+              title: title,
+              subtitle: values[o.number(key)] ?? o.number(key).toString(),
+              onTap: () async {
+                final result = await showCleanOptionSheet<int>(
+                  context: context,
+                  title: title,
+                  selectedValue: o.number(key),
+                  options: [
+                    for (final e in values.entries)
+                      CleanSheetOption(value: e.key, label: e.value),
+                  ],
+                );
+                if (result != null) await controller.setOption(key, result);
+              },
+            );
+        Widget slider(
+          String key,
+          String title,
+          int min,
+          int max,
+          String Function(int) label,
+        ) => _SettingsActionRow(
+          title: title,
+          subtitle: label(o.number(key)),
+          onTap: () async {
+            int value = o.number(key);
+            final result = await showModalBottomSheet<int>(
+              context: context,
+              backgroundColor: p.surface,
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+              ),
+              builder: (ctx) => StatefulBuilder(
+                builder: (ctx, update) => SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 36,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: p.border,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              title,
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                            Text(
+                              label(value),
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: p.textBody,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Slider(
+                          min: min.toDouble(),
+                          max: max.toDouble(),
+                          divisions: max - min,
+                          value: value.toDouble(),
+                          onChanged: (v) => update(() => value = v.round()),
+                        ),
+                        if (key == 'font')
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Center(
+                              child: Text(
+                                'Lyrics preview',
+                                style: TextStyle(
+                                  fontSize: value.toDouble(),
+                                  fontWeight: FontWeight.w700,
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        const SizedBox(height: 16),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx),
+                              child: const Text('Cancel'),
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton(
+                              onPressed: () => Navigator.pop(ctx, value),
+                              child: const Text('Apply'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+            if (result != null) await controller.setOption(key, result);
+          },
+        );
         final sleepLabel = switch (controller.sleepMode) {
           SleepTimerMode.off => 'Off',
           SleepTimerMode.endOfTrack => 'End of track',
@@ -35,453 +306,544 @@ class SettingsScreen extends StatelessWidget {
           }(),
         };
 
-        return ListView(
-          padding: const EdgeInsets.fromLTRB(0, 14, 0, 36),
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text(
-                'Settings',
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.w700,
-                  color: p.textPrimary,
-                  letterSpacing: -0.4,
-                ),
-              ),
+        Widget section(String heading, List<Widget> rows) => Padding(
+          padding: const EdgeInsets.only(bottom: 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _SectionHeader(label: heading),
+              const SizedBox(height: 4),
+              _SettingsGroup(children: rows),
+            ],
+          ),
+        );
+        return Scaffold(
+          backgroundColor: p.canvas,
+          appBar: AppBar(
+            backgroundColor: p.canvas,
+            foregroundColor: p.textPrimary,
+            scrolledUnderElevation: 0,
+            centerTitle: false,
+            title: Text(
+              category.title,
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
             ),
-            const SizedBox(height: 20),
-            _SectionHeader(label: 'Appearance'),
-            const SizedBox(height: 4),
-            _SettingsGroup(
-              children: [
-                _SettingsActionRow(
-                  title: 'Now Playing style',
-                  subtitle: controller.nowPlayingLayout.label,
-                  onTap: () async {
-                    final picked = await showCleanOptionSheet<NowPlayingLayout>(
-                      context: context,
-                      title: 'Now Playing Style',
-                      selectedValue: controller.nowPlayingLayout,
-                      options: NowPlayingLayout.values
-                          .map(
-                            (s) => CleanSheetOption<NowPlayingLayout>(
-                              value: s,
-                              label: s.label,
-                              subtitle: s.subtitle,
-                            ),
-                          )
-                          .toList(),
-                    );
-                    if (picked != null) {
-                      await controller.setNowPlayingLayout(picked);
-                    }
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsSwitchRow(
-                  title: 'Color mini player',
-                  subtitle: 'Use the current album page’s cover color',
-                  value: controller.colorMiniPlayer,
-                  onChanged: controller.setColorMiniPlayer,
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsSwitchRow(
-                  title: 'Animated Artwork Canvas',
-                  subtitle:
-                      'Ambient color backdrop and uploaded video or GIF loops',
-                  value: controller.animatedCanvasEnabled,
-                  onChanged: controller.setAnimatedCanvasEnabled,
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Animated artwork quality',
-                  subtitle: '${controller.animatedArtworkQuality}p',
-                  onTap: () async {
-                    final picked = await showCleanOptionSheet<int>(
-                      context: context,
-                      title: 'Animated Artwork Quality',
-                      selectedValue: controller.animatedArtworkQuality,
-                      options: [
-                        for (final quality
-                            in StorageService.animatedArtworkQualities)
-                          CleanSheetOption<int>(
-                            value: quality,
-                            label: '${quality}p',
-                            subtitle: 'Prefer up to $quality × $quality',
-                          ),
-                      ],
-                    );
-                    if (picked != null) {
-                      await controller.setAnimatedArtworkQuality(picked);
-                    }
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsSwitchRow(
-                  title: 'Show audio specs in player',
-                  subtitle:
-                      'Display format, sample rate, and kbps on Now Playing',
-                  value: controller.showPlayerAudioSpecs,
-                  onChanged: controller.setShowPlayerAudioSpecs,
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsSwitchRow(
-                  title: 'Auto-fetch Synced Lyrics',
-                  subtitle:
-                      'Automatically fetch word-synced and line-synced lyrics',
-                  value: controller.autoFetchLyrics,
-                  onChanged: controller.setAutoFetchLyrics,
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Lyrics timing offset',
-                  subtitle: controller.lyricsOffsetMs == 0
-                      ? 'No offset'
-                      : '${controller.lyricsOffsetMs > 0 ? '+' : ''}${controller.lyricsOffsetMs} ms',
-                  onTap: () async {
-                    final picked = await showCleanOptionSheet<int>(
-                      context: context,
-                      title: 'Lyrics Timing Offset',
-                      selectedValue: controller.lyricsOffsetMs,
-                      options:
-                          const [-500, -300, -200, -100, 0, 100, 200, 300, 500]
-                              .map(
-                                (v) => CleanSheetOption<int>(
-                                  value: v,
-                                  label: v == 0
-                                      ? 'No offset'
-                                      : '${v > 0 ? '+' : ''}$v ms',
-                                  subtitle: v > 0
-                                      ? 'Lyrics appear earlier'
-                                      : (v < 0 ? 'Lyrics appear later' : null),
-                                ),
-                              )
-                              .toList(),
-                    );
-                    if (picked != null) {
-                      await controller.setLyricsOffsetMs(picked);
-                    }
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            _SectionHeader(label: 'Library'),
-            const SizedBox(height: 4),
-            _SettingsGroup(
-              children: [
-                _SettingsActionRow(
-                  title: 'Cache limit',
-                  subtitle:
-                      '${StorageService.cacheLimits[controller.cacheLimitMb]} · Downloaded animations, artist photos and lyrics',
-                  onTap: () async {
-                    final selected = await showCleanOptionSheet<int>(
-                      context: context,
-                      title: 'Cache limit',
-                      selectedValue: controller.cacheLimitMb,
-                      options: [
-                        for (final entry in StorageService.cacheLimits.entries)
-                          CleanSheetOption<int>(
-                            value: entry.key,
-                            label: entry.value,
-                            subtitle: entry.key == 1024 ? 'Default' : null,
-                          ),
-                      ],
-                    );
-                    if (selected != null &&
-                        selected != controller.cacheLimitMb) {
-                      await controller.setCacheLimit(selected);
-                    }
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Scan device music',
-                  subtitle: controller.watchedFolders.isEmpty
-                      ? 'Search default music folders'
-                      : 'Scan only the folders you added',
-                  busySubtitle: 'Scanning audio files…',
-                  onAsyncTap: () async {
-                    final added = await controller.scanDeviceMusic();
-                    if (!context.mounted) return;
-                    showCleanToast(
-                      context,
-                      added < 0
-                          ? 'Permission or scan error'
-                          : 'Scan complete ($added new tracks)',
-                    );
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Import audio files',
-                  subtitle: 'Pick FLAC, MP3, WAV, M4A, OGG, AAC, or OPUS files',
-                  busySubtitle: 'Importing audio files…',
-                  onAsyncTap: () async {
-                    final added = await controller.importAudioFiles();
-                    if (!context.mounted) return;
-                    if (added > 0) {
-                      showCleanToast(context, 'Imported $added tracks');
-                    }
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Add folder to library',
-                  subtitle:
-                      '${controller.watchedFolders.length} custom folders tracked',
-                  busySubtitle: 'Adding folder…',
-                  onAsyncTap: () async {
-                    final added = await controller.addAndScanFolder();
-                    if (!context.mounted) return;
-                    if (added > 0) {
-                      showCleanToast(context, 'Added $added tracks');
-                    }
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Auto-scan profiles, motion art & genres',
-                  busy: controller.isScanningCatalog,
-                  subtitle: controller.isScanningCatalog
-                      ? 'Scanning library metadata...'
-                      : 'Detect artist photos, motion covers, genres & release types',
-                  onTap: () {
-                    controller.autoScanCatalog(forceRefresh: true);
-                    showCleanToast(
-                      context,
-                      'Scanning artist photos & motion covers...',
-                    );
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Hidden albums',
-                  subtitle: controller.hiddenAlbums.isEmpty
-                      ? 'None'
-                      : '${controller.hiddenAlbums.length} hidden · tap to restore',
-                  onTap: () => _showHiddenAlbumsSheet(context, controller),
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Clear library index',
-                  subtitle:
-                      'Removes tracks from app index without deleting files',
-                  onTap: () async {
-                    await controller.clearLibrary();
-                    if (context.mounted) {
-                      showCleanToast(context, 'Library index cleared');
-                    }
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            _SectionHeader(label: 'Audio'),
-            const SizedBox(height: 4),
-            _SettingsGroup(
-              children: [
-                _SettingsSwitchRow(
-                  title: 'Persistent queue',
-                  subtitle: 'Remember your playback queue and position across restarts',
-                  value: controller.persistentQueue,
-                  onChanged: controller.setPersistentQueue,
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Equalizer',
-                  subtitle: controller.eqEnabled
-                      ? 'Enabled · ${controller.eqPresetName}'
-                      : 'Disabled',
-                  onTap: () => showEqualizerSheet(context),
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Sleep Timer',
-                  subtitle: sleepLabel,
-                  onTap: () => showSleepTimerSheet(context),
-                ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            _SectionHeader(label: 'Rewind & Backup'),
-            const SizedBox(height: 4),
-            _SettingsGroup(
-              children: [
-                _SettingsActionRow(
-                  title: 'Listening History',
-                  subtitle: 'Browse and replay past listens',
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => const ListeningHistoryScreen(),
+          ),
+          bottomNavigationBar: const DockedMiniPlayer(),
+          body: SafeArea(
+            top: false,
+            child: ListView(
+              padding: const EdgeInsets.only(top: 16, bottom: 12),
+              children: switch (category) {
+                _Category.playback => [
+                  section('Sound', [
+                    _SettingsActionRow(
+                      title: 'Equalizer',
+                      subtitle: controller.eqEnabled
+                          ? 'Enabled · ${controller.eqPresetName}'
+                          : 'Disabled',
+                      onTap: () => showEqualizerSheet(context),
                     ),
-                  ),
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Rewind',
-                  subtitle: 'View your listening stats & story',
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => const ReplayScreen(),
+                    slider(
+                      'fade',
+                      'Crossfade',
+                      0,
+                      12,
+                      (v) => v == 0 ? 'Off' : '$v s between songs',
                     ),
-                  ),
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Export Rewind backup',
-                  subtitle:
-                      'Save listening history, playlists & favorites (.json)',
-                  busySubtitle: 'Exporting backup…',
-                  onAsyncTap: () async {
-                    final saved = await controller.exportHistoryBackup();
-                    if (context.mounted && saved != null) {
-                      showCleanToast(context, 'Backup saved');
-                    }
-                  },
-                ),
-                Divider(
-                  height: 1,
-                  indent: 16,
-                  endIndent: 16,
-                  color: p.border.withValues(alpha: 0.45),
-                ),
-                _SettingsActionRow(
-                  title: 'Import Rewind backup',
-                  subtitle: 'Restore & merge stats from a saved .json file',
-                  busySubtitle: 'Importing backup…',
-                  onAsyncTap: () async {
-                    final added = await controller.importHistoryBackup();
-                    if (!context.mounted) return;
-                    if (added < 0) {
-                      showCleanToast(context, 'Invalid backup file');
-                    } else if (added == 0) {
-                      showCleanToast(context, 'Backup already up to date');
-                    } else {
-                      showCleanToast(
-                        context,
-                        'Restored $added listening events',
-                      );
-                    }
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            _SectionHeader(label: 'About'),
-            const SizedBox(height: 4),
-            _SettingsGroup(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 14,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        appName,
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: p.textPrimary,
+                    toggle(
+                      'mono',
+                      'Mono audio',
+                      'Mix stereo channels into both ears',
+                    ),
+                  ]),
+                  section('Headphones & Bluetooth', [
+                    toggle(
+                      'disconnect',
+                      'Pause on disconnect',
+                      'Wired headphones and Bluetooth',
+                    ),
+                    if (o.flag('disconnect'))
+                      toggle(
+                        'resume',
+                        'Resume on reconnect',
+                        'Only after headphones disconnected during playback',
+                      ),
+                  ]),
+                  section('Queue & timer', [
+                    _SettingsSwitchRow(
+                      title: 'Persistent queue',
+                      subtitle: 'Remember your playback queue and position across restarts',
+                      value: controller.persistentQueue,
+                      onChanged: controller.setPersistentQueue,
+                    ),
+                    _SettingsActionRow(
+                      title: 'Sleep Timer',
+                      subtitle: sleepLabel,
+                      onTap: () => showSleepTimerSheet(context),
+                    ),
+                  ]),
+                ],
+                _Category.appearance => [
+                  section('Now Playing', [
+                    _SettingsActionRow(
+                      title: 'Now Playing style',
+                      subtitle: controller.nowPlayingLayout.label,
+                      onTap: () async {
+                        final picked =
+                            await showCleanOptionSheet<NowPlayingLayout>(
+                              context: context,
+                              title: 'Now Playing Style',
+                              selectedValue: controller.nowPlayingLayout,
+                              options: NowPlayingLayout.values
+                                  .map(
+                                    (s) => CleanSheetOption<NowPlayingLayout>(
+                                      value: s,
+                                      label: s.label,
+                                      subtitle: s.subtitle,
+                                    ),
+                                  )
+                                  .toList(),
+                            );
+                        if (picked != null) {
+                          await controller.setNowPlayingLayout(picked);
+                        }
+                      },
+                    ),
+                    _SettingsSwitchRow(
+                      title: 'Animated Artwork Canvas',
+                      subtitle: 'Ambient color backdrop and uploaded video or GIF loops',
+                      value: controller.animatedCanvasEnabled,
+                      onChanged: controller.setAnimatedCanvasEnabled,
+                    ),
+                    _SettingsSwitchRow(
+                      title: 'Show audio specs in player',
+                      subtitle: 'Display format, sample rate, and kbps on Now Playing',
+                      value: controller.showPlayerAudioSpecs,
+                      onChanged: controller.setShowPlayerAudioSpecs,
+                    ),
+                  ]),
+                  section('Mini player', [
+                    _SettingsSwitchRow(
+                      title: 'Color mini player',
+                      subtitle: 'Use the current album page’s cover color',
+                      value: controller.colorMiniPlayer,
+                      onChanged: controller.setColorMiniPlayer,
+                    ),
+                  ]),
+                ],
+                _Category.lyrics => [
+                  section('Display', [
+                    slider('font', 'Lyrics font size', 16, 36, (v) => '$v sp'),
+                    choose('align', 'Lyrics alignment', {
+                      0: 'Original',
+                      1: 'Left',
+                      2: 'Center',
+                    }),
+                  ]),
+                  section('Sync & controls', [
+                    _SettingsSwitchRow(
+                      title: 'Auto-fetch Synced Lyrics',
+                      subtitle: 'Automatically fetch word-synced and line-synced lyrics',
+                      value: controller.autoFetchLyrics,
+                      onChanged: controller.setAutoFetchLyrics,
+                    ),
+                    _SettingsActionRow(
+                      title: 'Lyrics timing offset',
+                      subtitle: controller.lyricsOffsetMs == 0
+                          ? 'No offset'
+                          : '${controller.lyricsOffsetMs > 0 ? '+' : ''}${controller.lyricsOffsetMs} ms',
+                      onTap: () async {
+                        final picked = await showCleanOptionSheet<int>(
+                          context: context,
+                          title: 'Lyrics Timing Offset',
+                          selectedValue: controller.lyricsOffsetMs,
+                          options:
+                              const [
+                                    -500,
+                                    -300,
+                                    -200,
+                                    -100,
+                                    0,
+                                    100,
+                                    200,
+                                    300,
+                                    500,
+                                  ]
+                                  .map(
+                                    (v) => CleanSheetOption<int>(
+                                      value: v,
+                                      label: v == 0
+                                          ? 'No offset'
+                                          : '${v > 0 ? '+' : ''}$v ms',
+                                      subtitle: v > 0
+                                          ? 'Lyrics appear earlier'
+                                          : (v < 0
+                                                ? 'Lyrics appear later'
+                                                : null),
+                                    ),
+                                  )
+                                  .toList(),
+                        );
+                        if (picked != null) {
+                          await controller.setLyricsOffsetMs(picked);
+                        }
+                      },
+                    ),
+                    toggle(
+                      'tap',
+                      'Tap lyrics to seek',
+                      'Jump to a synced line',
+                    ),
+                  ]),
+                ],
+                _Category.library => [
+                  section('Add music', [
+                    _SettingsActionRow(
+                      title: 'Scan device music',
+                      subtitle: controller.watchedFolders.isEmpty
+                          ? 'Search default music folders'
+                          : 'Scan only the folders you added',
+                      busySubtitle: 'Scanning audio files…',
+                      onAsyncTap: () async {
+                        final added = await controller.scanDeviceMusic();
+                        if (!context.mounted) return;
+                        showCleanToast(
+                          context,
+                          added < 0
+                              ? 'Permission or scan error'
+                              : 'Scan complete ($added new tracks)',
+                        );
+                      },
+                    ),
+                    _SettingsActionRow(
+                      title: 'Import audio files',
+                      subtitle:
+                          'Pick FLAC, MP3, WAV, M4A, OGG, AAC, or OPUS files',
+                      busySubtitle: 'Importing audio files…',
+                      onAsyncTap: () async {
+                        final added = await controller.importAudioFiles();
+                        if (!context.mounted) return;
+                        if (added > 0) {
+                          showCleanToast(context, 'Imported $added tracks');
+                        }
+                      },
+                    ),
+                    _SettingsActionRow(
+                      title: 'Add folder to library',
+                      subtitle:
+                          '${controller.watchedFolders.length} custom folders tracked',
+                      busySubtitle: 'Adding folder…',
+                      onAsyncTap: () async {
+                        final added = await controller.addAndScanFolder();
+                        if (!context.mounted) return;
+                        if (added > 0) {
+                          showCleanToast(context, 'Added $added tracks');
+                        }
+                      },
+                    ),
+                  ]),
+                  section('Scanning & filters', [
+                    toggle(
+                      'startup',
+                      'Scan on startup',
+                      'Look for new music in your selected folders',
+                    ),
+                    choose('minimum', 'Minimum track duration', {
+                      0: 'All tracks',
+                      10: '10 seconds',
+                      15: '15 seconds',
+                      30: '30 seconds',
+                      45: '45 seconds',
+                      60: '1 minute',
+                      90: '90 seconds',
+                      120: '2 minutes',
+                    }),
+                    _SettingsActionRow(
+                      title: 'Exclude a folder',
+                      subtitle: 'Hide music in this folder and its subfolders',
+                      onAsyncTap: controller.excludeFolder,
+                    ),
+                    for (final folder in o.excluded)
+                      _SettingsActionRow(
+                        title: folder,
+                        subtitle: 'Excluded · tap to include again',
+                        onTap: () => controller.setOption(
+                          'excluded',
+                          o.excluded.where((e) => e != folder).toList(),
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        'Version 1.3.0 · Local lossless and compressed audio player',
-                        style: TextStyle(fontSize: 12, color: p.textMuted),
+                    _SettingsActionRow(
+                      title: 'Scan library metadata',
+                      busy: controller.isScanningCatalog,
+                      subtitle: controller.isScanningCatalog
+                          ? 'Scanning library metadata...'
+                          : controller.cacheLimitMb < 0 || controller.cacheFull
+                          ? 'Scan release types, artist credits and genres without downloading artwork'
+                          : 'Scan release types, artist credits, genres, artist photos and motion covers',
+                      onTap: () {
+                        controller.autoScanCatalog();
+                        showCleanToast(context, 'Scanning library metadata...');
+                      },
+                    ),
+                    _SettingsActionRow(
+                      title: 'Hidden albums',
+                      subtitle: controller.hiddenAlbums.isEmpty
+                          ? 'None'
+                          : '${controller.hiddenAlbums.length} hidden · tap to restore',
+                      onTap: () => _showHiddenAlbumsSheet(context, controller),
+                    ),
+                  ]),
+                  section('Playlists', [
+                    _SettingsActionRow(
+                      title: 'Import playlist',
+                      subtitle: 'Match M3U or M3U8 entries to library tracks',
+                      onAsyncTap: () async {
+                        try {
+                          final msg = await controller.importPlaylistFile();
+                          if (context.mounted && msg != null)
+                            showCleanToast(context, msg);
+                        } catch (_) {
+                          if (context.mounted)
+                            showCleanToast(context, 'Could not read playlist');
+                        }
+                      },
+                    ),
+                    _SettingsActionRow(
+                      title: 'Export playlist',
+                      subtitle: 'Save an M3U or M3U8 file',
+                      onAsyncTap: () async {
+                        final lists = controller.playlists;
+                        if (lists.isEmpty) {
+                          showCleanToast(context, 'Create a playlist first');
+                          return;
+                        }
+                        final list = await showCleanOptionSheet<String>(
+                          context: context,
+                          title: 'Export playlist',
+                          options: [
+                            for (final pl in lists)
+                              CleanSheetOption(value: pl.id, label: pl.name),
+                          ],
+                        );
+                        if (list == null || !context.mounted) return;
+                        final ext = await showCleanOptionSheet<String>(
+                          context: context,
+                          title: 'File format',
+                          options: const [
+                            CleanSheetOption(value: 'm3u', label: 'M3U'),
+                            CleanSheetOption(value: 'm3u8', label: 'M3U8'),
+                          ],
+                        );
+                        if (ext == null) return;
+                        try {
+                          final msg = await controller.exportPlaylistFile(
+                            lists.firstWhere((e) => e.id == list),
+                            ext,
+                          );
+                          if (context.mounted && msg != null)
+                            showCleanToast(context, msg);
+                        } catch (_) {
+                          if (context.mounted)
+                            showCleanToast(
+                              context,
+                              'Could not export playlist',
+                            );
+                        }
+                      },
+                    ),
+                  ]),
+                  section('Library index', [
+                    _SettingsActionRow(
+                      title: 'Clear library index',
+                      subtitle: 'Removes tracks from app index without deleting files',
+                      onTap: () async {
+                        if (!await confirmRemoval(
+                              context,
+                              "Clear library index?",
+                              "Playback will stop and your tracks and selected folders will be removed from KMusic. Your audio files will stay on your device.",
+                              "Clear index",
+                            ) ||
+                            !context.mounted)
+                          return;
+                        await controller.clearLibrary();
+                        if (context.mounted) {
+                          showCleanToast(context, 'Library index cleared');
+                        }
+                      },
+                    ),
+                  ]),
+                ],
+                _Category.storage => [
+                  section('Downloads', [
+                    toggle(
+                      'wifi',
+                      'Wi-Fi only downloads',
+                      'Artwork, artist photos, metadata and online lyrics',
+                    ),
+                  ]),
+                  section('Cache', [
+                    ValueListenableBuilder<int?>(
+                      valueListenable: controller.cacheUsage,
+                      builder: (context, bytes, _) => _SettingsActionRow(
+                        title: 'Cache limit',
+                        busy: controller.cleaningCache,
+                        busySubtitle: 'Updating cache…',
+                        subtitle: _cacheUsageLabel(
+                          bytes,
+                          controller.cacheLimitMb,
+                        ),
+                        onTap: () async {
+                          final selected = await showCleanOptionSheet<int>(
+                            context: context,
+                            title: 'Cache limit',
+                            selectedValue: controller.cacheLimitMb,
+                            options: [
+                              for (final entry
+                                  in StorageService.cacheLimits.entries)
+                                CleanSheetOption<int>(
+                                  value: entry.key,
+                                  label: entry.value,
+                                  subtitle: entry.key == -1
+                                      ? 'Clear downloads and fetch artwork and lyrics only as you open or play music.'
+                                      : null,
+                                ),
+                            ],
+                          );
+                          if (!context.mounted) return;
+                          if (selected != null &&
+                              selected != controller.cacheLimitMb) {
+                            try {
+                              if ((selected == -1 ||
+                                          (selected > 0 &&
+                                              (bytes ?? 0) >
+                                                  selected * 1024 * 1024)) &&
+                                      !await confirmRemoval(
+                                        context,
+                                        "Clear cached downloads?",
+                                        "This limit will remove downloaded content. Your music files and edits will stay.",
+                                        "Continue",
+                                      ) ||
+                                  !context.mounted)
+                                return;
+                              await controller.setCacheLimit(selected);
+                              if (context.mounted && selected == -1)
+                                showCleanToast(
+                                  context,
+                                  'Cache cleared. Downloads are now on demand.',
+                                );
+                            } catch (_) {
+                              if (context.mounted)
+                                showCleanToast(
+                                  context,
+                                  'Could not finish updating the cache',
+                                );
+                            }
+                          }
+                        },
                       ),
-                    ],
-                  ),
-                ),
-              ],
+                    ),
+                    _SettingsActionRow(
+                      title: 'Clear cache',
+                      subtitle: 'Removes downloaded artwork, artist photos and lyrics. Keeps release types, album credits, genres and your edits.',
+                      busy: controller.cleaningCache,
+                      busySubtitle: 'Clearing cache…',
+                      onAsyncTap: () async {
+                        if (!await confirmRemoval(
+                              context,
+                              "Clear cache?",
+                              "Downloaded artwork, artist photos and lyrics will be removed. Your music files, edits and library details will stay.",
+                              "Clear cache",
+                            ) ||
+                            !context.mounted)
+                          return;
+                        await controller.clearCache();
+                        if (context.mounted)
+                          showCleanToast(context, 'Cache cleared');
+                      },
+                    ),
+                  ]),
+                ],
+                _Category.rewind => [
+                  section('Listening activity', [
+                    _SettingsActionRow(
+                      title: 'Listening History',
+                      subtitle: 'Browse and replay past listens',
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(
+                          builder: (_) => const ListeningHistoryScreen(),
+                        ),
+                      ),
+                    ),
+                    _SettingsActionRow(
+                      title: 'Rewind',
+                      subtitle: 'View your listening stats & story',
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(
+                          builder: (_) => const ReplayScreen(),
+                        ),
+                      ),
+                    ),
+                    toggle(
+                      'private',
+                      'Pause listening history',
+                      'Stop recording plays for History, Rewind and personalized mixes',
+                    ),
+                  ]),
+                  section('Backup & restore', [
+                    toggle(
+                      'extras',
+                      'Back up settings and edits',
+                      'Include preferences, hidden albums, custom lyrics and edited tags for matching tracks when exporting and restoring JSON. Excludes media files.',
+                    ),
+                    _SettingsActionRow(
+                      title: 'Export Rewind backup',
+                      subtitle: 'Save listening history, playlists & favorites (.json)',
+                      busySubtitle: 'Exporting backup…',
+                      onAsyncTap: () async {
+                        final saved = await controller.exportHistoryBackup();
+                        if (context.mounted && saved != null) {
+                          showCleanToast(context, 'Backup saved');
+                        }
+                      },
+                    ),
+                    _SettingsActionRow(
+                      title: 'Import Rewind backup',
+                      subtitle: 'Restore & merge stats from a saved .json file',
+                      busySubtitle: 'Importing backup…',
+                      onAsyncTap: () async {
+                        if (controller.options.flag('extras') &&
+                            !await confirmRemoval(
+                              context,
+                              'Restore backup?',
+                              'Merge your history, favorites and playlists. Saved preferences and matching track edits can replace current values.',
+                              'Restore',
+                            ))
+                          return;
+                        final added = await controller.importHistoryBackup();
+                        if (!context.mounted) return;
+                        if (added < 0) {
+                          showCleanToast(context, 'Invalid backup file');
+                        } else if (added == 0) {
+                          showCleanToast(
+                            context,
+                            'No new plays. Any included settings and edits have been merged.',
+                          );
+                        } else {
+                          showCleanToast(
+                            context,
+                            'Restored $added listening events',
+                          );
+                        }
+                      },
+                    ),
+                  ]),
+                ],
+              },
             ),
-          ],
+          ),
         );
       },
     );
@@ -653,16 +1015,21 @@ class _SettingsGroup extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
+    final items = children;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        ...children,
-        Divider(
-          height: 1,
-          indent: 16,
-          endIndent: 16,
-          color: p.border.withValues(alpha: 0.65),
-        ),
+        for (var i = 0; i < items.length; i++) ...[
+          items[i],
+          Divider(
+            height: 1,
+            indent: 16,
+            endIndent: 16,
+            color: p.border.withValues(
+              alpha: i == items.length - 1 ? 0.65 : 0.45,
+            ),
+          ),
+        ],
       ],
     );
   }

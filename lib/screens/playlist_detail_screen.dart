@@ -1,3 +1,5 @@
+import '../widgets/confirm_removal.dart';
+
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -6,6 +8,8 @@ import 'package:provider/provider.dart';
 
 import '../models/audio_track.dart';
 import '../models/playlist.dart';
+import '../models/personal_mix.dart';
+import '../widgets/mix_cover.dart';
 import '../services/artwork_palette_service.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
@@ -24,8 +28,10 @@ class PlaylistDetailScreen extends StatefulWidget {
     super.key,
     required this.playlistId,
     this.isFavorites = false,
+    this.mix,
   });
 
+  final PersonalMix? mix;
   final String playlistId;
   final bool isFavorites;
 
@@ -152,6 +158,14 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       case 'image':
         await _pickPlaylistImage(context, controller, playlist);
       case 'remove_image':
+        if (!await confirmRemoval(
+              context,
+              "Remove playlist image?",
+              "The playlist will use its automatic cover again.",
+              "Remove",
+            ) ||
+            !context.mounted)
+          return;
         await controller.updatePlaylistImage(playlist.id, null);
         if (context.mounted) {
           showCleanToast(context, 'Custom playlist image removed');
@@ -214,8 +228,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
     return Consumer<MusicController>(
       builder: (context, controller, _) {
+        final mix = widget.mix;
         Playlist? playlist;
-        if (!widget.isFavorites) {
+        if (mix == null && !widget.isFavorites) {
           for (final pl in controller.playlists) {
             if (pl.id == widget.playlistId) {
               playlist = pl;
@@ -226,8 +241,13 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
         final title = widget.isFavorites
             ? 'Liked Songs'
-            : (playlist?.name ?? 'Playlist');
-        final List<AudioTrack> tracks = widget.isFavorites
+            : (mix?.title ?? playlist?.name ?? 'Playlist');
+        final byId = mix == null
+            ? null
+            : {for (final t in controller.allTracks) t.id: t};
+        final List<AudioTrack> tracks = mix != null
+            ? mix.ids.map((id) => byId![id]).whereType<AudioTrack>().toList()
+            : widget.isFavorites
             ? controller.favoriteTracks
             : (playlist != null
                   ? controller.tracksForPlaylist(playlist)
@@ -237,7 +257,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             controller.isPlaying &&
             currentId != null &&
             tracks.any((t) => t.id == currentId);
-        final effectiveArt = widget.isFavorites
+        final effectiveArt = mix != null || widget.isFavorites
             ? null
             : _resolvePlaylistArt(playlist, tracks);
         if (!widget.isFavorites) {
@@ -245,6 +265,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         }
         final headerTint = widget.isFavorites
             ? LikedSongsArtwork.headerTint
+            : mix != null
+            ? MixCover.tint(mix)
             : _headerTint;
         final playlistContextKey = PlaybackSource.playlistKey(
           widget.isFavorites ? 'favorites' : widget.playlistId,
@@ -270,7 +292,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                 ? TrackMultiSelectActionBar(
                     selectedTracks: selectedTracks,
                     onDone: _clearSelection,
-                    playlistId: widget.isFavorites ? null : widget.playlistId,
+                    playlistId: mix != null || widget.isFavorites
+                        ? null
+                        : widget.playlistId,
                     isFavoritesPlaylist: widget.isFavorites,
                   )
                 : const DockedMiniPlayer(),
@@ -339,6 +363,12 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                                       ? maxByWidth
                                       : maxByHeight;
                                   final artSize = raw.clamp(170.0, 300.0);
+                                  if (mix != null) {
+                                    return MixCover(
+                                      mix,
+                                      artSize.clamp(0.0, constraints.maxWidth),
+                                    );
+                                  }
                                   if (widget.isFavorites) {
                                     return LikedSongsArtwork(
                                       size: artSize,
@@ -374,56 +404,76 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                               ),
                             ),
                             const SizedBox(height: 6),
-                            Text(
-                              tracks.isEmpty
-                                  ? 'Playlist · 0 tracks'
-                                  : 'Playlist · ${tracks.length} ${tracks.length == 1 ? 'track' : 'tracks'} · ${_formatTotalDuration(tracks)}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                                color: p.textMuted,
+                            if (mix != null) ...[
+                              Text(
+                                mix.subtitle,
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w500,
+                                  color: p.textPrimary,
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 16),
-                            Row(
-                              children: [
-                                ShuffleButton(
-                                  active: isPlaylistShuffled,
-                                  onPressed: () => controller
-                                      .toggleContextShuffle(playlistContextKey),
+                              const SizedBox(height: 5),
+                            ],
+                            if (mix == null || tracks.isNotEmpty) ...[
+                              Text(
+                                tracks.isEmpty
+                                    ? 'Playlist · 0 tracks'
+                                    : 'Playlist · ${tracks.length} ${tracks.length == 1 ? 'track' : 'tracks'} · ${_formatTotalDuration(tracks)}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                  color: p.textMuted,
                                 ),
-                                const Spacer(),
-                                CircularPlayPauseButton(
-                                  isPlaying: isPlaylistPlaying,
-                                  size: 52,
-                                  iconSize: 28,
-                                  onPressed: tracks.isEmpty
-                                      ? null
-                                      : () {
-                                          if (isPlaylistPlaying) {
-                                            controller.togglePlayPause();
-                                          } else {
-                                            controller.playTracks(
-                                              tracks,
-                                              pickRandomStartWhenShuffled: true,
-                                              source: PlaybackSource(
-                                                label: 'PLAYING FROM PLAYLIST',
-                                                title: title,
-                                                contextKey: playlistContextKey,
-                                              ),
-                                            );
-                                          }
-                                        },
-                                ),
-                              ],
-                            ),
+                              ),
+                              const SizedBox(height: 16),
+                              Row(
+                                children: [
+                                  ShuffleButton(
+                                    active: isPlaylistShuffled,
+                                    onPressed: () =>
+                                        controller.toggleContextShuffle(
+                                          playlistContextKey,
+                                        ),
+                                  ),
+                                  const Spacer(),
+                                  CircularPlayPauseButton(
+                                    isPlaying: isPlaylistPlaying,
+                                    size: 52,
+                                    iconSize: 28,
+                                    onPressed: tracks.isEmpty
+                                        ? null
+                                        : () {
+                                            if (isPlaylistPlaying) {
+                                              controller.togglePlayPause();
+                                            } else {
+                                              controller.playTracks(
+                                                tracks,
+                                                pickRandomStartWhenShuffled:
+                                                    true,
+                                                source: PlaybackSource(
+                                                  label:
+                                                      'PLAYING FROM PLAYLIST',
+                                                  title: title,
+                                                  contextKey:
+                                                      playlistContextKey,
+                                                ),
+                                              );
+                                            }
+                                          },
+                                  ),
+                                ],
+                              ),
+                            ],
                           ],
                         ),
                       ),
                     ),
                   ),
                 ),
-                if (tracks.isEmpty)
+                if (tracks.isEmpty && mix != null)
+                  const SliverToBoxAdapter(child: SizedBox(height: 32))
+                else if (tracks.isEmpty)
                   SliverFillRemaining(
                     hasScrollBody: false,
                     child: EmptyStateView(
@@ -472,134 +522,133 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                         final highlighted = _isSelecting ? selected : active;
                         return SwipeToQueueTile(
                           enabled: !_isSelecting,
-                          onQueue: () => queueTrackWithToast(
-                            context,
-                            controller,
-                            track,
-                          ),
+                          onQueue: () =>
+                              queueTrackWithToast(context, controller, track),
                           child: InkWell(
                             onTap: () {
-                            if (_isSelecting) {
+                              if (_isSelecting) {
+                                _toggleSelection(track.id);
+                              } else {
+                                controller.playTracks(
+                                  tracks,
+                                  initialIndex: idx,
+                                  source: PlaybackSource(
+                                    label: 'PLAYING FROM PLAYLIST',
+                                    title: title,
+                                    contextKey: playlistContextKey,
+                                  ),
+                                );
+                              }
+                            },
+                            onLongPress: () {
+                              HapticFeedback.selectionClick();
                               _toggleSelection(track.id);
-                            } else {
-                              controller.playTracks(
-                                tracks,
-                                initialIndex: idx,
-                                source: PlaybackSource(
-                                  label: 'PLAYING FROM PLAYLIST',
-                                  title: title,
-                                  contextKey: playlistContextKey,
-                                ),
-                              );
-                            }
-                          },
-                          onLongPress: () {
-                            HapticFeedback.selectionClick();
-                            _toggleSelection(track.id);
-                          },
-                          borderRadius: BorderRadius.circular(
-                            KazuPalette.radiusCompact,
-                          ),
-                          child: Container(
-                            constraints: const BoxConstraints(minHeight: 58),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 6,
+                            },
+                            borderRadius: BorderRadius.circular(
+                              KazuPalette.radiusCompact,
                             ),
-                            decoration: highlighted
-                                ? BoxDecoration(
-                                    color: p.subtle.withValues(
-                                      alpha: selected ? 0.85 : 0.65,
+                            child: Container(
+                              constraints: const BoxConstraints(minHeight: 58),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 6,
+                              ),
+                              decoration: highlighted
+                                  ? BoxDecoration(
+                                      color: p.subtle.withValues(
+                                        alpha: selected ? 0.85 : 0.65,
+                                      ),
+                                      borderRadius: BorderRadius.circular(
+                                        KazuPalette.radiusCompact,
+                                      ),
+                                    )
+                                  : null,
+                              child: Row(
+                                children: [
+                                  if (_isSelecting) ...[
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 10),
+                                      child: Icon(
+                                        selected
+                                            ? Icons.check_circle_rounded
+                                            : Icons
+                                                  .radio_button_unchecked_rounded,
+                                        size: 22,
+                                        color: selected
+                                            ? p.brandAccent
+                                            : p.iconIdle,
+                                      ),
                                     ),
-                                    borderRadius: BorderRadius.circular(
-                                      KazuPalette.radiusCompact,
+                                  ] else if (active) ...[
+                                    Container(
+                                      width: 2.5,
+                                      height: 30,
+                                      decoration: BoxDecoration(
+                                        color: p.brandAccent,
+                                        borderRadius: BorderRadius.circular(2),
+                                      ),
                                     ),
-                                  )
-                                : null,
-                            child: Row(
-                              children: [
-                                if (_isSelecting) ...[
-                                  Padding(
-                                    padding: const EdgeInsets.only(right: 10),
-                                    child: Icon(
-                                      selected
-                                          ? Icons.check_circle_rounded
-                                          : Icons
-                                                .radio_button_unchecked_rounded,
-                                      size: 22,
-                                      color: selected
-                                          ? p.brandAccent
-                                          : p.iconIdle,
+                                    const SizedBox(width: 8),
+                                  ],
+                                  ArtworkBox(
+                                    artworkPath: track.artworkPath,
+                                    size: 46,
+                                    radius: KazuPalette.radiusCompact,
+                                    iconSize: 18,
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        Text(
+                                          track.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: active
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                            color: p.textPrimary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          track.displayArtists,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: p.textMuted,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                ] else if (active) ...[
-                                  Container(
-                                    width: 2.5,
-                                    height: 30,
-                                    decoration: BoxDecoration(
-                                      color: p.brandAccent,
-                                      borderRadius: BorderRadius.circular(2),
+                                  if (!_isSelecting)
+                                    IconButton(
+                                      onPressed: () => showTrackActionsSheet(
+                                        context,
+                                        track,
+                                        playlistId:
+                                            mix != null || widget.isFavorites
+                                            ? null
+                                            : widget.playlistId,
+                                      ),
+                                      icon: Icon(
+                                        Icons.more_horiz_rounded,
+                                        size: 18,
+                                        color: p.iconIdle,
+                                      ),
+                                      tooltip: 'Track options',
                                     ),
-                                  ),
-                                  const SizedBox(width: 8),
                                 ],
-                                ArtworkBox(
-                                  artworkPath: track.artworkPath,
-                                  size: 46,
-                                  radius: KazuPalette.radiusCompact,
-                                  iconSize: 18,
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      Text(
-                                        track.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 14,
-                                          fontWeight: active
-                                              ? FontWeight.w700
-                                              : FontWeight.w500,
-                                          color: p.textPrimary,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        track.displayArtists,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: p.textMuted,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                if (!_isSelecting)
-                                  IconButton(
-                                    onPressed: () => showTrackActionsSheet(
-                                      context,
-                                      track,
-                                      playlistId: widget.isFavorites
-                                          ? null
-                                          : widget.playlistId,
-                                    ),
-                                    icon: Icon(
-                                      Icons.more_horiz_rounded,
-                                      size: 18,
-                                      color: p.iconIdle,
-                                    ),
-                                    tooltip: 'Track options',
-                                  ),
-                              ],
+                              ),
                             ),
-                          ),
                           ),
                         );
                       },

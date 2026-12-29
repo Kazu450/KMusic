@@ -1,4 +1,9 @@
+import 'dart:async';
 import 'dart:io';
+
+import '../widgets/mix_cover.dart';
+import 'playlist_detail_screen.dart';
+
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -8,6 +13,7 @@ import '../app_brand.dart';
 import '../models/audio_track.dart';
 import '../state/music_controller.dart';
 import '../theme/app_tokens.dart';
+import '../widgets/music_icon.dart';
 import '../widgets/artwork_box.dart';
 import '../widgets/clean_toast.dart';
 import '../widgets/empty_state_view.dart';
@@ -29,11 +35,29 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final Random _random = Random();
-  final PageController _quickPageController = PageController(
-    viewportFraction: 0.88,
-  );
+  PageController _quickPageController = PageController(viewportFraction: 0.88);
+  double _quickViewportFraction = 0.88;
   List<String> _quickPlayIds = const [];
   int _lastLibraryCount = -1;
+
+  void _syncQuickPageController(double width) {
+    final target = width >= 900
+        ? 0.44
+        : width >= 600
+        ? 0.58
+        : 0.88;
+    if ((_quickViewportFraction - target).abs() < 0.01) return;
+    final currentPage = _quickPageController.hasClients
+        ? (_quickPageController.page?.round() ?? 0)
+        : 0;
+    final old = _quickPageController;
+    _quickViewportFraction = target;
+    _quickPageController = PageController(
+      initialPage: currentPage,
+      viewportFraction: target,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+  }
 
   @override
   void dispose() {
@@ -162,8 +186,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          appName,
+                        AppWordmark(
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -192,7 +215,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         builder: (_) => const ReplayScreen(),
                       ),
                     ),
-                    icon: Icon(Icons.auto_graph_rounded, color: p.iconActive),
+                    icon: MusicIcon(MusicSymbol.rewind, color: p.iconActive),
                     tooltip: 'Rewind',
                   ),
                   const SizedBox(width: 2),
@@ -258,6 +281,12 @@ class _HomeScreenState extends State<HomeScreen> {
     final quickTracks = _resolveQuickPlayTracks(allTracks);
     final currentId = controller.currentTrack?.id;
     final textScaler = MediaQuery.textScalerOf(context);
+    _syncQuickPageController(MediaQuery.sizeOf(context).width);
+    final quickRowHeight = max(
+      64.0,
+      (20.0 + textScaler.scale(14) * 1.35 + textScaler.scale(12) * 1.35)
+          .ceilToDouble(),
+    );
     final recentCardHeight =
         146 + 1.6 * (textScaler.scale(13) + 2 * textScaler.scale(11));
     final recentSlice = controller.recentlyAddedTracks.take(10).toList();
@@ -321,7 +350,10 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           const SizedBox(height: 6),
           SizedBox(
-            height: (quickRows * 64.0).clamp(64.0, 256.0),
+            height: (quickRows * quickRowHeight).clamp(
+              quickRowHeight,
+              quickRowHeight * 4,
+            ),
             child: PageView.builder(
               controller: _quickPageController,
               padEnds: false,
@@ -338,7 +370,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       final track = pageTracks[rowIdx];
                       final active = track.id == currentId;
                       return SizedBox(
-                        height: 64,
+                        height: quickRowHeight,
                         child: InkWell(
                           onTap: () => controller.playSmartRadio(
                             track,
@@ -430,6 +462,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           const SizedBox(height: 22),
         ],
+        if (allTracks.isNotEmpty) const _MadeForYou(),
         if (recentSlice.isNotEmpty) ...[
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -571,6 +604,106 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
         ],
+      ],
+    );
+  }
+}
+
+class _MadeForYou extends StatefulWidget {
+  const _MadeForYou();
+  @override
+  State<_MadeForYou> createState() => _MadeForYouState();
+}
+
+class _MadeForYouState extends State<_MadeForYou> {
+  Timer? _timer;
+  @override
+  void initState() {
+    super.initState();
+    _schedule();
+  }
+
+  void _schedule() {
+    final now = DateTime.now();
+    final hour = [5, 12, 17, 22, 24].firstWhere((h) => h > now.hour);
+    _timer = Timer(
+      DateTime(now.year, now.month, now.day, hour).difference(now),
+      () {
+        if (mounted) {
+          setState(() {});
+          _schedule();
+        }
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mixes = context.select((MusicController c) => c.madeForYou);
+    final p = context.palette;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 16, bottom: 12),
+          child: Text(
+            'Made for You',
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+              color: p.textPrimary,
+            ),
+          ),
+        ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Row(
+            children: [
+              for (final mix in mixes)
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: InkWell(
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => PlaylistDetailScreen(
+                          playlistId: 'mix-${mix.kind.name}-${mix.title}',
+                          mix: mix,
+                        ),
+                      ),
+                    ),
+                    child: SizedBox(
+                      width: 144,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          MixCover(mix, 144),
+                          const SizedBox(height: 8),
+                          Text(
+                            mix.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 22),
       ],
     );
   }

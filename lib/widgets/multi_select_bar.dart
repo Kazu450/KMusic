@@ -1,3 +1,5 @@
+import '../widgets/confirm_removal.dart';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -262,6 +264,15 @@ class TrackMultiSelectActionBar extends StatelessWidget {
               label: 'Remove',
               enabled: count > 0,
               onTap: () async {
+                if (count > 1 &&
+                        !await confirmRemoval(
+                          context,
+                          "Remove selected songs?",
+                          "Remove $count songs from this playlist? Your audio files will stay on your device.",
+                          "Remove",
+                        ) ||
+                    !context.mounted)
+                  return;
                 await controller.removeTracksFromPlaylist(
                   playlistId!,
                   selectedTracks.map((t) => t.id),
@@ -324,25 +335,31 @@ class _ActionItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.palette;
     final fg = enabled ? p.textPrimary : p.textMuted.withValues(alpha: 0.45);
-    return InkWell(
-      onTap: enabled ? onTap : null,
-      borderRadius: BorderRadius.circular(KazuPalette.radiusControl),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 21, color: fg),
-            const SizedBox(height: 4),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: fg,
+    return Expanded(
+      child: InkWell(
+        onTap: enabled ? onTap : null,
+        borderRadius: BorderRadius.circular(KazuPalette.radiusControl),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 21, color: fg),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                softWrap: false,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: fg,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

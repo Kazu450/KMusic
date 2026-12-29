@@ -16,10 +16,13 @@ import 'package:permission_handler/permission_handler.dart';
 import '../models/audio_track.dart';
 import '../models/eq_preset.dart';
 import '../models/listening_history.dart';
+import '../models/personal_mix.dart';
 import '../models/lyrics.dart';
 import '../models/playlist.dart';
 import '../services/artwork_palette_service.dart';
 import '../services/audio_handler.dart';
+import '../services/player_options.dart';
+import '../services/playlist_exchange.dart';
 import '../services/audio_tag_writer.dart';
 import '../services/catalog_scan_service.dart';
 import '../services/embedded_lyrics.dart';
@@ -66,11 +69,206 @@ class MusicController extends ChangeNotifier {
        _paletteService = paletteService ?? ArtworkPaletteService(),
        _catalogScanService =
            catalogScanService ?? CatalogScanService(_storage) {
-    _storage.onDownloadCached = _scheduleCacheTrim;
     _bindStreams();
   }
 
   final StorageService _storage;
+  PlayerOptions get options => _storage.options;
+  List<AudioTrack> _filteredOut = [];
+  List<AudioTrack> get _indexedTracks => [..._tracks, ..._filteredOut];
+
+  void _applyFilters(List<AudioTrack> source) {
+    final folders = options.excluded;
+    final seconds = options.number('minimum');
+    _tracks = [];
+    _filteredOut = [];
+    for (final t in source) {
+      (PlayerOptions.hidden(t.filePath, t.durationMs, folders, seconds)
+              ? _filteredOut
+              : _tracks)
+          .add(t);
+    }
+    _invalidateLibraryCache();
+  }
+
+  void _networkChanged() {
+    if (_disposed) return;
+    if (!options.online) AnimatedCanvasCache.clearAll();
+    if (options.online) _catalogRetryAfter.clear();
+    _syncCurrentTrackCanvasState();
+    notifyListeners();
+    if (options.online) unawaited(autoScanCatalog());
+  }
+
+  Future<void> setOption(String key, Object value) async {
+    if (key == 'private' && options.flag('private') != value) {
+      _flushActivePlaySession(reset: true);
+    }
+    await options.set(key, value);
+    if ({'mono', 'disconnect', 'resume', 'fade'}.contains(key))
+      _audioHandler.configureOutput(options);
+    if (key == 'wifi') _networkChanged();
+    if (key == 'minimum' || key == 'excluded') {
+      _applyFilters(_indexedTracks);
+      _viewState = _tracks.isEmpty
+          ? LibraryViewState.empty
+          : LibraryViewState.data;
+    }
+    notifyListeners();
+  }
+
+  Future<void> excludeFolder() async {
+    final path = await _scanner.pickFolder();
+    if (path != null) await setOption('excluded', [...options.excluded, path]);
+  }
+
+  Future<String?> importPlaylistFile() async {
+    final file = await FilePicker.pickFile(type: FileType.any);
+    if (file?.path == null) return null;
+    if (!['.m3u', '.m3u8'].contains(p.extension(file!.name).toLowerCase()))
+      return 'Choose an M3U or M3U8 playlist';
+    final bytes = await File(file.path!).readAsBytes();
+    String raw;
+    try {
+      raw = utf8.decode(bytes);
+    } on FormatException {
+      raw = latin1.decode(bytes);
+    }
+    final ids = PlaylistExchange.decode(raw, _tracks, p.dirname(file.path!));
+    if (ids.isEmpty) return 'No matching tracks. Scan your music first.';
+    await createPlaylist(
+      p.basenameWithoutExtension(file.name),
+      initialTrackIds: ids,
+    );
+    return 'Imported ${ids.length} tracks';
+  }
+
+  Future<String?> exportPlaylistFile(Playlist playlist, String format) async {
+    final byId = {for (final t in _indexedTracks) t.id: t};
+    final raw = PlaylistExchange.encode(
+      playlist.trackIds.map((id) => byId[id]).whereType<AudioTrack>().toList(),
+    );
+    final name = playlist.name.replaceAll(RegExp(r'[^\w .-]'), '_');
+    final saved = await FilePicker.saveFile(
+      dialogTitle: 'Save playlist',
+      fileName: '$name.$format',
+      bytes: Uint8List.fromList(utf8.encode(raw)),
+    );
+    return saved == null ? null : 'Playlist exported';
+  }
+
+  Future<Map<String, Object?>> _extraBackup() async {
+    final lyrics = <String, String>{};
+    final dir = await _storage.lyricsCacheDir;
+    final ids = _indexedTracks.map((t) => t.id).toSet();
+    await for (final file in dir.list(followLinks: false)) {
+      if (file is! File) continue;
+      final match = RegExp(r'^(.+)\.user\.(lrc|ttml|txt)$')
+          .firstMatch(p.basename(file.path));
+      if (match != null && ids.contains(match[1]))
+        lyrics[match[1]!] = await file.readAsString();
+    }
+    return {
+      'lyrics': lyrics,
+      'preferences': _storage.portableSettings(),
+      'tags': {
+        for (final t in _indexedTracks)
+          if (_storage.loadMetadataDefaults(t.id) != null)
+            t.id: {
+              'title': t.title,
+              'artist': t.artist,
+              'album': t.album,
+              'genre': t.genre,
+              'year': t.year,
+              'track': t.trackNumber,
+              'performers': t.performers,
+              'albumArtists': t.albumArtists,
+              'release': t.releaseType,
+            },
+      },
+    };
+  }
+
+  void _reloadLibraryPreferences() {
+    _isAmoledDark = _storage.loadIsAmoledDark();
+    _sortField = _storage.loadSortField();
+    for (final section in const ['songs', 'playlists', 'albums', 'artists']) {
+      _customLibraryOrders[section] = _storage.loadCustomLibraryOrder(section);
+    }
+    _sortAscending = _storage.loadSortAscending();
+    for (final section in const ['playlists', 'albums', 'artists']) {
+      _collectionViewModes[section] = _storage.loadCollectionViewMode(section);
+      _collectionSortReversed[section] = _storage.loadCollectionSortReversed(
+        section,
+      );
+      _collectionSortFields[section] = _storage.loadCollectionSortField(
+        section,
+      );
+    }
+  }
+
+  Future<void> _restoreExtras(Map extras) async {
+    final settings = extras['preferences'];
+    _flushActivePlaySession(reset: true);
+    if (settings is Map) await _storage.restoreSettings(settings);
+    _reloadLibraryPreferences();
+    _nowPlayingLayout = _storage.loadNowPlayingLayout();
+    _showPlayerAudioSpecs = _storage.loadShowPlayerAudioSpecs();
+    _colorMiniPlayer = _storage.loadColorMiniPlayer();
+    _persistentQueue = _storage.loadPersistentQueue();
+    _autoFetchLyrics = _storage.loadAutoFetchLyrics();
+    _animatedCanvasEnabled = _storage.loadAnimatedCanvasEnabled();
+    _lyricsOffsetMs = _storage.loadLyricsOffsetMs();
+    _eqEnabled = _storage.loadEqEnabled();
+    _eqPresetName = _storage.loadEqPresetName();
+    _eqBands = _storage.loadEqBands();
+    _hiddenAlbumKeys = _storage.loadHiddenAlbums();
+    _audioHandler.configureOutput(options);
+    await _audioHandler.configureEqualizer(
+      enabled: _eqEnabled,
+      gainsDb: _eqBands,
+    );
+    final tags = extras['tags'];
+    final updates = <String, AudioTrack>{};
+    for (final t in _indexedTracks) {
+      final custom = extras['lyrics'];
+      if (custom is Map && custom[t.id] is String)
+        await _lyricsService.saveCustomLyricsForTrack(t, custom[t.id]);
+      final tag = tags is Map ? tags[t.id] : null;
+      if (tag is! Map ||
+          tag['title'] is! String ||
+          tag['artist'] is! String ||
+          tag['album'] is! String)
+        continue;
+      await _rememberMetadataDefaults(t, changingArtwork: false);
+      updates[t.id] = t.copyWith(
+        title: tag['title'],
+        artist: tag['artist'],
+        album: tag['album'],
+        genre: tag['genre'],
+        clearGenre: tag['genre'] == null,
+        year: tag['year'],
+        clearYear: tag['year'] == null,
+        trackNumber: tag['track'],
+        clearTrackNumber: tag['track'] == null,
+        releaseType: tag['release'],
+        clearReleaseType: tag['release'] == null,
+        performers: (tag['performers'] as List?)?.whereType<String>().toList(),
+        albumArtists: (tag['albumArtists'] as List?)
+            ?.whereType<String>()
+            .toList(),
+      );
+    }
+    _applyFilters(_indexedTracks.map((t) => updates[t.id] ?? t).toList());
+    _viewState = _tracks.isEmpty
+        ? LibraryViewState.empty
+        : LibraryViewState.data;
+    _audioHandler.updateTracksMetadata(updates);
+    _currentTrack = updates[_currentTrack?.id] ?? _currentTrack;
+    await _storage.saveTracks(_indexedTracks);
+    _networkChanged();
+  }
+
   final LibraryScanner _scanner;
   final KazuAudioHandler _audioHandler;
   final LyricsService _lyricsService;
@@ -87,6 +285,9 @@ class MusicController extends ChangeNotifier {
   bool _isPlaybackLoading = false;
   bool _isScanningCatalog = false;
   bool? _pendingCatalogRefresh;
+  // Avoid retrying unresolved online lookups on consecutive scans.
+  final _catalogRetryAfter = <String, DateTime>{};
+  Set<String>? _pendingCatalogPaths;
   bool _isPruningMissing = false;
 
   List<AudioTrack> _tracks = [];
@@ -136,6 +337,11 @@ class MusicController extends ChangeNotifier {
   int? _lastSessionSamplePosMs;
   bool _trackedSessionCommitted = false;
   int _trackedSessionEventIndex = -1;
+  int _checkpointMs = 0;
+  final _sampleClock = Stopwatch();
+  bool _historySeeking = false;
+  final rewindProgress = ValueNotifier<int>(0);
+  Future<void> _historyWrite = Future.value();
 
   bool _eqEnabled = false;
   String _eqPresetName = 'Flat';
@@ -151,6 +357,32 @@ class MusicController extends ChangeNotifier {
   Duration? _sleepRemaining;
 
   List<AudioTrack>? _cachedFilteredSortedTracks;
+  Map<String, List<AudioTrack>>? _genreTracks;
+  Map<String, List<AudioTrack>> get genreTracks {
+    final cached = _genreTracks;
+    if (cached != null) return cached;
+    final labels = <String, String>{};
+    final groups = <String, List<AudioTrack>>{};
+    for (final track in _tracks) {
+      var tags = track.parsedGenres;
+      // Only use scanned metadata for untagged files, never another song's genre.
+      if (tags.isEmpty) {
+        final scanned = _catalogScanService
+            .getCachedAlbum(track.album, track.artist)
+            ?.genre;
+        if (scanned == null || scanned.trim().isEmpty) continue;
+        tags = track.copyWith(genre: scanned).parsedGenres;
+      }
+      for (final tag in tags) {
+        final label = tag.replaceAll(RegExp(r'\s+'), ' ');
+        final name = labels.putIfAbsent(label.toLowerCase(), () => label);
+        final songs = groups.putIfAbsent(name, () => []);
+        if (songs.isEmpty || songs.last.id != track.id) songs.add(track);
+      }
+    }
+    return _genreTracks = groups;
+  }
+
   List<AlbumGroup>? _cachedAlbums;
   List<ArtistGroup>? _cachedArtists;
   Map<String, Set<String>>? _cachedAlbumIdsByName;
@@ -163,6 +395,7 @@ class MusicController extends ChangeNotifier {
 
   void _invalidateLibraryCache() {
     _cachedFilteredSortedTracks = null;
+    _genreTracks = null;
     _cachedAlbums = null;
     _cachedArtists = null;
     _cachedAlbumIdsByName = null;
@@ -172,6 +405,7 @@ class MusicController extends ChangeNotifier {
   }
 
   void _invalidateCatalogViews() {
+    _genreTracks = null;
     _cachedAlbums = null;
     _cachedArtists = null;
     _cachedSortedAlbums = null;
@@ -256,49 +490,61 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Timer? _cacheTimer;
-  bool _trimming = false;
   int get cacheLimitMb => _storage.cacheLimitMb;
+  ValueNotifier<int?> get cacheUsage => _storage.downloadBytes;
+  bool get cacheFull => _storage.cacheFull;
+  bool _cleaningCache = false;
+  bool get cleaningCache => _cleaningCache;
 
-  Future<void> setCacheLimit(int value) async {
-    await _storage.saveCacheLimit(value);
+  Future<void> setCacheLimit(int value) => _updateCache(limit: value);
+  Future<void> clearCache() => _updateCache(clear: true);
+
+  Future<void> _updateCache({int? limit, bool clear = false}) async {
+    if (_cleaningCache || (limit != null && limit == cacheLimitMb)) return;
+    _cleaningCache = true;
     notifyListeners();
-    await _trimDownloads();
-  }
-
-  void _scheduleCacheTrim() {
-    if (_disposed || cacheLimitMb == 0) return;
-    _cacheTimer ??= Timer(const Duration(seconds: 4), () {
-      _cacheTimer = null;
-      unawaited(_trimDownloads());
-    });
-  }
-
-  Future<void> _trimDownloads() async {
-    if (_disposed || cacheLimitMb == 0) return;
-    if (_trimming) {
-      _scheduleCacheTrim();
-      return;
-    }
-    _trimming = true;
     try {
-      final removed = await _storage.trimDownloads({
+      if (limit != null) {
+        final wasDisabled = _storage.downloadsDisabled;
+        await _storage.saveCacheLimit(limit);
+        if (wasDisabled != _storage.downloadsDisabled &&
+            currentTallCanvasPath?.startsWith('https://') == true) {
+          _pendingBlend = null;
+          _currentEdgeBlendSourceKey = null;
+        }
+      }
+      // Persist any pending album credits, release types and genres first.
+      await _catalogScanService.flushChanges();
+      await _storage.trimDownloads({}, clear: clear);
+      _catalogRetryAfter.clear();
+    } finally {
+      _cleaningCache = false;
+      if (!_disposed) {
+        _existingFileCache.clear();
+        AnimatedCanvasCache.invalidateFilePath(null);
+        _invalidateCatalogViews();
+        _syncCurrentTrackCanvasState();
+        notifyListeners();
+      }
+    }
+    if (limit != null && !_disposed) unawaited(autoScanCatalog());
+  }
+
+  Future<void> _prepareDownloads() async {
+    try {
+      await _storage.trimDownloads({
+        ...AnimatedCanvasCache.protectedPaths,
         ?_customCanvasPath,
         ?_tallCanvasPath,
       });
-      if (removed && !_disposed) {
-        _invalidateFileCaches();
-        _invalidateCatalogViews();
-        notifyListeners();
-      }
     } on FileSystemException {
-      // Retry when the next download completes.
-    } finally {
-      _trimming = false;
+      // Catalog lookups do not depend on the media directory.
     }
+    if (!_disposed) await autoScanCatalog();
   }
 
-  int get animatedArtworkQuality => _storage.loadAnimatedArtworkQuality();
+  int get animatedArtworkQuality =>
+      StorageService.defaultAnimatedArtworkQuality;
   int get lyricsOffsetMs => _lyricsOffsetMs;
   LibrarySortField get sortField => _sortField;
   bool get sortAscending => _sortAscending;
@@ -326,13 +572,21 @@ class MusicController extends ChangeNotifier {
   /// track in the queue (falling back to square) so Full Art mode skips
   /// instantaneously.
   String? get nextTrackTallCanvasPath {
+    final path = _nextMotionPath();
+    if (path == null ||
+        path.startsWith('http://') ||
+        path.startsWith('https://'))
+      return null;
+    return path;
+  }
+
+  String? _nextMotionPath() {
     if (!_animatedCanvasEnabled) return null;
     final current = _currentTrack;
     if (current == null) return null;
-    final list = _pendingPlaybackQueue ?? _audioHandler.currentTracks;
+    final list = queueTracks;
     if (list.length < 2) return null;
-    final idx =
-        _pendingPlaybackIndex ?? list.indexWhere((t) => t.id == current.id);
+    final idx = currentQueueIndex;
     if (idx < 0) return null;
     final nextIdx = idx + 1 < list.length
         ? idx + 1
@@ -342,11 +596,7 @@ class MusicController extends ChangeNotifier {
         _resolveTallCanvasPath(list[nextIdx]) ??
         _resolveCanvasPath(list[nextIdx]);
     final active = currentTallCanvasPath;
-    if (nextPath == null ||
-        nextPath.isEmpty ||
-        nextPath == active ||
-        nextPath.startsWith('http://') ||
-        nextPath.startsWith('https://')) {
+    if (nextPath == null || nextPath.isEmpty || nextPath == active) {
       return null;
     }
     return nextPath;
@@ -359,10 +609,9 @@ class MusicController extends ChangeNotifier {
     if (!_animatedCanvasEnabled) return null;
     final current = _currentTrack;
     if (current == null) return null;
-    final list = _pendingPlaybackQueue ?? _audioHandler.currentTracks;
+    final list = queueTracks;
     if (list.length < 2) return null;
-    final idx =
-        _pendingPlaybackIndex ?? list.indexWhere((t) => t.id == current.id);
+    final idx = currentQueueIndex;
     if (idx < 0) return null;
     final nextIdx = idx + 1 < list.length
         ? idx + 1
@@ -396,7 +645,12 @@ class MusicController extends ChangeNotifier {
   SleepTimerMode get sleepMode => _audioHandler.sleepMode;
   Duration? get sleepRemaining => _sleepRemaining;
 
-  List<AudioTrack> get queueTracks => _audioHandler.currentTracks;
+  List<AudioTrack> get queueTracks =>
+      _pendingPlaybackQueue ?? _audioHandler.currentTracks;
+  int get currentQueueIndex =>
+      _pendingPlaybackIndex ?? _audioHandler.currentIndex ?? 0;
+  bool get canEditQueue =>
+      _pendingPlaybackQueue == null && !_audioHandler.isMutatingQueue;
   List<AudioTrack>? _trackSnapshotSource;
   List<AudioTrack> _trackSnapshot = const [];
 
@@ -449,6 +703,23 @@ class MusicController extends ChangeNotifier {
     _invalidateCollectionSortCaches();
     await _storage.saveHiddenAlbums(_hiddenAlbumKeys);
     notifyListeners();
+  }
+
+  (List<AudioTrack>, int, int, String)? _mixKey;
+  List<PersonalMix> _mixes = const [];
+  List<PersonalMix> get madeForYou {
+    final now = DateTime.now();
+    final key = (
+      allTracks,
+      _playHistory.length,
+      now.year * 10000 + now.month * 100 + now.day,
+      dayPart(now.hour),
+    );
+    if (key != _mixKey) {
+      _mixes = personalMixes(allTracks, _playHistory, now);
+      _mixKey = key;
+    }
+    return _mixes;
   }
 
   List<PlayEvent> get playHistory => List.unmodifiable(_playHistory);
@@ -538,6 +809,7 @@ class MusicController extends ChangeNotifier {
 
   Future<String?> exportHistoryBackup() async {
     final payload = StorageService.encodeBackupPayload(
+      extras: options.flag('extras') ? await _extraBackup() : null,
       history: _playHistory,
       playlists: _playlists,
       favoriteIds: _favoriteIds,
@@ -568,6 +840,9 @@ class MusicController extends ChangeNotifier {
       final parsed = StorageService.parseBackupPayload(raw);
       if (parsed == null) return -1;
 
+      final extras = (jsonDecode(raw) as Map)['extras'];
+      if (extras is Map && options.flag('extras')) await _restoreExtras(extras);
+      _flushActivePlaySession(reset: true);
       final beforeCount = _playHistory.length;
       _playHistory = ReplayStats.mergeEvents(_playHistory, parsed.history);
       await _storage.savePlayHistory(_playHistory);
@@ -591,6 +866,7 @@ class MusicController extends ChangeNotifier {
         }
       }
 
+      _invalidateLibraryCache();
       notifyListeners();
       return _playHistory.length - beforeCount;
     } catch (_) {
@@ -599,6 +875,7 @@ class MusicController extends ChangeNotifier {
   }
 
   void _startPlaySession(AudioTrack track, int initialPosMs) {
+    if (options.flag('private')) return;
     _trackedSessionTrack = track;
     _trackedSessionStartedAt = DateTime.now();
     _trackedSessionListenedMs = 0;
@@ -608,40 +885,52 @@ class MusicController extends ChangeNotifier {
   }
 
   void _handlePositionForHistory(Duration pos) {
+    if (options.flag('private')) return;
     final track = _currentTrack;
-    if (!_isPlaying || track == null) return;
-
+    if (track == null || _historySeeking || _audioHandler.isMutatingQueue)
+      return;
     final posMs = pos.inMilliseconds;
+    if (!_isPlaying) {
+      if (_trackedSessionTrack?.id == track.id) _lastSessionSamplePosMs = posMs;
+      return;
+    }
     if (_trackedSessionTrack?.id != track.id) {
       _flushActivePlaySession(reset: true);
-      _startPlaySession(track, posMs);
-      return;
+      // A restored queue can begin well into the song.
+      _startPlaySession(track, posMs <= 1000 ? 0 : posMs);
     }
-
-    final prevMs = _lastSessionSamplePosMs ?? posMs;
-    final delta = posMs - prevMs;
+    final elapsed = _sampleClock.elapsedMilliseconds;
+    _sampleClock
+      ..reset()
+      ..start();
+    final delta = posMs - (_lastSessionSamplePosMs ?? posMs);
     _lastSessionSamplePosMs = posMs;
+    // Delayed callbacks during background playback can span several seconds.
+    // A discontinuity alone is never evidence of another play.
+    if (delta <= 0 || (delta > 4000 && delta > elapsed + 500)) return;
+    _addListeningTime(track, delta);
+  }
 
-    // Loop repeat-one wrap: flush completed loop and start a fresh play session.
-    if (delta < -10000 && _trackedSessionCommitted) {
-      _flushActivePlaySession(reset: true);
-      _startPlaySession(track, posMs);
+  void _addListeningTime(AudioTrack track, int delta) {
+    _trackedSessionListenedMs += delta;
+    if (_trackedSessionCommitted) {
+      final event = _playHistory[_trackedSessionEventIndex];
+      _playHistory[_trackedSessionEventIndex] = event.copyWith(
+        listenedMs: _trackedSessionListenedMs,
+      );
+      if (_trackedSessionListenedMs ~/ 5000 != event.listenedMs ~/ 5000) {
+        rewindProgress.value++;
+      }
+      if (_trackedSessionListenedMs - _checkpointMs >= 30000)
+        _checkpointHistory();
       return;
     }
-
-    // Ignore manual seeks; only accumulate real forward playback steps.
-    if (delta > 0 && delta <= 4000) {
-      _trackedSessionListenedMs += delta;
-    }
-
     final durMs = track.durationMs > 0
         ? track.durationMs
         : durationNotifier.value.inMilliseconds;
-    final thresholdMs = durMs > 0
-        ? min(30000, (durMs * 0.5).round().clamp(5000, 30000))
-        : 30000;
-
-    if (!_trackedSessionCommitted && _trackedSessionListenedMs >= thresholdMs) {
+    const thresholdMs = 30000;
+    if (durMs > 0 && durMs < thresholdMs) return;
+    if (_trackedSessionListenedMs >= thresholdMs) {
       _trackedSessionCommitted = true;
       final genre = track.parsedGenres.isNotEmpty
           ? track.parsedGenres.first
@@ -661,24 +950,45 @@ class MusicController extends ChangeNotifier {
       );
       _playHistory.add(event);
       _trackedSessionEventIndex = _playHistory.length - 1;
-      unawaited(_persistPlayHistory());
+      _checkpointHistory();
       notifyListeners();
     }
   }
 
-  void _flushActivePlaySession({required bool reset}) {
-    if (_trackedSessionCommitted &&
-        _trackedSessionEventIndex >= 0 &&
-        _trackedSessionEventIndex < _playHistory.length) {
-      final existing = _playHistory[_trackedSessionEventIndex];
-      if (_trackedSessionListenedMs > existing.listenedMs) {
-        _playHistory[_trackedSessionEventIndex] = existing.copyWith(
-          listenedMs: _trackedSessionListenedMs,
-        );
-        unawaited(_persistPlayHistory());
-      }
+  void _finishListening(String trackId, Duration? duration) {
+    final track = _trackedSessionTrack;
+    if (track == null || track.id != trackId) return;
+    // The position stream may end just before the actual last frame.
+    final endMs = duration?.inMilliseconds ?? track.durationMs;
+    final remaining = endMs - (_lastSessionSamplePosMs ?? endMs);
+    if (!_historySeeking &&
+        !options.flag('private') &&
+        remaining > 0 &&
+        remaining <= 1000) {
+      _addListeningTime(track, remaining);
     }
+    _flushActivePlaySession(reset: true);
+  }
+
+  void _checkpointHistory() {
+    if (!_trackedSessionCommitted || _checkpointMs == _trackedSessionListenedMs)
+      return;
+    _checkpointMs = _trackedSessionListenedMs;
+    _historyWrite = _storage.savePlayHistory(_playHistory).catchError((
+      Object error,
+    ) {
+      debugPrint('Rewind save failed: $error');
+      if (!_disposed) _checkpointMs = 0;
+    });
+  }
+
+  void _flushActivePlaySession({required bool reset}) {
+    _checkpointHistory();
+    _sampleClock
+      ..stop()
+      ..reset();
     if (reset) {
+      _checkpointMs = 0;
       _trackedSessionTrack = null;
       _trackedSessionStartedAt = null;
       _trackedSessionListenedMs = 0;
@@ -686,10 +996,6 @@ class MusicController extends ChangeNotifier {
       _trackedSessionCommitted = false;
       _trackedSessionEventIndex = -1;
     }
-  }
-
-  Future<void> _persistPlayHistory() async {
-    await _storage.savePlayHistory(_playHistory);
   }
 
   Future<void> saveCustomLibraryOrder(
@@ -775,6 +1081,7 @@ class MusicController extends ChangeNotifier {
   }
 
   Future<void> _recordRecentPlay(List<String> keys) async {
+    if (options.flag('private')) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     for (final k in keys) {
       if (k.isNotEmpty) _recentPlayTimestamps[k] = now;
@@ -1495,15 +1802,23 @@ class MusicController extends ChangeNotifier {
   }
 
   void _bindStreams() {
+    _audioHandler.onNaturalEnd = _finishListening;
+    _audioHandler.onHistorySeek = (position) {
+      _historySeeking = position == null;
+      _lastSessionSamplePosMs = position?.inMilliseconds;
+      _sampleClock.reset();
+    };
     _audioHandler.onBeforeTaskRemoved = () async {
       _flushActivePlaySession(reset: false);
-      await _persistQueueState();
+      await Future.wait([_historyWrite, _persistQueueState()]);
     };
 
     _subs.add(
       _audioHandler.playingStream.listen((playing) {
         if (_isPlaying == playing) return;
         _isPlaying = playing;
+        if (!playing) AnimatedCanvasCache.setPlayingSource(null);
+        if (playing) loadDeferredTrack();
         if (!playing) {
           _flushActivePlaySession(reset: false);
           unawaited(_persistQueueState());
@@ -1524,7 +1839,7 @@ class MusicController extends ChangeNotifier {
             _persistentQueue &&
             !_restoringQueue) {
           final nowMs = DateTime.now().millisecondsSinceEpoch;
-          if (nowMs - _lastQueuePosSavedMs >= 5000) {
+          if (nowMs - _lastQueuePosSavedMs >= 30000) {
             _lastQueuePosSavedMs = nowMs;
             unawaited(_persistQueueState());
           }
@@ -1580,7 +1895,10 @@ class MusicController extends ChangeNotifier {
             _shuffleEnabled != nextShuffle ||
             _isPlaybackLoading != loading ||
             stopped) {
-          if (stopped) _isPlaying = false;
+          if (stopped) {
+            _isPlaying = false;
+            _flushActivePlaySession(reset: false);
+          }
           _isPlaybackLoading = loading;
           _repeatMode = state.repeatMode;
           _shuffleEnabled = nextShuffle;
@@ -1629,7 +1947,6 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      _isAmoledDark = _storage.loadIsAmoledDark();
       _nowPlayingLayout = _storage.loadNowPlayingLayout();
       _showPlayerAudioSpecs = _storage.loadShowPlayerAudioSpecs();
       _colorMiniPlayer = _storage.loadColorMiniPlayer();
@@ -1639,24 +1956,7 @@ class MusicController extends ChangeNotifier {
       _lyricsOffsetMs = _storage.loadLyricsOffsetMs();
       _favoriteIds = _storage.loadFavorites();
       _watchedFolders = _storage.loadWatchedFolders();
-      _sortField = _storage.loadSortField();
-      for (final section in const ['songs', 'playlists', 'albums', 'artists']) {
-        _customLibraryOrders[section] = _storage.loadCustomLibraryOrder(
-          section,
-        );
-      }
-      _sortAscending = _storage.loadSortAscending();
-      for (final section in const ['playlists', 'albums', 'artists']) {
-        _collectionViewModes[section] = _storage.loadCollectionViewMode(
-          section,
-        );
-        _collectionSortReversed[section] = _storage.loadCollectionSortReversed(
-          section,
-        );
-        _collectionSortFields[section] = _storage.loadCollectionSortField(
-          section,
-        );
-      }
+      _reloadLibraryPreferences();
       _recentPlayTimestamps = _storage.loadRecentPlayTimestamps();
       _recentSearches = _storage.loadRecentSearches();
       if (_recentSearches.length == StorageService.recentSearchLimit) {
@@ -1681,7 +1981,9 @@ class MusicController extends ChangeNotifier {
       _eqBands = _storage.loadEqBands();
 
       await _catalogScanService.loadCache();
-      _tracks = await _storage.loadTracks();
+      _audioHandler.configureOutput(options);
+      await options.monitor(_networkChanged);
+      _applyFilters(await _storage.loadTracks());
       _invalidateLibraryCache();
       _playlists = await _storage.loadPlaylists();
       _playHistory = await _storage.loadPlayHistory();
@@ -1722,8 +2024,10 @@ class MusicController extends ChangeNotifier {
           StorageService.currentTagSchemaVersion) {
         unawaited(_migrateLibraryTrackTags());
       }
-      unawaited(_trimDownloads());
-      unawaited(autoScanCatalog());
+    }
+    unawaited(_prepareDownloads());
+    if (_onboardingCompleted && options.flag('startup') && !_disposed) {
+      unawaited(scanDeviceMusic(onlyNew: true));
     }
   }
 
@@ -1752,7 +2056,7 @@ class MusicController extends ChangeNotifier {
       _audioHandler.updateTracksMetadata(updatedById);
       _invalidateLibraryCache();
       await _migrateArtistOverrides();
-      await _storage.saveTracks(_tracks);
+      await _storage.saveTracks(_indexedTracks);
       await _storage.saveTagSchemaVersion(
         StorageService.currentTagSchemaVersion,
       );
@@ -1785,7 +2089,7 @@ class MusicController extends ChangeNotifier {
     _invalidateLibraryCache();
   }
 
-  Future<int> scanDeviceMusic() async {
+  Future<int> scanDeviceMusic({bool onlyNew = false}) async {
     if (_isScanning || _isDeletingTrack) return 0;
     _isScanning = true;
     _errorMessage = null;
@@ -1820,21 +2124,40 @@ class MusicController extends ChangeNotifier {
         return 0;
       }
 
-      final scanned = await _scanner.scanDirectories(dirs);
-      final addedCount = _mergeTracks(scanned);
-      await _storage.saveTracks(_tracks);
-      await _storage.saveTagSchemaVersion(
-        StorageService.currentTagSchemaVersion,
-      );
-      await pruneMissingTracks(withinFolders: dirs);
+      final List<AudioTrack> scanned;
+      Set<String>? unchanged;
+      if (onlyNew) {
+        scanned = await _scanner.scanNewFiles(
+          dirs,
+          _indexedTracks.map((t) => t.filePath).toSet(),
+        );
+      } else if (_indexedTracks.isEmpty) {
+        scanned = await _scanner.scanDirectories(dirs);
+      } else {
+        final delta = await _scanner.scanChanges(dirs, _indexedTracks);
+        scanned = delta.changed;
+        unchanged = delta.unchanged;
+      }
+      final addedCount = scanned.isEmpty ? 0 : _mergeTracks(scanned);
+      if (scanned.isNotEmpty) {
+        await _storage.saveTracks(_indexedTracks);
+        await _storage.saveTagSchemaVersion(
+          StorageService.currentTagSchemaVersion,
+        );
+      }
+      await pruneMissingTracks(withinFolders: dirs, knownPresent: unchanged);
 
       _isScanning = false;
       _viewState = _tracks.isEmpty
           ? LibraryViewState.empty
           : LibraryViewState.data;
       notifyListeners();
-      if (_tracks.isNotEmpty) {
-        unawaited(autoScanCatalog());
+      if (scanned.isNotEmpty && _tracks.isNotEmpty) {
+        unawaited(
+          autoScanCatalog(
+            importedPaths: scanned.map((t) => t.filePath).toSet(),
+          ),
+        );
       }
       return addedCount;
     } catch (_) {
@@ -1855,15 +2178,14 @@ class MusicController extends ChangeNotifier {
     try {
       final imported = await _scanner.importFiles();
       if (imported.isEmpty) return 0;
-      final addedCount = _mergeTracks(imported);
-      await _storage.saveTracks(_tracks);
+      final paths = <String>{};
+      final addedCount = _mergeTracks(imported, newPaths: paths);
+      await _storage.saveTracks(_indexedTracks);
       _viewState = _tracks.isEmpty
           ? LibraryViewState.empty
           : LibraryViewState.data;
       notifyListeners();
-      if (_tracks.isNotEmpty) {
-        unawaited(autoScanCatalog());
-      }
+      if (paths.isNotEmpty) unawaited(autoScanCatalog(importedPaths: paths));
       return addedCount;
     } catch (_) {
       return -1;
@@ -1886,17 +2208,19 @@ class MusicController extends ChangeNotifier {
     _isScanning = true;
     notifyListeners();
     try {
-      final scanned = await _scanner.scanDirectories([folder]);
-      final addedCount = _mergeTracks(scanned);
-      await _storage.saveTracks(_tracks);
+      final indexed = _indexedTracks;
+      final scanned = indexed.isEmpty
+          ? await _scanner.scanDirectories([folder])
+          : (await _scanner.scanChanges([folder], indexed)).changed;
+      final paths = scanned.map((track) => track.filePath).toSet();
+      final addedCount = scanned.isEmpty ? 0 : _mergeTracks(scanned);
+      if (scanned.isNotEmpty) await _storage.saveTracks(_indexedTracks);
       _isScanning = false;
       _viewState = _tracks.isEmpty
           ? LibraryViewState.empty
           : LibraryViewState.data;
       notifyListeners();
-      if (_tracks.isNotEmpty) {
-        unawaited(autoScanCatalog());
-      }
+      if (paths.isNotEmpty) unawaited(autoScanCatalog(importedPaths: paths));
       return addedCount;
     } catch (_) {
       _isScanning = false;
@@ -1905,13 +2229,14 @@ class MusicController extends ChangeNotifier {
     }
   }
 
-  int _mergeTracks(List<AudioTrack> incoming) {
-    final byPath = {for (final t in _tracks) t.filePath: t};
+  int _mergeTracks(List<AudioTrack> incoming, {Set<String>? newPaths}) {
+    final byPath = {for (final t in _indexedTracks) t.filePath: t};
     var added = 0;
     for (final track in incoming) {
       final existing = byPath[track.filePath];
       if (existing == null) {
         added++;
+        newPaths?.add(track.filePath);
         byPath[track.filePath] = track;
       } else {
         byPath[track.filePath] = track.copyWith(
@@ -1926,7 +2251,7 @@ class MusicController extends ChangeNotifier {
         );
       }
     }
-    _tracks = byPath.values.toList();
+    _applyFilters(byPath.values.toList());
     _invalidateLibraryCache();
     return added;
   }
@@ -2019,7 +2344,7 @@ class MusicController extends ChangeNotifier {
           ),
         )
         .toList();
-    await _storage.saveTracks(_tracks);
+    await _storage.saveTracks(_indexedTracks);
     await _storage.saveFavorites(_favoriteIds);
     await _storage.savePlaylists(_playlists);
     _viewState = _tracks.isEmpty
@@ -2029,10 +2354,11 @@ class MusicController extends ChangeNotifier {
   }
 
   Future<void> clearLibrary() async {
+    _filteredOut = [];
     _tracks = [];
     _invalidateLibraryCache();
     _watchedFolders = [];
-    await _storage.saveTracks(_tracks);
+    await _storage.saveTracks(_indexedTracks);
     await _storage.saveWatchedFolders(_watchedFolders);
     await _audioHandler.stop();
     _currentTrack = null;
@@ -2234,7 +2560,10 @@ class MusicController extends ChangeNotifier {
   // Playback controls
   /// Removes any indexed tracks whose underlying audio files were deleted from
   /// device storage, keeping favorites, playlists, and the active queue in sync.
-  Future<int> pruneMissingTracks({List<String>? withinFolders}) async {
+  Future<int> pruneMissingTracks({
+    List<String>? withinFolders,
+    Set<String>? knownPresent,
+  }) async {
     if (_isPruningMissing || _isDeletingTrack || _tracks.isEmpty) return 0;
     _isPruningMissing = true;
     try {
@@ -2255,6 +2584,10 @@ class MusicController extends ChangeNotifier {
 
       for (var i = 0; i < snapshot.length; i++) {
         final track = snapshot[i];
+        if (knownPresent?.contains(track.filePath) == true) {
+          anyExisting = true;
+          continue;
+        }
         final exists =
             track.filePath.isNotEmpty && await File(track.filePath).exists();
         if (exists) {
@@ -2302,7 +2635,7 @@ class MusicController extends ChangeNotifier {
     if (confirmedIds.isEmpty) return;
     _tracks = _tracks.where((t) => !confirmedIds.contains(t.id)).toList();
     _invalidateLibraryCache();
-    await _storage.saveTracks(_tracks);
+    await _storage.saveTracks(_indexedTracks);
 
     final prevFavLen = _favoriteIds.length;
     _favoriteIds.removeWhere(confirmedIds.contains);
@@ -2426,17 +2759,31 @@ class MusicController extends ChangeNotifier {
     _pendingPlaybackIndex = index;
     _pendingPlaybackDispatch = dispatch;
     final target = queue[index];
+    if (activate && _trackedSessionTrack != null)
+      _flushActivePlaySession(reset: true);
     if (_currentTrack?.id != target.id) {
       _currentTrack = target;
+      _streamWarmTimer?.cancel();
+      _streamWarmTimer = null;
+      _nextColorTimer?.cancel();
+      _nextColorTimer = null;
+      _edgeBlendToken++;
+      _pendingBlend = null;
+      final cachedPalette = _paletteService.getCachedPalette(target.artworkPath);
+      if (cachedPalette != null) {
+        _currentArtworkColors = cachedPalette;
+      } else if (target.artworkPath == null || target.artworkPath!.isEmpty) {
+        _currentArtworkColors = ArtworkPaletteService.defaultPalette;
+      }
       final cachedEdge = _paletteService.getCachedEdgeBlendColor(
         target.artworkPath,
       );
       _currentArtworkEdgeColor = cachedEdge;
+      _currentEdgeBlendSourceKey = null;
+      _syncTrackCanvasState(target, allowAsyncWork: false);
       _currentEdgeBlendPalette =
           _paletteService.getCachedEdgeBlendPalette(currentTallCanvasPath) ??
           _paletteService.getCachedEdgeBlendPalette(target.artworkPath);
-      _currentEdgeBlendSourceKey = null;
-      _syncCurrentTrackCanvasState(target);
     }
     _currentTrack = target;
     positionNotifier.value = Duration.zero;
@@ -2718,13 +3065,115 @@ class MusicController extends ChangeNotifier {
     return [seed, ...prioritized, ...fallback];
   }
 
+  bool _deferredRestore = false;
+  bool _isAppBackgrounded = false;
+  String? _deferredForegroundTrackId;
+  int _edgeBlendToken = 0;
+
+  bool get _isAppForeground {
+    if (_isAppBackgrounded) return false;
+    final state = WidgetsBinding.instance.lifecycleState;
+    return state == null || state == AppLifecycleState.resumed;
+  }
+
+  void loadDeferredTrack() {
+    final track = _currentTrack;
+    if (track == null) return;
+    if (_deferredRestore) {
+      unawaited(_onTrackActivated(track));
+      return;
+    }
+    if (_deferredForegroundTrackId == track.id && _isAppForeground) {
+      _resumeDeferredForegroundPrep();
+    }
+  }
+
+  void onAppBackgrounded() {
+    _isAppBackgrounded = true;
+    _streamWarmTimer?.cancel();
+    _streamWarmTimer = null;
+    _nextColorTimer?.cancel();
+    _nextColorTimer = null;
+    _edgeBlendToken++;
+    _pendingBlend = null;
+    if (_lyricsState == LyricsLoadState.loading && _currentTrack != null) {
+      _lyricsRequest++;
+      _deferredForegroundTrackId = _currentTrack!.id;
+    }
+    AnimatedCanvasCache.clearAll();
+  }
+
+  void _resumeDeferredForegroundPrep() {
+    if (_disposed || !_isAppForeground) return;
+    final track = _currentTrack;
+    if (track == null) return;
+    if (_deferredRestore) {
+      if (_isPlaying || AnimatedCanvasCache.isNowPlayingOpen) {
+        loadDeferredTrack();
+      }
+      return;
+    }
+    final hadDeferred = _deferredForegroundTrackId == track.id;
+    if (hadDeferred) {
+      _deferredForegroundTrackId = null;
+      _syncTrackCanvasState(track, immediatePrewarm: true);
+      _primeCover(track);
+      unawaited(_loadArtworkPalette(track));
+      unawaited(ensureArtistPhotosFetched(track.allArtists));
+      if (_animatedCanvasEnabled && track.album != 'Unknown Album') {
+        unawaited(
+          ensureAlbumAnimatedArtwork(
+            track.album,
+            track.artist,
+            sampleTrackTitle: track.title,
+          ),
+        );
+      }
+      if (_lyricsTrackId != track.id ||
+          _lyricsState == LyricsLoadState.loading) {
+        unawaited(_loadLyrics(track, allowOnline: _autoFetchLyrics));
+      }
+      notifyListeners();
+      return;
+    }
+    _syncTrackCanvasState(track, immediatePrewarm: true);
+  }
+
+  void prepareNowPlayingOpen() {
+    if (_disposed || !_isAppForeground) return;
+    _streamWarmTimer?.cancel();
+    _streamWarmTimer = null;
+    loadDeferredTrack();
+    if (_animatedCanvasEnabled) {
+      if (tallArtwork && _canPrepareStream && !currentMotionColorsReady) {
+        prepareStreamBlend();
+      }
+      AnimatedCanvasCache.prewarmForClosedPlayer(currentPreferredCanvasPath);
+    }
+  }
+
   Future<void> _onTrackActivated(AudioTrack track) async {
+    _deferredRestore =
+        _storage.downloadsDisabled &&
+        _restoringQueue &&
+        !_isPlaying &&
+        !AnimatedCanvasCache.isNowPlayingOpen;
+    if (_deferredRestore) return;
+    final foreground = _isAppForeground;
     // Immediate cheap in-memory updates so artwork colors and canvas stay snappy.
-    _syncCurrentTrackCanvasState(track);
+    _syncTrackCanvasState(track, allowAsyncWork: foreground);
     _trackLyricsOffsetMs = _storage.loadTrackLyricsOffsetMs(track.id);
-    final cachedPalette = _paletteService.getCachedPalette(track.artworkPath);
-    if (cachedPalette != null) {
-      _currentArtworkColors = cachedPalette;
+    if (foreground) {
+      _deferredForegroundTrackId = null;
+      _primeCover(track);
+    } else {
+      _deferredForegroundTrackId = track.id;
+      final cachedPalette = _paletteService.getCachedPalette(track.artworkPath);
+      if (cachedPalette != null) {
+        _currentArtworkColors = cachedPalette;
+      } else if (track.artworkPath == null || track.artworkPath!.isEmpty) {
+        _currentArtworkColors = ArtworkPaletteService.defaultPalette;
+      }
     }
     final cachedEdge = _paletteService.getCachedEdgeBlendColor(
       track.artworkPath,
@@ -2738,9 +3187,6 @@ class MusicController extends ChangeNotifier {
     if (cachedBlend != null && !currentMotionColorsReady) {
       _currentEdgeBlendPalette = cachedBlend;
     }
-    // Prewarm the active track's preferred cover immediately (zero 220ms wait)
-    // so auto-advance while Now Playing is closed opens instantaneously.
-    prewarmCurrentCanvasIfClosed();
 
     // Debounce heavy disk, network, palette extraction, and lyrics fetches so
     // rapidly spamming Next/Prev or tapping through songs never lags.
@@ -2754,8 +3200,7 @@ class MusicController extends ChangeNotifier {
 
   Future<void> _runDeferredTrackActivation(AudioTrack track, int token) async {
     if (token != _activationToken || _currentTrack?.id != track.id) return;
-    _flushActivePlaySession(reset: true);
-    _startPlaySession(track, 0);
+
     unawaited(
       _recordRecentPlay([
         if (track.album != 'Unknown Album')
@@ -2764,10 +3209,17 @@ class MusicController extends ChangeNotifier {
           _recentArtistKey(track.artist, track.primaryArtistId),
       ]),
     );
+    unawaited(_persistQueueState());
+
+    if (!_isAppForeground) {
+      _deferredForegroundTrackId = track.id;
+      return;
+    }
+
+    _deferredForegroundTrackId = null;
     unawaited(_loadArtworkPalette(track));
     unawaited(ensureArtistPhotosFetched(track.allArtists));
     if (_animatedCanvasEnabled && track.album != 'Unknown Album') {
-      prewarmCurrentCanvasIfClosed();
       unawaited(
         ensureAlbumAnimatedArtwork(
           track.album,
@@ -2776,13 +3228,20 @@ class MusicController extends ChangeNotifier {
         ),
       );
     }
-    unawaited(_persistQueueState());
     await _loadLyrics(track, allowOnline: _autoFetchLyrics);
   }
 
-  void _syncCurrentTrackCanvasState([AudioTrack? track]) {
+  void _syncCurrentTrackCanvasState([AudioTrack? track]) =>
+      _syncTrackCanvasState(track);
+
+  void _syncTrackCanvasState(
+    AudioTrack? track, {
+    bool allowAsyncWork = true,
+    bool immediatePrewarm = false,
+  }) {
     final active = track ?? _currentTrack;
     if (active == null) {
+      AnimatedCanvasCache.setPlayingSource(null);
       _customCanvasPath = null;
       _customCanvasFallbackUrl = null;
       _tallCanvasPath = null;
@@ -2790,6 +3249,10 @@ class MusicController extends ChangeNotifier {
       _tallCanvasBgColor = null;
       return;
     }
+    _paletteService.rememberStreamBlend(
+      currentTallCanvasPath,
+      currentTallCanvasFallbackUrl,
+    );
     _customCanvasPath = _resolveCanvasPath(active);
     _customCanvasFallbackUrl = _resolveCanvasFallbackUrl(active);
     final tall = _resolveTallMotionForTrack(active);
@@ -2797,6 +3260,7 @@ class MusicController extends ChangeNotifier {
     _tallCanvasFallbackUrl = tall.fallbackUrl;
     _tallCanvasBgColor = tall.bgColor;
     final nextCanvas = currentTallCanvasPath;
+    final foreground = _isAppForeground;
     if (nextCanvas != null &&
         nextCanvas.isNotEmpty &&
         !currentMotionColorsReady &&
@@ -2805,23 +3269,119 @@ class MusicController extends ChangeNotifier {
       if (cachedBlend != null) {
         _currentEdgeBlendPalette = cachedBlend;
         _currentEdgeBlendSourceKey = nextCanvas;
-      } else {
+      } else if (allowAsyncWork &&
+          foreground &&
+          (!_needsStreamBlend(nextCanvas) ||
+              AnimatedCanvasCache.isNowPlayingOpen)) {
         unawaited(_loadEdgeBlendPalette(active));
+      } else if (!foreground) {
+        _deferredForegroundTrackId = active.id;
       }
     }
     if (active.id == _currentTrack?.id) {
-      prewarmCurrentCanvasIfClosed();
+      if (allowAsyncWork && foreground) {
+        prewarmCurrentCanvasIfClosed(immediate: immediatePrewarm);
+      } else if (!foreground) {
+        _streamWarmTimer?.cancel();
+        _streamWarmTimer = null;
+        _nextColorTimer?.cancel();
+        _nextColorTimer = null;
+        AnimatedCanvasCache.setPlayingSource(null);
+        _deferredForegroundTrackId = active.id;
+      }
     }
   }
 
-  /// Keeps the current track's preferred local animated artwork prewarmed
+  Timer? _streamWarmTimer;
+  Timer? _nextColorTimer;
+
+  void _scheduleNextColor() {
+    _nextColorTimer?.cancel();
+    _nextColorTimer = null;
+    if (!_isPlaying || !_isAppForeground) return;
+    final id = _currentTrack?.id;
+    _nextColorTimer = Timer(const Duration(milliseconds: 550), () {
+      if (_disposed ||
+          !_isPlaying ||
+          id != _currentTrack?.id ||
+          !_isAppForeground)
+        return;
+      final list = queueTracks;
+      final idx = currentQueueIndex;
+      if (list.length < 2 || idx < 0 || idx >= list.length) return;
+      final next = list[(idx + 1) % list.length];
+      unawaited(_paletteService.extractPalette(next.artworkPath));
+      if (!_animatedCanvasEnabled) return;
+      final path = tallArtwork ? _nextMotionPath() : _resolveCanvasPath(next);
+      if (path == null || path == currentPreferredCanvasPath) return;
+      final remote = path.startsWith('https://');
+      if (remote && AnimatedCanvasCache.isNowPlayingOpen) {
+        AnimatedCanvasCache.prewarmLocal(path, allowStream: true);
+      }
+      if (!tallArtwork) return;
+      if (_needsStreamBlend(path)) {
+        unawaited(_readStreamBlend(path));
+      } else if (!remote) {
+        unawaited(
+          _paletteService.extractEdgeBlendPalette(
+            canvasPath: path,
+            artworkPath: next.artworkPath,
+          ),
+        );
+      }
+    });
+  }
+
+  /// Keeps the current track's preferred animated artwork prewarmed
   /// paused at frame 0 while Now Playing is closed so opening it is instant.
-  void prewarmCurrentCanvasIfClosed() {
-    if (!_animatedCanvasEnabled || AnimatedCanvasCache.isNowPlayingOpen) return;
-    final preferred = currentPreferredCanvasPath;
-    if (preferred != null && preferred.isNotEmpty) {
-      AnimatedCanvasCache.prewarmForClosedPlayer(preferred);
+  void prewarmCurrentCanvasIfClosed({bool immediate = false}) {
+    if (!_isAppForeground) {
+      _streamWarmTimer?.cancel();
+      _streamWarmTimer = null;
+      _nextColorTimer?.cancel();
+      _nextColorTimer = null;
+      AnimatedCanvasCache.setPlayingSource(null);
+      return;
     }
+    AnimatedCanvasCache.setPlayingSource(
+      _animatedCanvasEnabled && _isPlaying ? currentPreferredCanvasPath : null,
+    );
+    _scheduleNextColor();
+    _streamWarmTimer?.cancel();
+    _streamWarmTimer = null;
+    if (!_animatedCanvasEnabled) {
+      AnimatedCanvasCache.releasePrewarm();
+      return;
+    }
+    if (tallArtwork && _canPrepareStream && !currentMotionColorsReady) {
+      prepareStreamBlend();
+    }
+    if (AnimatedCanvasCache.isNowPlayingOpen) return;
+    final preferred = currentPreferredCanvasPath;
+    if (preferred == null || preferred.isEmpty) {
+      AnimatedCanvasCache.releasePrewarm();
+      return;
+    }
+    final isRemote = preferred.startsWith('https://');
+    // Only the playing song may stream over the network while closed.
+    if (isRemote && !_isPlaying) return;
+    if (immediate) {
+      AnimatedCanvasCache.prewarmForClosedPlayer(preferred);
+      return;
+    }
+    // Debounce both local and remote prewarming so rapid skips settle first.
+    _streamWarmTimer = Timer(const Duration(milliseconds: 140), () {
+      _streamWarmTimer = null;
+      if (_disposed ||
+          !_isAppForeground ||
+          !_animatedCanvasEnabled ||
+          AnimatedCanvasCache.isNowPlayingOpen ||
+          (isRemote && !_isPlaying) ||
+          currentPreferredCanvasPath != preferred) {
+        return;
+      }
+      AnimatedCanvasCache.prewarmForClosedPlayer(preferred);
+    });
   }
 
   ({
@@ -2926,7 +3486,10 @@ class MusicController extends ChangeNotifier {
     String artistName, {
     String? sampleTrackTitle,
   }) async {
-    if (!_canUseAlbumNameCatalog(albumName, artistName) ||
+    if (_storage.motionRemoved(
+          CatalogScanService.albumKey(albumName, artistName),
+        ) ||
+        !_canUseAlbumNameCatalog(albumName, artistName) ||
         albumName.trim().isEmpty ||
         albumName.trim().toLowerCase() == 'unknown album') {
       return;
@@ -3053,6 +3616,10 @@ class MusicController extends ChangeNotifier {
   ];
 
   String? _resolveSidecarCanvasPath(AudioTrack track) {
+    if (_storage.motionRemoved(
+      CatalogScanService.albumKey(track.album, track.artist),
+    ))
+      return null;
     final filePath = track.filePath;
     if (filePath.isEmpty) return null;
     if (_sidecarCanvasCache.containsKey(filePath)) {
@@ -3134,7 +3701,8 @@ class MusicController extends ChangeNotifier {
 
     final localPath = cached.animatedArtworkPath;
     final streamUrl = cached.animatedArtworkStreamUrl;
-    final validStream = streamUrl != null && streamUrl.isNotEmpty
+    final validStream =
+        options.online && streamUrl != null && streamUrl.isNotEmpty
         ? streamUrl
         : null;
 
@@ -3216,7 +3784,8 @@ class MusicController extends ChangeNotifier {
     final bgColor = _parseHexColor(cached.tallAnimatedArtworkBgColor);
     final localPath = cached.tallAnimatedArtworkPath;
     final streamUrl = cached.tallAnimatedArtworkStreamUrl;
-    final validStream = streamUrl != null && streamUrl.isNotEmpty
+    final validStream =
+        options.online && streamUrl != null && streamUrl.isNotEmpty
         ? streamUrl
         : null;
 
@@ -3260,8 +3829,52 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool _needsStreamBlend(String? path) =>
+      (_storage.downloadsDisabled || _storage.cacheFull) &&
+      path != null &&
+      path.startsWith('https://');
+
+  bool get _canPrepareStream =>
+      _isAppForeground &&
+      (AnimatedCanvasCache.isNowPlayingOpen || _isPlaying);
+
+  void prepareStreamBlend() {
+    if (!_isAppForeground) return;
+    if (AnimatedCanvasCache.isNowPlayingOpen) _scheduleNextColor();
+    final track = _currentTrack;
+    if (track != null && _needsStreamBlend(currentTallCanvasPath)) {
+      // Keep the existing blend on reopen, even after a failed network sample.
+      if (currentMotionColorsReady) return;
+      unawaited(_loadEdgeBlendPalette(track));
+    }
+  }
+
+  Future<EdgeBlendPalette?> _readStreamBlend(String source) =>
+      _paletteService.prepareSample(source, () async {
+        final asset = await _catalogScanService.motionFrameSource(source);
+        if (_disposed ||
+            !_animatedCanvasEnabled ||
+            !tallArtwork ||
+            !_canPrepareStream ||
+            (currentTallCanvasPath != source &&
+                (!_isPlaying || _nextMotionPath() != source)))
+          return null;
+        return asset;
+      });
+
   Future<void> _loadEdgeBlendPalette(AudioTrack track) async {
+    if (_disposed) return;
+    if (!_isAppForeground) {
+      if (_currentTrack?.id == track.id) {
+        _deferredForegroundTrackId = track.id;
+      }
+      return;
+    }
     final canvasPath = currentTallCanvasPath;
+    final streaming = _needsStreamBlend(canvasPath);
+    if (streaming &&
+        (!tallArtwork || !_animatedCanvasEnabled || !_canPrepareStream))
+      return;
     final sourceKey = canvasPath ?? track.artworkPath ?? track.id;
     if (_currentEdgeBlendSourceKey == sourceKey &&
         _currentEdgeBlendPalette != null) {
@@ -3270,28 +3883,47 @@ class MusicController extends ChangeNotifier {
     final request = (track.id, track.artworkPath, canvasPath);
     if (_pendingBlend == request) return;
     _pendingBlend = request;
+    final token = ++_edgeBlendToken;
     try {
       final fallback =
           _tallCanvasBgColor ??
           _currentArtworkEdgeColor ??
           ArtworkPaletteService.defaultPalette.last;
-      final blend = await _paletteService
-          .extractEdgeBlendPalette(
-            canvasPath: canvasPath,
-            artworkPath: track.artworkPath,
-            fallbackColor: fallback,
-          )
-          .timeout(
-            const Duration(seconds: 2),
-            onTimeout: () => EdgeBlendPalette.fromSingleColor(fallback),
-          );
+      final sampled = streaming
+          ? await _readStreamBlend(canvasPath!)
+                .timeout(const Duration(seconds: 6), onTimeout: () => null)
+          : null;
+      if (_disposed || token != _edgeBlendToken || !_isAppForeground) {
+        if (!_isAppForeground && _currentTrack?.id == track.id) {
+          _deferredForegroundTrackId = track.id;
+        }
+        return;
+      }
+      final blend =
+          sampled ??
+          await _paletteService
+              .extractEdgeBlendPalette(
+                canvasPath: canvasPath,
+                artworkPath: track.artworkPath,
+                fallbackColor: fallback,
+              )
+              .timeout(
+                const Duration(seconds: 2),
+                onTimeout: () => EdgeBlendPalette.fromSingleColor(fallback),
+              );
       if (!_disposed &&
+          token == _edgeBlendToken &&
           _pendingBlend == request &&
+          _isAppForeground &&
           _currentTrack?.id == track.id &&
           _currentTrack?.artworkPath == track.artworkPath &&
           currentTallCanvasPath == canvasPath) {
         _currentEdgeBlendPalette = blend;
         _currentEdgeBlendSourceKey = sourceKey;
+        _paletteService.rememberStreamBlend(
+          canvasPath,
+          currentTallCanvasFallbackUrl,
+        );
         notifyListeners();
       }
     } finally {
@@ -3299,13 +3931,55 @@ class MusicController extends ChangeNotifier {
     }
   }
 
+  void _primeCover(AudioTrack track) {
+    final path = track.artworkPath;
+    if (path == null || path.isEmpty) {
+      _currentArtworkColors = ArtworkPaletteService.defaultPalette;
+      return;
+    }
+    final cached = _paletteService.getCachedPalette(path);
+    if (cached != null) {
+      _currentArtworkColors = cached;
+      return;
+    }
+    if (!_isAppForeground) {
+      if (_currentTrack?.id == track.id) {
+        _deferredForegroundTrackId = track.id;
+      }
+      return;
+    }
+    unawaited(
+      _paletteService.extractPalette(path).then((colors) {
+        if (!_disposed &&
+            _isAppForeground &&
+            _currentTrack?.artworkPath == path &&
+            !identical(colors, _currentArtworkColors)) {
+          _currentArtworkColors = colors;
+          notifyListeners();
+        }
+      }),
+    );
+  }
+
   Future<void> _loadArtworkPalette(AudioTrack track) async {
+    if (_disposed) return;
+    if (!_isAppForeground) {
+      if (_currentTrack?.id == track.id) {
+        _deferredForegroundTrackId = track.id;
+      }
+      return;
+    }
     // Video frame extraction can take longer than decoding the static cover.
     final colors = await _paletteService.extractPalette(track.artworkPath);
     if (_disposed ||
+        !_isAppForeground ||
         _currentTrack?.id != track.id ||
-        _currentTrack?.artworkPath != track.artworkPath)
+        _currentTrack?.artworkPath != track.artworkPath) {
+      if (!_isAppForeground && _currentTrack?.id == track.id) {
+        _deferredForegroundTrackId = track.id;
+      }
       return;
+    }
     _currentArtworkColors = colors;
     notifyListeners();
     unawaited(_loadMiniPlayerAlbumTint(track));
@@ -3314,9 +3988,14 @@ class MusicController extends ChangeNotifier {
       track.artworkPath,
     );
     if (_disposed ||
+        !_isAppForeground ||
         _currentTrack?.id != track.id ||
-        _currentTrack?.artworkPath != track.artworkPath)
+        _currentTrack?.artworkPath != track.artworkPath) {
+      if (!_isAppForeground && _currentTrack?.id == track.id) {
+        _deferredForegroundTrackId = track.id;
+      }
       return;
+    }
     _currentArtworkEdgeColor = edgeColor;
     notifyListeners();
     await _loadEdgeBlendPalette(track);
@@ -3931,7 +4610,7 @@ class MusicController extends ChangeNotifier {
         await _storage.saveCustomAlbumReleaseYear(key, null);
       }
     }
-    await _storage.saveTracks(_tracks);
+    await _storage.saveTracks(_indexedTracks);
     _invalidateLibraryCache();
     if (_currentTrack case final current?) {
       if (updatedById.containsKey(current.id)) {
@@ -4147,7 +4826,7 @@ class MusicController extends ChangeNotifier {
     _tracks = _tracks.map((track) => updatedById[track.id] ?? track).toList();
     _invalidateLibraryCache();
     _audioHandler.updateTracksMetadata(updatedById);
-    await _storage.saveTracks(_tracks);
+    await _storage.saveTracks(_indexedTracks);
     if (albumChanged || artistChanged) {
       await _catalogScanService.invalidateAlbum(oldAlbum, oldArtist);
       await _catalogScanService.invalidateAlbum(trimmedAlbum, trimmedArtist);
@@ -4293,7 +4972,7 @@ class MusicController extends ChangeNotifier {
     _tracks = _tracks.map((track) => updatedById[track.id] ?? track).toList();
     _invalidateLibraryCache();
     _audioHandler.updateTracksMetadata(updatedById);
-    await _storage.saveTracks(_tracks);
+    await _storage.saveTracks(_indexedTracks);
     notifyListeners();
     return (
       wroteFile: fileWritten,
@@ -4378,7 +5057,7 @@ class MusicController extends ChangeNotifier {
       }
       _invalidateLibraryCache();
       _audioHandler.updateTracksMetadata(updatedById);
-      await _storage.saveTracks(_tracks);
+      await _storage.saveTracks(_indexedTracks);
 
       if (oldKey != newKey) {
         final oldPhoto = _storage.loadCustomArtistPhoto(oldKey);
@@ -4475,7 +5154,7 @@ class MusicController extends ChangeNotifier {
     _audioHandler.updateTracksMetadata(updates);
     _invalidateLibraryCache();
     _syncCurrentTrackCanvasState();
-    await _storage.saveTracks(tracks);
+    await _storage.saveTracks(_indexedTracks);
     notifyListeners();
     return id;
   }
@@ -4529,12 +5208,51 @@ class MusicController extends ChangeNotifier {
 
   /// Automatically verifies release types and
   /// genres for albums and artists in the background, caching results to disk.
-  Future<void> autoScanCatalog({bool forceRefresh = false}) async {
-    if (_tracks.isEmpty) return;
+  Future<void> autoScanCatalog({
+    bool forceRefresh = false,
+    Set<String>? importedPaths,
+  }) async {
+    if (_tracks.isEmpty || _disposed || !options.online) return;
     if (_isScanningCatalog) {
+      // Merge overlapping imports. A pending library-wide scan covers them all.
+      if (_pendingCatalogRefresh == null) {
+        _pendingCatalogPaths = importedPaths?.toSet();
+      } else if (importedPaths == null) {
+        _pendingCatalogPaths = null;
+      } else {
+        _pendingCatalogPaths?.addAll(importedPaths);
+      }
       _pendingCatalogRefresh =
           forceRefresh || (_pendingCatalogRefresh ?? false);
       return;
+    }
+
+    try {
+      await _storage.runCatalogScan(
+        () => _scanCatalog(forceRefresh, importedPaths),
+      );
+    } finally {
+      await _catalogScanService.flushChanges();
+    }
+  }
+
+  Future<void> _scanCatalog(
+    bool forceRefresh,
+    Set<String>? importedPaths,
+  ) async {
+    bool stopped() => _disposed || !options.online;
+    final now = DateTime.now();
+    _catalogRetryAfter.removeWhere((_, until) => !until.isAfter(now));
+    bool canRetry(String key) =>
+        forceRefresh || !_catalogRetryAfter.containsKey(key);
+    void recordResult(String key, bool complete) {
+      if (complete || stopped()) {
+        _catalogRetryAfter.remove(key);
+      } else {
+        _catalogRetryAfter[key] = DateTime.now().add(
+          const Duration(minutes: 10),
+        );
+      }
     }
 
     _isScanningCatalog = true;
@@ -4545,8 +5263,10 @@ class MusicController extends ChangeNotifier {
 
       final albumSeeds =
           <String, ({String album, String artist, String sampleTitle})>{};
-      final artistSeeds = <String>{};
+      final artistSeeds = <String, AudioTrack>{};
       for (final track in _tracks) {
+        if (importedPaths != null && !importedPaths.contains(track.filePath))
+          continue;
         final albumKey = CatalogScanService.albumKey(track.album, track.artist);
         albumSeeds.putIfAbsent(
           albumKey,
@@ -4561,7 +5281,9 @@ class MusicController extends ChangeNotifier {
         for (final name in names) {
           final cleaned = name.trim();
           if (cleaned.isNotEmpty && cleaned.toLowerCase() != 'unknown artist') {
-            artistSeeds.add(cleaned);
+            if (cleaned == track.artist || !artistSeeds.containsKey(cleaned)) {
+              artistSeeds[cleaned] = track;
+            }
           }
         }
       }
@@ -4580,7 +5302,13 @@ class MusicController extends ChangeNotifier {
         notifyListeners();
       }
 
-      for (final seed in albumSeeds.values) {
+      var visited = 0;
+      for (final entry in albumSeeds.entries) {
+        final seed = entry.value;
+        final metaKey = 'album:${entry.key}';
+        final motionKey = 'motion:${entry.key}';
+        if (++visited % 32 == 0) await Future<void>.delayed(Duration.zero);
+        if (stopped()) return;
         if (!_canUseAlbumNameCatalog(seed.album, seed.artist)) continue;
         var cached = _catalogScanService.getCachedAlbum(
           seed.album,
@@ -4588,11 +5316,9 @@ class MusicController extends ChangeNotifier {
         );
         final needsMetadataRefresh =
             cached == null ||
-            cached.releaseDate == null ||
-            cached.albumArtists.isEmpty ||
             cached.releaseTypeScanVersion <
                 CatalogScanService.currentReleaseTypeScanVersion;
-        if (forceRefresh || needsMetadataRefresh) {
+        if ((forceRefresh || needsMetadataRefresh) && canRetry(metaKey)) {
           final metaCtx = _albumScanContext(
             seed.album,
             seed.artist,
@@ -4611,16 +5337,33 @@ class MusicController extends ChangeNotifier {
                 forceRefresh: cached != null,
               ) ??
               cached;
+          recordResult(
+            metaKey,
+            cached != null &&
+                cached.releaseTypeScanVersion >=
+                    CatalogScanService.currentReleaseTypeScanVersion,
+          );
           if (cached != null) {
             catalogChanged = true;
           }
         }
 
+        if (stopped()) return;
+        for (final name in cached?.albumArtists ?? const <String>[]) {
+          final sample = artistSeeds[seed.artist];
+          if (sample != null && name.trim().isNotEmpty) {
+            artistSeeds.putIfAbsent(name.trim(), () => sample);
+          }
+        }
+        if (!_storage.canScanMedia) {
+          publishCatalogUpdates();
+          continue;
+        }
         final refreshMotion = CatalogScanService.needsAnimatedArtworkRefresh(
           cached,
           quality: animatedArtworkQuality,
         );
-        if (forceRefresh || refreshMotion) {
+        if ((forceRefresh || refreshMotion) && canRetry(motionKey)) {
           final motionCtx = _albumScanContext(
             seed.album,
             seed.artist,
@@ -4629,19 +5372,29 @@ class MusicController extends ChangeNotifier {
           final hadMotionBefore =
               (cached?.animatedArtworkPath?.isNotEmpty ?? false) ||
               (cached?.animatedArtworkStreamUrl?.isNotEmpty ?? false);
-          final motionPath = await _catalogScanService
-              .scanAppleMusicAnimatedArtwork(
-                album: seed.album,
-                artist: seed.artist,
-                allArtists: motionCtx.allArtists,
-                releaseType: motionCtx.releaseType ?? cached?.releaseType,
-                releaseYear: motionCtx.releaseYear ?? cached?.releaseDate?.year,
-                localTrackCount: motionCtx.localTrackCount,
-                expectedTrackTotal: motionCtx.expectedTrackTotal,
-                sampleTrackTitle: motionCtx.sampleTrackTitle,
-                trackTitles: motionCtx.trackTitles,
-                forceRefresh: forceRefresh || (cached != null && refreshMotion),
-              );
+          final motionPath = await _storage.runDownloadScan(
+            () => _catalogScanService.scanAppleMusicAnimatedArtwork(
+              album: seed.album,
+              artist: seed.artist,
+              allArtists: motionCtx.allArtists,
+              releaseType: motionCtx.releaseType ?? cached?.releaseType,
+              releaseYear: motionCtx.releaseYear ?? cached?.releaseDate?.year,
+              localTrackCount: motionCtx.localTrackCount,
+              expectedTrackTotal: motionCtx.expectedTrackTotal,
+              sampleTrackTitle: motionCtx.sampleTrackTitle,
+              trackTitles: motionCtx.trackTitles,
+              forceRefresh: forceRefresh || (cached != null && refreshMotion),
+            ),
+          );
+          if (_storage.canScanMedia) {
+            recordResult(
+              motionKey,
+              !CatalogScanService.needsAnimatedArtworkRefresh(
+                _catalogScanService.getCachedAlbum(seed.album, seed.artist),
+                quality: animatedArtworkQuality,
+              ),
+            );
+          }
           if (motionPath != null || hadMotionBefore) {
             catalogChanged = true;
             if (_currentTrack != null &&
@@ -4653,46 +5406,93 @@ class MusicController extends ChangeNotifier {
         }
 
         publishCatalogUpdates();
-        await Future<void>.delayed(const Duration(milliseconds: 120));
       }
 
-      for (final artistName in artistSeeds) {
-        if (!_canUseNameCatalog(artistName, null)) continue;
+      for (final artistName in artistSeeds.keys) {
+        if (stopped()) return;
+        // An album credit may have no corresponding track artist in this
+        // library. Look up its genre, but never merge distinct local IDs.
+        final hasLocalArtist = _canUseNameCatalog(artistName, null);
+        if (!hasLocalArtist) {
+          final name = AudioTrack.normalizeArtistName(artistName);
+          if (_allArtistGroups.any(
+            (a) => AudioTrack.normalizeArtistName(a.name) == name,
+          ))
+            continue;
+        }
         final cached = _catalogScanService.getCachedArtist(artistName);
         final hasPhoto =
+            _storage.canScanMedia &&
             cached?.imagePath != null &&
             cached!.imagePath!.isNotEmpty &&
             await File(cached.imagePath!).exists();
         final needsAppleMusicUpgrade =
             cached != null &&
             cached.imageVersion < CatalogScanService.currentArtistImageVersion;
-        if (!forceRefresh &&
-            cached != null &&
-            hasPhoto &&
-            !needsAppleMusicUpgrade) {
+        if (stopped()) return;
+        final needsPhoto =
+            hasLocalArtist &&
+            _storage.canScanMedia &&
+            (forceRefresh ||
+                cached == null ||
+                needsAppleMusicUpgrade ||
+                (!hasPhoto && cached.imagePath?.isNotEmpty == true));
+        if (!needsPhoto &&
+            !forceRefresh &&
+            (cached?.genres.isNotEmpty ?? false))
           continue;
+        final nameKey = CatalogScanService.artistKey(artistName);
+        final artistKey = needsPhoto ? 'photo:$nameKey' : 'genre:$nameKey';
+        if (!canRetry(artistKey)) continue;
+        final sample = artistSeeds[artistName];
+        final res = needsPhoto
+            ? await _storage.runDownloadScan(
+                () => _catalogScanService.scanArtistProfile(
+                  artist: artistName,
+                  sampleTrackTitle: sample?.title,
+                  sampleAlbum: sample?.album,
+                  forceRefresh: forceRefresh || needsAppleMusicUpgrade,
+                ),
+              )
+            : await _catalogScanService.scanArtistGenre(
+                artist: artistName,
+                forceRefresh: forceRefresh,
+              );
+        if (!needsPhoto || _storage.canScanMedia) {
+          recordResult(
+            artistKey,
+            res != null &&
+                res.genres.isNotEmpty &&
+                (!needsPhoto ||
+                    res.imageVersion >=
+                        CatalogScanService.currentArtistImageVersion),
+          );
+          if (needsPhoto && (res == null || res.genres.isEmpty)) {
+            recordResult('genre:$nameKey', false);
+          }
         }
-        final sample = _sampleTrackForArtist(artistName);
-        final res = await _catalogScanService.scanArtistProfile(
-          artist: artistName,
-          sampleTrackTitle: sample?.title,
-          sampleAlbum: sample?.album,
-          forceRefresh: forceRefresh || needsAppleMusicUpgrade,
-        );
         if (res != null) {
           catalogChanged = true;
           publishCatalogUpdates();
         }
-        await Future<void>.delayed(const Duration(milliseconds: 120));
       }
     } finally {
       _isScanningCatalog = false;
-      final pendingRefresh = _pendingCatalogRefresh;
+      final pendingRefresh = stopped() ? null : _pendingCatalogRefresh;
+      final pendingPaths = _pendingCatalogPaths;
+      _pendingCatalogPaths = null;
       _pendingCatalogRefresh = null;
-      _invalidateCatalogViews();
-      notifyListeners();
-      if (pendingRefresh != null) {
-        unawaited(autoScanCatalog(forceRefresh: pendingRefresh));
+      if (!_disposed) {
+        _invalidateCatalogViews();
+        notifyListeners();
+        if (pendingRefresh != null) {
+          unawaited(
+            autoScanCatalog(
+              forceRefresh: pendingRefresh,
+              importedPaths: pendingPaths,
+            ),
+          );
+        }
       }
     }
   }
@@ -4781,6 +5581,10 @@ class MusicController extends ChangeNotifier {
       albumName,
       artistName,
       sampleTrackTitle: sampleTrackTitle,
+    );
+    await _storage.setMotionRemoved(
+      CatalogScanService.albumKey(albumName, artistName),
+      false,
     );
     final path = await _catalogScanService.scanAppleMusicAnimatedArtwork(
       album: albumName,
@@ -4996,20 +5800,15 @@ class MusicController extends ChangeNotifier {
 
   Future<void> setAnimatedCanvasEnabled(bool value) async {
     _animatedCanvasEnabled = value;
+    if (!value) {
+      _streamWarmTimer?.cancel();
+      _streamWarmTimer = null;
+      _nextColorTimer?.cancel();
+      _nextColorTimer = null;
+      AnimatedCanvasCache.clearAll();
+    }
     await _storage.saveAnimatedCanvasEnabled(value);
     if (value) _refreshCurrentAnimatedArtwork();
-    notifyListeners();
-  }
-
-  Future<void> setAnimatedArtworkQuality(int quality) async {
-    if (!StorageService.animatedArtworkQualities.contains(quality) ||
-        quality == animatedArtworkQuality) {
-      return;
-    }
-    await _storage.saveAnimatedArtworkQuality(quality);
-    _invalidateFileCaches();
-    AnimatedCanvasCache.clearAll();
-    _refreshCurrentAnimatedArtwork();
     notifyListeners();
   }
 
@@ -5079,11 +5878,7 @@ class MusicController extends ChangeNotifier {
       await _storage.clearSavedQueueState();
       return;
     }
-    final currentId = _currentTrack?.id;
-    var idx = currentId == null
-        ? 0
-        : tracks.indexWhere((t) => t.id == currentId);
-    if (idx < 0) idx = 0;
+    final idx = (_audioHandler.currentIndex ?? 0).clamp(0, tracks.length - 1);
     await _storage.saveQueueState(
       trackIds: tracks.map((t) => t.id).toList(),
       index: idx,
@@ -5229,7 +6024,11 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> onAppResumed() => _audioHandler.restoreFullVolumeAndFocus();
+  Future<void> onAppResumed() {
+    _isAppBackgrounded = false;
+    _resumeDeferredForegroundPrep();
+    return _audioHandler.restoreFullVolumeAndFocus();
+  }
 
   Future<void> togglePlayPause() async {
     final restoration = _queueRestoration;
@@ -5250,21 +6049,25 @@ class MusicController extends ChangeNotifier {
     if (_audioHandler.isPlaybackRunning) {
       try {
         await _audioHandler.pause();
-      } on TimeoutException {
-        // The handler still records the pause intent if the decoder stalls.
+      } catch (_) {
+        // The handler still records the pause intent and clears loading if stalled.
       }
       return;
     }
     if (!_audioHandler.hasLoadedAudio && !_audioHandler.isMutatingQueue) {
-      final track = _currentTrack;
+      final track = _currentTrack ?? _audioHandler.currentTrack;
       if (track == null) return;
+      _currentTrack = track;
       final queue = _audioHandler.currentTracks;
       final index = queue.indexWhere((item) => item.id == track.id);
+      final resumePos = positionNotifier.value > Duration.zero
+          ? positionNotifier.value
+          : _audioHandler.livePosition;
       try {
         await _audioHandler.playTrackList(
           index < 0 ? [track] : queue,
           initialIndex: index < 0 ? 0 : index,
-          initialPosition: positionNotifier.value,
+          initialPosition: resumePos,
         );
       } catch (_) {
         unawaited(pruneMissingTracks());
@@ -5289,9 +6092,7 @@ class MusicController extends ChangeNotifier {
       await _audioHandler.skipToNext();
       return;
     }
-    final index =
-        _pendingPlaybackIndex ??
-        queue.indexWhere((track) => track.id == _currentTrack?.id);
+    final index = currentQueueIndex;
     final next = (max(0, index) + 1) % queue.length;
     _scheduleTrackSwitch(
       queue,
@@ -5306,11 +6107,7 @@ class MusicController extends ChangeNotifier {
       await _audioHandler.skipToPrevious();
       return;
     }
-    final index = max(
-      0,
-      _pendingPlaybackIndex ??
-          queue.indexWhere((track) => track.id == _currentTrack?.id),
-    );
+    final index = max(0, currentQueueIndex);
     final restart = positionNotifier.value > const Duration(seconds: 3);
     final previous = restart ? index : max(0, index - 1);
     _scheduleTrackSwitch(
@@ -5438,9 +6235,15 @@ class MusicController extends ChangeNotifier {
 
   @override
   void dispose() {
+    AnimatedCanvasCache.clearAll();
+    _flushActivePlaySession(reset: true);
+    _audioHandler.onNaturalEnd = null;
+    _audioHandler.onHistorySeek = null;
+    _audioHandler.onBeforeTaskRemoved = null;
+    rewindProgress.dispose();
     _disposed = true;
-    _cacheTimer?.cancel();
-    _storage.onDownloadCached = null;
+    _streamWarmTimer?.cancel();
+    _nextColorTimer?.cancel();
     _audioDispatchToken++;
     _activationToken++;
     _audioDispatchTimer?.cancel();

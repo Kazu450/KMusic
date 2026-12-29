@@ -149,6 +149,43 @@ class ArtworkPaletteService {
     'com.kazu.music/media_scanner',
   );
 
+  static const _streamChannel = MethodChannel('com.kazu.music/motion_frame');
+
+  // Only colors are retained in memory. Reuse an exact local sample when
+  // disabling the cache turns the same artwork into a streaming URL.
+  void rememberStreamBlend(String? path, String? stream) {
+    final palette = getCachedEdgeBlendPalette(path);
+    if (palette != null && stream != null && _isRemoteUrl(stream)) {
+      _edgePaletteCache[stream] = palette;
+    }
+  }
+
+  final _pendingSamples = <String, Future<EdgeBlendPalette?>>{};
+
+  Future<EdgeBlendPalette?> prepareSample(String source, Future<Uri?> Function() resolve) {
+    final cached = _edgePaletteCache[source];
+    if (cached != null) return Future.value(cached);
+    return _pendingSamples.putIfAbsent(source, () async {
+      try {
+        final asset = await resolve();
+        return asset == null ? null : await streamBlend(source, asset);
+      } catch (_) {
+        return null;
+      } finally {
+        _pendingSamples.remove(source);
+      }
+    });
+  }
+
+  Future<EdgeBlendPalette?> streamBlend(String stream, Uri asset) async {
+    final cached = _edgePaletteCache[stream];
+    if (cached != null) return cached;
+    if (asset.scheme != 'https') return null;
+    final frame = await _decodeVideoFrameRgba(asset.toString(), streaming:true);
+    if (frame == null) return null;
+    return _edgePaletteCache[stream] = edgeBlendPaletteFromRgba(frame.rgba,frame.width,frame.height);
+  }
+
   final Map<String, List<Color>> _cache = {};
   final Map<String, Color> _edgeCache = {};
   final Map<String, EdgeBlendPalette> _edgePaletteCache = {};
@@ -367,11 +404,12 @@ class ArtworkPaletteService {
   }
 
   Future<({List<int> rgba, int width, int height})?> _decodeVideoFrameRgba(
-    String path,
+    String path, {bool streaming = false}
   ) async {
-    if (!Platform.isAndroid || _isRemoteUrl(path)) return null;
+    if (!streaming && (!Platform.isAndroid || _isRemoteUrl(path))) return null;
     try {
-      final raw = await _nativeChannel.invokeMapMethod<String, dynamic>(
+      final channel = streaming ? _streamChannel : _nativeChannel;
+      final raw = await channel.invokeMapMethod<String, dynamic>(
         'extractVideoFrameRgba',
         {'path': path},
       );
@@ -503,12 +541,15 @@ class ArtworkPaletteService {
     return _cache[artworkPath];
   }
 
-  Future<List<Color>> extractPalette(String? artworkPath) async {
-    if (artworkPath == null || artworkPath.isEmpty) {
-      return defaultPalette;
-    }
-    final cached = _cache[artworkPath];
-    if (cached != null) return cached;
+  final _pendingColors=<String,Future<List<Color>>>{};
+  Future<List<Color>> extractPalette(String? artworkPath) {
+    if(artworkPath==null || artworkPath.isEmpty)return Future.value(defaultPalette);
+    final cached=_cache[artworkPath];
+    if(cached!=null)return Future.value(cached);
+    return _pendingColors.putIfAbsent(artworkPath,()=>_decodePalette(artworkPath).whenComplete((){_pendingColors.remove(artworkPath);}));
+  }
+  Future<List<Color>> _decodePalette(String artworkPath) async {
+
 
     try {
       final file = File(artworkPath);

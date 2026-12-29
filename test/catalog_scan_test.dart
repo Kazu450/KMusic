@@ -89,6 +89,134 @@ void main() {
   }
 
   group('CatalogScanService', () {
+    test('symbol album searches keep artist and edition checks', () {
+      const url = 'https://music.apple.com/us/album/deluxe/1193701079';
+      final body = jsonEncode({
+        'results': [
+          {
+            'collectionName': '÷ (Deluxe)',
+            'artistName': 'Ed Sheeran',
+            'trackCount': 16,
+            'collectionViewUrl': url,
+          },
+        ],
+      });
+      List<String> match(String album, {String artist = 'Ed Sheeran'}) =>
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            body,
+            album: album,
+            artist: artist,
+          );
+      for (final name in ['÷ (Deluxe)', 'Divide (Deluxe)', 'Devide (Deluxe)']) {
+        expect(match(name), [url]);
+      }
+      expect(match('Divide'), isEmpty);
+      expect(match('= (Deluxe)'), isEmpty);
+      expect(match('Divide (Deluxe)', artist: 'Other'), isEmpty);
+      for (final pair in {
+        '+': 'Plus',
+        '−': 'Subtract',
+        '=': 'Equals',
+        '×': 'Multiply',
+        '÷': 'Divide',
+      }.entries) {
+        final data = jsonEncode({
+          'results': [
+            {
+              'collectionName': pair.key,
+              'artistName': 'Ed Sheeran',
+              'trackCount': 12,
+              'collectionViewUrl':
+                  'https://music.apple.com/us/album/example/123456789',
+            },
+          ],
+        });
+        expect(
+          CatalogScanService.parseItunesAlbumCollectionUrls(
+            data,
+            album: pair.value,
+            artist: 'Ed Sheeran',
+          ),
+          hasLength(1),
+        );
+      }
+    });
+    test('only retry old symbol misses once', () async {
+      final setup = await makeStorage();
+      addTearDown(() => setup.dir.delete(recursive: true));
+      final miss = AlbumScanResult(
+        releaseType: 'Album',
+        source: 'itunes',
+        scannedAt: DateTime(2026),
+        animatedArtworkChecked: true,
+        animatedArtworkVersion:
+            CatalogScanService.currentAnimatedArtworkVersion,
+      );
+      await setup.storage.saveCatalogScanCache({
+        'albums': {
+          '÷ (deluxe)::ed sheeran': miss.toJson(),
+          'divide::other': miss.toJson(),
+          'plus::ed sheeran': miss
+              .copyWith(animatedArtworkStreamUrl: 'https://example.org/a.m3u8')
+              .toJson(),
+        },
+      });
+      final service = CatalogScanService(setup.storage);
+      await service.loadCache();
+      expect(
+        service
+            .getCachedAlbum('÷ (Deluxe)', 'Ed Sheeran')!
+            .animatedArtworkChecked,
+        isFalse,
+      );
+      expect(
+        service.getCachedAlbum('Divide', 'Other')!.animatedArtworkChecked,
+        isTrue,
+      );
+      expect(
+        service.getCachedAlbum('Plus', 'Ed Sheeran')!.animatedArtworkChecked,
+        isTrue,
+      );
+      await service.clearAlbumAnimatedArtwork('÷ (Deluxe)', 'Ed Sheeran');
+      final reloaded = CatalogScanService(setup.storage);
+      await reloaded.loadCache();
+      expect(
+        reloaded
+            .getCachedAlbum('÷ (Deluxe)', 'Ed Sheeran')!
+            .animatedArtworkChecked,
+        isTrue,
+      );
+    });
+    test(
+      'removed motion stays blocked across forced scans and cache reload',
+      () async {
+        final setup = await makeStorage();
+        addTearDown(() => setup.dir.delete(recursive: true));
+        await CatalogScanService(setup.storage)
+            .clearAlbumAnimatedArtwork('Test', 'Artist');
+        var calls = 0;
+        final service = CatalogScanService(
+          setup.storage,
+          client: MockClient((request) async {
+            calls++;
+            return http.Response('{}', 404);
+          }),
+        );
+        Future<String?> scan() => service.scanAppleMusicAnimatedArtwork(
+          album: 'test',
+          artist: 'Artist',
+          forceRefresh: true,
+        );
+        expect(await scan(), isNull);
+        expect(calls, 0);
+        await setup.storage.setMotionRemoved(
+          CatalogScanService.albumKey('Test', 'Artist'),
+          false,
+        );
+        await scan();
+        expect(calls, greaterThan(0));
+      },
+    );
     test('detects Single and genre from iTunes album response', () async {
       final setup = await makeStorage();
       addTearDown(() async {
@@ -592,31 +720,11 @@ motion_768x768-.mp4
       );
       expect(CatalogScanService.needsAnimatedArtworkRefresh(cached), isFalse);
 
-      for (final (quality, variant) in [(480, '480_avc'), (720, '480_avc')]) {
-        await setup.storage.saveAnimatedArtworkQuality(quality);
-        final updatedPath = await service.scanAppleMusicAnimatedArtwork(
-          album: 'After Hours',
-          artist: 'The Weeknd',
-        );
-        expect(updatedPath, isNotNull);
-        expect(updatedPath, isNot(path));
-        final updated = service.getCachedAlbum('After Hours', 'The Weeknd')!;
-        expect(updated.animatedArtworkQuality, quality);
-        expect(updated.animatedArtworkStreamUrl, endsWith('/$variant.m3u8'));
-        expect(
-          CatalogScanService.needsAnimatedArtworkRefresh(
-            updated,
-            quality: quality,
-          ),
-          isFalse,
-        );
-        expect(
-          AlbumScanResult.fromJson(updated.toJson()).animatedArtworkQuality,
-          quality,
-        );
+      expect(cached!.animatedArtworkQuality, 1080);
+      for (final oldQuality in [480, 720]) {
+        final legacy = cached.copyWith(animatedArtworkQuality: oldQuality);
+        expect(CatalogScanService.needsAnimatedArtworkRefresh(legacy), isTrue);
       }
-      await setup.storage.saveAnimatedArtworkQuality(2160);
-      expect(setup.storage.loadAnimatedArtworkQuality(), 1080);
       expect(
         CatalogScanService.rankMotionVariantUrls('''
 #EXTM3U

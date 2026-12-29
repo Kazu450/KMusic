@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../models/audio_track.dart';
@@ -216,11 +218,17 @@ class ThreeColumnCollectionGrid extends StatelessWidget {
             ? 5
             : width >= 520
             ? 4
+            : width < 340
+            ? 2
             : 3;
         final availableWidth =
             (width - (horizontalPadding * 2) - (crossSpacing * (columns - 1)))
                 .clamp(90.0, 2000.0);
         final tileWidth = availableWidth / columns;
+        final textScaler = MediaQuery.textScalerOf(context);
+        final textExtent =
+            (textScaler.scale(13) * 1.25 + textScaler.scale(11) * 1.25 + 16.0)
+                .ceilToDouble();
         return GridView.builder(
           padding: const EdgeInsets.fromLTRB(
             horizontalPadding,
@@ -233,7 +241,7 @@ class ThreeColumnCollectionGrid extends StatelessWidget {
             crossAxisCount: columns,
             crossAxisSpacing: crossSpacing,
             mainAxisSpacing: 14,
-            mainAxisExtent: tileWidth + 46,
+            mainAxisExtent: tileWidth + math.max(46.0, textExtent),
           ),
           itemBuilder: itemBuilder,
         );

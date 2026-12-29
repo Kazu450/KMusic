@@ -2,6 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+
+import 'player_options.dart';
+
 import 'package:path/path.dart' as p;
 
 import '../models/release_type.dart';
@@ -220,10 +223,14 @@ class ArtistGenreResult {
 /// fallback with persistent disk caching.
 class CatalogScanService {
   CatalogScanService(this._storage, {http.Client? client})
-    : _client = client ?? http.Client();
+    : _http = DownloadClient(_storage.options, client ?? http.Client());
 
   final StorageService _storage;
-  final http.Client _client;
+  final http.Client _http;
+  http.Client get _client {
+    if (_storage.scanCancelled) throw http.ClientException('Scan stopped');
+    return _http;
+  }
 
   final Map<String, AlbumScanResult> _albumCache = {};
   final Map<String, ArtistGenreResult> _artistCache = {};
@@ -443,7 +450,12 @@ class CatalogScanService {
           );
           // Retry misses cached by the rolled-back artwork scanner.
           final wasSkipped =
-              result.animatedArtworkVersion > currentAnimatedArtworkVersion &&
+              (result.animatedArtworkVersion > currentAnimatedArtworkVersion ||
+                  (raw['symbolAlbumsV1'] != true &&
+                      result.animatedArtworkChecked &&
+                      result.tallAnimatedArtworkPath?.isNotEmpty != true &&
+                      result.tallAnimatedArtworkStreamUrl?.isNotEmpty != true &&
+                      _legacySymbolMiss(entry.key.toString()))) &&
               (result.animatedArtworkPath?.isNotEmpty != true) &&
               (result.animatedArtworkStreamUrl?.isNotEmpty != true);
           _albumCache[entry.key.toString()] = wasSkipped
@@ -465,8 +477,18 @@ class CatalogScanService {
     _cacheLoaded = true;
   }
 
+  int _pendingChanges = 0;
+
   Future<void> _saveCache() async {
+    if (++_pendingChanges < 8 && _storage.inCatalogScan) return;
+    await flushChanges();
+  }
+
+  Future<void> flushChanges() async {
+    if (_pendingChanges == 0) return;
+    _pendingChanges = 0;
     await _storage.saveCatalogScanCache({
+      'symbolAlbumsV1': true,
       'albums': _albumCache.map((k, v) => MapEntry(k, v.toJson())),
       'artists': _artistCache.map((k, v) => MapEntry(k, v.toJson())),
     });
@@ -484,8 +506,9 @@ class CatalogScanService {
     String artist, {
     Iterable<String> candidateArtists = const [],
   }) {
+    if (_storage.motionRemoved(albumKey(album, artist))) return null;
     final direct = getCachedAlbum(album, artist);
-    final quality = _storage.loadAnimatedArtworkQuality();
+    const quality = StorageService.defaultAnimatedArtworkQuality;
     if (direct != null &&
         direct.animatedArtworkQuality == quality &&
         direct.animatedArtworkVersion >= currentAnimatedArtworkVersion &&
@@ -509,6 +532,7 @@ class CatalogScanService {
       if (!entry.key.startsWith(prefix)) continue;
       final res = entry.value;
       if (res.animatedArtworkQuality != quality) continue;
+      if (_storage.motionRemoved(entry.key)) continue;
       if (res.animatedArtworkVersion < currentAnimatedArtworkVersion) continue;
       final hasMotion =
           (res.animatedArtworkPath != null &&
@@ -610,6 +634,9 @@ class CatalogScanService {
           if (result == null) {
             result = mb;
           } else if (mb != null) {
+            if ((result.genre?.trim().isEmpty ?? true) && mb.genre != null) {
+              result = result.copyWith(genre: mb.genre);
+            }
             if (specialReleaseTypes.containsValue(mb.releaseType)) {
               result = result.copyWith(releaseType: mb.releaseType);
             }
@@ -642,6 +669,9 @@ class CatalogScanService {
         albumArtists: result.albumArtists.isNotEmpty
             ? result.albumArtists
             : prev?.albumArtists,
+        genre: result.genre?.trim().isNotEmpty == true
+            ? result.genre
+            : prev?.genre,
         releaseDate: result.releaseDate ?? prev?.releaseDate,
         collectionViewUrl: result.collectionViewUrl ?? prev?.collectionViewUrl,
         animatedArtworkPath: prev?.animatedArtworkPath,
@@ -710,12 +740,16 @@ class CatalogScanService {
     if (artistCandidates.isEmpty) {
       artistCandidates.add('');
     }
-    final strippedAlbum = _stripEditionMarkers(cleanAlbum);
+    final strippedAlbum = _stripEditionMarkers(cleanAlbum, artist: cleanArtist);
     final albumTerms = <String>[
       cleanAlbum,
       if (strippedAlbum.isNotEmpty &&
           strippedAlbum != cleanAlbum.trim().toLowerCase())
         strippedAlbum,
+      if (normalizeKey(cleanArtist) == 'ed sheeran' &&
+          _symbols.containsKey(strippedAlbum) &&
+          !cleanAlbum.contains(_symbols[strippedAlbum]!))
+        _symbols[strippedAlbum]!,
     ];
 
     var contacted = false;
@@ -914,13 +948,13 @@ class CatalogScanService {
     try {
       final f = File(path);
       if (await f.exists()) {
-        await f.delete();
+        await _storage.removeDownload(f);
       }
       final baseNoExt = p.withoutExtension(path);
       for (final siblingExt in const ['.mp4', '.m3u8']) {
         final sibling = File('$baseNoExt$siblingExt');
         if (sibling.path != path && await sibling.exists()) {
-          await sibling.delete();
+          await _storage.removeDownload(sibling);
         }
       }
     } catch (_) {}
@@ -929,6 +963,7 @@ class CatalogScanService {
   Future<void> clearAlbumAnimatedArtwork(String album, String artist) async {
     await loadCache();
     final key = albumKey(album, artist);
+    await _storage.setMotionRemoved(key, true);
     final existing = _albumCache[key];
     if (existing == null) return;
     await _deleteMotionFiles(existing.animatedArtworkPath);
@@ -941,7 +976,7 @@ class CatalogScanService {
       clearTallAnimatedArtworkBgColor: true,
       animatedArtworkChecked: true,
       animatedArtworkVersion: currentAnimatedArtworkVersion,
-      animatedArtworkQuality: _storage.loadAnimatedArtworkQuality(),
+      animatedArtworkQuality: StorageService.defaultAnimatedArtworkQuality,
     );
     await _saveCache();
   }
@@ -975,7 +1010,8 @@ class CatalogScanService {
     }
 
     final key = albumKey(cleanAlbum, cleanArtist);
-    final quality = _storage.loadAnimatedArtworkQuality();
+    if (_storage.motionRemoved(key)) return null;
+    const quality = StorageService.defaultAnimatedArtworkQuality;
     final cached = _albumCache[key];
     final existingPath = cached?.animatedArtworkPath;
     final hasValidLocal =
@@ -1057,7 +1093,7 @@ class CatalogScanService {
           otherVersions
               .where(
                 (ov) =>
-                    _titlesMatchForEdition(cleanAlbum, ov.title) &&
+                    _titlesMatchForEdition(cleanAlbum, ov.title, cleanArtist) &&
                     !hasConflictingEdition(
                       cleanAlbum,
                       ov.title,
@@ -1162,7 +1198,8 @@ class CatalogScanService {
           matchedCollectionUrl = pageUrl;
         }
 
-        if (parsedPage.tallMotionPlaylistUrls.isNotEmpty) {
+        if (!_storage.scanCancelled &&
+            parsedPage.tallMotionPlaylistUrls.isNotEmpty) {
           final tl = await _downloadMotionFromMasterUrls(
             masterUrls: parsedPage.tallMotionPlaylistUrls,
             album: cleanAlbum,
@@ -1248,7 +1285,6 @@ class CatalogScanService {
 
     final checkedSuccessfully =
         pageFetched || (itunes.contacted && candidateQueue.isEmpty);
-    if (_storage.loadAnimatedArtworkQuality() != quality) return null;
 
     // If re-verification confirmed no animated cover exists (or old path was
     // replaced), clean up any stale local .m3u8/.mp4 bundle from disk.
@@ -1304,6 +1340,8 @@ class CatalogScanService {
           : base.animatedArtworkVersion,
       animatedArtworkQuality: quality,
     );
+    // Removal may have happened while the network request was pending.
+    if (_storage.motionRemoved(key)) return null;
     _albumCache[key] = updated;
     await _saveCache();
     return resolvedMotion;
@@ -1358,7 +1396,7 @@ class CatalogScanService {
 
         String? savedPath;
         final mp4Uri = extractMp4AssetFromVariantM3u8(variantBody, variantUri);
-        if (mp4Uri != null) {
+        if (mp4Uri != null && _storage.canScan && !_storage.scanCancelled) {
           savedPath = await _downloadAnimatedMotionBundle(
             mp4Uri,
             variantBody,
@@ -1400,16 +1438,17 @@ class CatalogScanService {
       final stem = '${prefix}_${_hashKey(albumKey(album, artist))}_$quality';
       final mp4Name = '$stem.mp4';
       final mp4File = File(p.join(dir.path, mp4Name));
-      await mp4File.writeAsBytes(bytes, flush: true);
 
       final rewrittenM3u8 = rewriteVariantM3u8ForLocalFile(
         variantM3u8,
         mp4Name,
       );
       final m3u8File = File(p.join(dir.path, '$stem.m3u8'));
-      await m3u8File.writeAsString(rewrittenM3u8, flush: true);
-      _storage.onDownloadCached?.call();
-      return m3u8File.path;
+      final stored = await _storage.saveDownload({
+        mp4File: bytes,
+        m3u8File: utf8.encode(rewrittenM3u8),
+      });
+      return stored ? m3u8File.path : null;
     } catch (_) {
       return null;
     }
@@ -1427,7 +1466,7 @@ class CatalogScanService {
     }
 
     final key = artistKey(cleanArtist);
-    if (!forceRefresh && _artistCache.containsKey(key)) {
+    if (!forceRefresh && (_artistCache[key]?.genres.isNotEmpty ?? false)) {
       return _artistCache[key];
     }
 
@@ -1452,6 +1491,17 @@ class CatalogScanService {
     }
 
     if (result != null && result.genres.isNotEmpty) {
+      final previous = _artistCache[key];
+      if (previous != null) {
+        result = ArtistGenreResult(
+          genres: result.genres,
+          source: result.source,
+          scannedAt: result.scannedAt,
+          imagePath: previous.imagePath,
+          imageSource: previous.imageSource,
+          imageVersion: previous.imageVersion,
+        );
+      }
       _artistCache[key] = result;
       await _saveCache();
     }
@@ -1724,7 +1774,13 @@ class CatalogScanService {
       if (res.statusCode != 200 || res.bodyBytes.length < 1024) {
         return null;
       }
-      final dir = await _storage.artistCacheDir;
+      if (_storage.scanCancelled) return null;
+      final temporary = _storage.downloadsDisabled;
+      final dir = temporary
+          ? await Directory(
+              p.join(Directory.systemTemp.path, 'kmusic_portraits'),
+            ).create(recursive: true)
+          : await _storage.artistCacheDir;
       final ext = imageUrl.toLowerCase().contains('.png') ? 'png' : 'jpg';
       final file = File(
         p.join(
@@ -1732,9 +1788,10 @@ class CatalogScanService {
           '${_hashKey(artistKey(artist))}_v$currentArtistImageVersion.$ext',
         ),
       );
-      await file.writeAsBytes(res.bodyBytes, flush: true);
-      _storage.onDownloadCached?.call();
-      return file.path;
+      final stored = await _storage.saveDownload({
+        file: res.bodyBytes,
+      }, temporary: temporary);
+      return stored ? file.path : null;
     } catch (_) {
       return null;
     }
@@ -1926,7 +1983,7 @@ class CatalogScanService {
     final rawResults = decoded['results'];
     if (rawResults is! List || rawResults.isEmpty) return const [];
 
-    final targetBase = _baseTitleBeforeEdition(album);
+    final targetBase = _baseTitleBeforeEdition(album, artist);
     if (targetBase.isEmpty) return const [];
     final targetArtists = _buildNormalizedArtistSet(artist, allArtists);
     final urls = <String>[];
@@ -1939,7 +1996,7 @@ class CatalogScanService {
       final artName = map['artistName'] as String? ?? '';
       final rawUrl = (map['collectionViewUrl'] as String? ?? '').trim();
       if (colName.isEmpty || rawUrl.isEmpty) continue;
-      if (_baseTitleBeforeEdition(colName) != targetBase) continue;
+      if (_baseTitleBeforeEdition(colName, artist) != targetBase) continue;
       if (_scoreArtistsMatch([artName], targetArtists) < 0) continue;
       final url = _normalizeAppleAlbumUrl(rawUrl);
       final idKey = _appleCollectionId(url) ?? url.toLowerCase();
@@ -1970,7 +2027,7 @@ class CatalogScanService {
     final rawResults = decoded['results'];
     if (rawResults is! List || rawResults.isEmpty) return const [];
 
-    final targetAlbum = _stripEditionMarkers(album);
+    final targetAlbum = _stripEditionMarkers(album, artist: artist);
     if (targetAlbum.isEmpty) return const [];
     final targetArtists = _buildNormalizedArtistSet(artist, allArtists);
     final allowVarious =
@@ -2016,7 +2073,7 @@ class CatalogScanService {
 
       // 2. Strict album title match (never match unrelated albums via loose
       // substring containment like "Red" -> "Red Pill Blues" or "Dawn" -> "Dawn FM").
-      if (!_titlesMatchForEdition(album, colName)) continue;
+      if (!_titlesMatchForEdition(album, colName, artist)) continue;
 
       // 3. Strict artist match (never match a same-named album by another artist).
       final artistScore = _scoreArtistsMatch(
@@ -2114,7 +2171,7 @@ class CatalogScanService {
     final rawResults = decoded['results'];
     if (rawResults is! List || rawResults.isEmpty) return null;
 
-    final targetAlbum = _stripEditionMarkers(album);
+    final targetAlbum = _stripEditionMarkers(album, artist: artist);
     final targetArtists = _buildNormalizedArtistSet(artist, allArtists);
     final allowVarious =
         targetArtists.contains('various artists') ||
@@ -2146,7 +2203,7 @@ class CatalogScanService {
       final artName = map['artistName'] as String? ?? '';
       if (colName.isEmpty) continue;
 
-      final normCol = _stripEditionMarkers(colName);
+      final normCol = _stripEditionMarkers(colName, artist: artist);
       final colLower = colName.trim().toLowerCase();
       final colIsSingle =
           colLower.endsWith(' - single') ||
@@ -2254,7 +2311,7 @@ class CatalogScanService {
     final bestUrl = (best['collectionViewUrl'] as String? ?? '').trim();
     final safeCollectionUrl =
         bestUrl.isNotEmpty &&
-            _stripEditionMarkers(rawName) == targetAlbum &&
+            _stripEditionMarkers(rawName, artist: artist) == targetAlbum &&
             !hasConflictingEdition(
               album,
               rawName,
@@ -2305,7 +2362,7 @@ class CatalogScanService {
     if (rawResults is! List || rawResults.isEmpty) return null;
 
     final targetTrack = _stripEditionMarkers(trackTitle);
-    final targetAlbum = _stripEditionMarkers(album);
+    final targetAlbum = _stripEditionMarkers(album, artist: artist);
     final targetArtists = _buildNormalizedArtistSet(artist, allArtists);
     final allowVarious =
         targetArtists.contains('various artists') ||
@@ -2327,7 +2384,7 @@ class CatalogScanService {
       if (name.isEmpty) continue;
 
       final normTrack = _stripEditionMarkers(name);
-      final normCol = _stripEditionMarkers(colName);
+      final normCol = _stripEditionMarkers(colName, artist: artist);
       final count = (map['trackCount'] as num?)?.toInt() ?? 0;
 
       // Require matching track title.
@@ -2412,7 +2469,7 @@ class CatalogScanService {
     final safeCollectionUrl =
         bestUrl.isNotEmpty &&
             (targetAlbum.isEmpty ||
-                (_stripEditionMarkers(colName) == targetAlbum &&
+                (_stripEditionMarkers(colName, artist: artist) == targetAlbum &&
                     !hasConflictingEdition(
                       album,
                       colName,
@@ -2443,7 +2500,7 @@ class CatalogScanService {
     final groups = decoded['release-groups'];
     if (groups is! List || groups.isEmpty) return null;
 
-    final targetAlbum = _stripEditionMarkers(album);
+    final targetAlbum = _stripEditionMarkers(album, artist: artist);
     final targetArtist = _normalizeTitle(artist);
     final targetLower = album.trim().toLowerCase();
     final targetWantsSingle =
@@ -2465,7 +2522,7 @@ class CatalogScanService {
       final title = map['title'] as String? ?? '';
       if (title.isEmpty) continue;
 
-      final normTitle = _stripEditionMarkers(title);
+      final normTitle = _stripEditionMarkers(title, artist: artist);
       var score = 0;
       if (normTitle == targetAlbum) {
         score += 60;
@@ -3205,7 +3262,7 @@ class CatalogScanService {
       )) {
         return false;
       }
-      if (!_titlesMatchForEdition(album, pageTitle)) {
+      if (!_titlesMatchForEdition(album, pageTitle, artist)) {
         return false;
       }
     }
@@ -3480,6 +3537,32 @@ class CatalogScanService {
     return '${out.join('\n')}\n';
   }
 
+  /// Resolve the same MP4 the offline downloader selects, without saving it.
+  Future<Uri?> motionFrameSource(String source) async {
+    final uri = Uri.tryParse(source);
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) return null;
+    if (uri.path.toLowerCase().endsWith('.mp4')) return uri;
+    try {
+      final response = await _client
+          .get(uri, headers: const {'User-Agent': _browserAgent})
+          .timeout(_timeout);
+      if (response.statusCode != 200) return null;
+      final manifest = _decodeBody(response).trimLeft();
+      if (!manifest.startsWith('#EXTM3U') ||
+          RegExp(
+            r'#EXT-X-KEY:METHOD=(?!NONE)',
+            caseSensitive: false,
+          ).hasMatch(manifest))
+        return null;
+      final asset = extractMp4AssetFromVariantM3u8(manifest, uri);
+      return asset != null && asset.scheme == 'https' && asset.host.isNotEmpty
+          ? asset
+          : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Extracts a direct unencrypted `.mp4` asset URI from a variant `.m3u8`
   /// when segments map cleanly onto one self-contained `.mp4` file.
   static Uri? extractMp4AssetFromVariantM3u8(
@@ -3551,7 +3634,36 @@ class CatalogScanService {
         .join(' ');
   }
 
-  static String _stripEditionMarkers(String value) {
+  // Catalog aliases are deliberately restricted to this artist and complete
+  // album names. Never rewrite punctuation in library tags or cache keys.
+  static const _symbols = {
+    'divide': '÷',
+    'plus': '+',
+    'equals': '=',
+    'subtract': '−',
+    'multiply': '×',
+  };
+  static String _albumName(String value, String artist) {
+    if (normalizeKey(artist) != 'ed sheeran') return value;
+    return switch (value.trim().toLowerCase()) {
+      '÷' || 'devide' => 'divide',
+      '+' => 'plus',
+      '=' => 'equals',
+      '−' || '-' || '–' || 'minus' => 'subtract',
+      '×' || 'x' => 'multiply',
+      _ => value,
+    };
+  }
+
+  static bool _legacySymbolMiss(String key) {
+    final split = key.lastIndexOf('::');
+    if (split < 0 || key.substring(split + 2) != 'ed sheeran') return false;
+    return _symbols.containsKey(
+      _stripEditionMarkers(key.substring(0, split), artist: 'ed sheeran'),
+    );
+  }
+
+  static String _stripEditionMarkers(String value, {String artist = ''}) {
     var s = value.trim().toLowerCase();
     s = s.replaceAll(RegExp(r'\s*-\s*(single|ep)$'), '');
     s = s.replaceAll(
@@ -3567,14 +3679,14 @@ class CatalogScanService {
       '',
     );
     s = s.replaceAll('&', ' and ');
-    return _normalizeTitle(s);
+    return _normalizeTitle(_albumName(s, artist));
   }
 
   /// Strips parenthesized/bracketed edition qualifiers and `: <edition>` /
   /// `deluxe: ...` suffixes to recover the core album title for bridge lookup
   /// and named-Deluxe matching.
-  static String _baseTitleBeforeEdition(String value) {
-    var s = _stripEditionMarkers(value);
+  static String _baseTitleBeforeEdition(String value, String artist) {
+    var s = _stripEditionMarkers(value, artist: artist);
     final deluxeIdx = RegExp(r'\b(?:super\s+)?deluxe\b').firstMatch(s);
     if (deluxeIdx != null && deluxeIdx.start > 0) {
       s = s.substring(0, deluxeIdx.start).trim();
@@ -3586,14 +3698,18 @@ class CatalogScanService {
   /// Deluxe subtitles (e.g. local "SOS (Deluxe)" matching "SOS Deluxe: LANA",
   /// or "eternal sunshine (deluxe)" matching "eternal sunshine deluxe: brighter
   /// days ahead") ONLY when both target and candidate are already Deluxe.
-  static bool _titlesMatchForEdition(String target, String candidate) {
-    final normTarget = _stripEditionMarkers(target);
-    final normCandidate = _stripEditionMarkers(candidate);
+  static bool _titlesMatchForEdition(
+    String target,
+    String candidate,
+    String artist,
+  ) {
+    final normTarget = _stripEditionMarkers(target, artist: artist);
+    final normCandidate = _stripEditionMarkers(candidate, artist: artist);
     if (normTarget.isEmpty || normCandidate.isEmpty) return false;
     if (normTarget == normCandidate) return true;
     if (isDeluxeEdition(target) && isDeluxeEdition(candidate)) {
-      final targetBase = _baseTitleBeforeEdition(target);
-      final candBase = _baseTitleBeforeEdition(candidate);
+      final targetBase = _baseTitleBeforeEdition(target, artist);
+      final candBase = _baseTitleBeforeEdition(candidate, artist);
       if (targetBase.isNotEmpty &&
           targetBase == normTarget &&
           candBase == targetBase) {

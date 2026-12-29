@@ -1,4 +1,7 @@
+import '../widgets/confirm_removal.dart';
+
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -259,6 +262,14 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
       case 'set_canvas':
         await _pickAnimatedArtwork(controller, liveAlbum);
       case 'clear_canvas':
+        if (!await confirmRemoval(
+              context,
+              "Remove animated artwork?",
+              "Automatic scans will skip this cover until you choose Scan animated artwork on this album.",
+              "Remove",
+            ) ||
+            !context.mounted)
+          return;
         await controller.clearCustomCanvasForAlbum(
           _albumName,
           _artistName,
@@ -493,12 +504,16 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                                           ),
                                         ),
                                   const SizedBox(width: 6),
-                                  Text(
-                                    name,
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w700,
-                                      color: p.textPrimary,
+                                  Flexible(
+                                    child: Text(
+                                      name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w700,
+                                        color: p.textPrimary,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -557,9 +572,14 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                   if (showFullArtAlbumHero) {
                     final size = MediaQuery.sizeOf(context);
                     final topPad = MediaQuery.paddingOf(context).top;
+                    final maxHero = math.max(
+                      180.0,
+                      size.height * (size.width > size.height ? 0.52 : 0.60),
+                    );
+                    final minHero = math.min(320.0, maxHero);
                     final heroHeight = (size.width * 4 / 3).clamp(
-                      320.0,
-                      size.height * 0.60,
+                      minHero,
+                      maxHero,
                     );
                     return ColoredBox(
                       color: p.canvas,
@@ -572,16 +592,18 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
-                                FullBleedAnimatedCanvas(
-                                  artworkPath: effectiveArt,
-                                  customCanvasPath: customCanvas,
-                                  fallbackCanvasUrl: customCanvasFallback,
-                                  isPlaying: true,
-                                  keepWarmOnDispose: false,
-                                  releaseWhenCovered: true,
-                                  alignment: Alignment.topCenter,
+                                AlbumArtworkFade(
+                                  color: p.canvas,
+                                  child: FullBleedAnimatedCanvas(
+                                    artworkPath: effectiveArt,
+                                    customCanvasPath: customCanvas,
+                                    fallbackCanvasUrl: customCanvasFallback,
+                                    isPlaying: true,
+                                    keepWarmOnDispose: false,
+                                    releaseWhenCovered: true,
+                                    alignment: Alignment.topCenter,
+                                  ),
                                 ),
-                                CurvedArtworkBlendOverlay(color: p.canvas),
                                 Positioned(
                                   top: 0,
                                   left: 0,

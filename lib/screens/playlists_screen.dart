@@ -1,3 +1,5 @@
+import '../widgets/confirm_removal.dart';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -221,6 +223,14 @@ class PlaylistsScreen extends StatelessWidget {
                                   );
                                 },
                                 onDelete: () async {
+                                  if (!await confirmRemoval(
+                                        context,
+                                        "Delete playlist?",
+                                        "Delete ${pl.name} and its track list? Your audio files will stay on your device.",
+                                        "Delete",
+                                      ) ||
+                                      !context.mounted)
+                                    return;
                                   await controller.deletePlaylist(pl.id);
                                   if (context.mounted) {
                                     showCleanToast(

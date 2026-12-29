@@ -591,8 +591,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         const SizedBox(height: 10),
         _EditorialReveal(
           delayMs: 110,
-          child: Text(
-            appName,
+          child: AppWordmark(
             style: TextStyle(
               fontSize: 38,
               fontWeight: FontWeight.w800,
@@ -755,8 +754,9 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         const SizedBox(height: 10),
         _EditorialReveal(
           delayMs: 60,
-          child: Text(
-            'Let $appName\nreach your files',
+          child: AppWordmark(
+            prefix: 'Let ',
+            suffix: '\nreach your files',
             style: TextStyle(
               fontSize: 32,
               fontWeight: FontWeight.w800,

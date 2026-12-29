@@ -133,20 +133,75 @@ class LibraryScanner {
 
   Future<List<AudioTrack>> scanDirectories(List<String> directoryPaths) async {
     final artDir = await _storage.artworkCacheDir;
-    return _scanInBackground(directoryPaths, artDir);
+    return _scanInBackground(directoryPaths, artDir, _storage.options.excluded);
+  }
+
+  Future<({List<AudioTrack> changed, Set<String> unchanged})> scanChanges(
+    List<String> dirs,
+    List<AudioTrack> indexed,
+  ) async {
+    final artDir = await _storage.artworkCacheDir;
+    final excluded = _storage.options.excluded;
+    final stamps = {
+      for (final t in indexed)
+        t.filePath: (
+          size: t.fileSizeBytes,
+          modified: t.scannedModifiedUs,
+          art: t.artworkPath,
+        ),
+    };
+    return Isolate.run(() async {
+      final unchanged = <String>{};
+      final artworkExists = <String, bool>{};
+      final changed = await _scanDirectories(dirs, artDir, excluded, null, (
+        file,
+      ) {
+        final old = stamps[file.path];
+        if (old == null || old.modified == null) return true;
+        // Synchronous stats run only on this worker isolate.
+        final stat = file.statSync();
+        if (stat.type != FileSystemEntityType.file ||
+            stat.size != old.size ||
+            stat.modified.microsecondsSinceEpoch != old.modified) {
+          return true;
+        }
+        final art = old.art;
+        if (art != null &&
+            art.isNotEmpty &&
+            !artworkExists.putIfAbsent(art, () => File(art).existsSync())) {
+          return true;
+        }
+        unchanged.add(file.path);
+        return false;
+      });
+      return (changed: changed, unchanged: unchanged);
+    });
+  }
+
+  Future<List<AudioTrack>> scanNewFiles(
+    List<String> dirs,
+    Set<String> known,
+  ) async {
+    final artDir = await _storage.artworkCacheDir;
+    final excluded = _storage.options.excluded;
+    return Isolate.run(() => _scanDirectories(dirs, artDir, excluded, known));
   }
 
   static Future<List<AudioTrack>> _scanInBackground(
     List<String> directoryPaths,
     Directory artDir,
-  ) => Isolate.run(() => _scanDirectories(directoryPaths, artDir));
+    List<String> excluded,
+  ) => Isolate.run(() => _scanDirectories(directoryPaths, artDir, excluded));
 
   static Future<List<AudioTrack>> _scanDirectories(
     List<String> directoryPaths,
     Directory artDir,
-  ) async {
+    List<String> excluded, [
+    Set<String>? known,
+    bool Function(File)? shouldRead,
+  ]) async {
     final discoveredFiles = <File>[];
-    final seenPaths = <String>{};
+    final seenPaths = known ?? <String>{};
 
     for (final dirPath in directoryPaths) {
       final dir = Directory(dirPath);
@@ -155,10 +210,12 @@ class LibraryScanner {
         dir,
         discoveredFiles: discoveredFiles,
         seenPaths: seenPaths,
+        excluded: excluded,
         isVolumeRoot: _isRemovableVolumeRootPath(dirPath),
       );
     }
 
+    if (shouldRead != null) discoveredFiles.retainWhere(shouldRead);
     return _parseFiles(discoveredFiles, artDir);
   }
 
@@ -179,9 +236,14 @@ class LibraryScanner {
     required List<File> discoveredFiles,
     required Set<String> seenPaths,
     required bool isVolumeRoot,
+    required List<String> excluded,
     int depth = 0,
   }) async {
-    if (depth > 12) return;
+    if (depth > 12 ||
+        excluded.any(
+          (path) => p.equals(path, dir.path) || p.isWithin(path, dir.path),
+        ))
+      return;
     try {
       await for (final entity in dir.list(followLinks: false)) {
         if (entity is File) {
@@ -200,6 +262,7 @@ class LibraryScanner {
             entity,
             discoveredFiles: discoveredFiles,
             seenPaths: seenPaths,
+            excluded: excluded,
             isVolumeRoot: isVolumeRoot,
             depth: depth + 1,
           );
@@ -417,6 +480,7 @@ class LibraryScanner {
         bitrateKbps: bitrateKbps,
         sampleRateHz: sampleRateHz,
         fileSizeBytes: stat.size,
+        scannedModifiedUs: stat.modified.microsecondsSinceEpoch,
         folderPath: p.dirname(file.path),
         dateAdded: stat.modified,
         artworkPath: artworkPath,
@@ -537,7 +601,8 @@ class LibraryScanner {
             raw.unknowns['ALBUMARTISTS'] ??
             raw.unknowns['ALBUM_ARTISTS'] ??
             raw.unknowns['ALBUM ARTISTS'];
-        final pluralParsed = pluralUnknown != null && pluralUnknown.trim().isNotEmpty
+        final pluralParsed =
+            pluralUnknown != null && pluralUnknown.trim().isNotEmpty
             ? _parseAlbumArtistTags([pluralUnknown])
             : const <String>[];
         final singularParsed = raw.albumArtist.isNotEmpty
@@ -735,7 +800,9 @@ class LibraryScanner {
           pos += len;
           final sep = field.indexOf(61); // '='
           if (sep <= 0) continue;
-          final key = String.fromCharCodes(field.take(sep)).trim().toUpperCase();
+          final key = String.fromCharCodes(field.take(sep))
+              .trim()
+              .toUpperCase();
           if (key == 'ALBUMARTISTS' ||
               key == 'ALBUM_ARTISTS' ||
               key == 'ALBUM ARTISTS') {
@@ -777,8 +844,7 @@ class LibraryScanner {
           raf!.setPositionSync(pos);
           final hdr = raf.readSync(8);
           if (hdr.length < 8) return null;
-          var size =
-              (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+          var size = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
           var headerSize = 8;
           if (size == 1 && pos + 16 <= end) {
             final ext = raf.readSync(8);
