@@ -48,10 +48,11 @@ void main() {
     expect(storage.loadEqBands(), [1, 1, 1, 1, 1]);
     expect(o.prefs.containsKey('kazu_user_avatar_path'), false);
   });
-  test('Wi-Fi only blocks requests before the network', () async {
+  test('Wi-Fi only is enabled by default and blocks requests when not on Wi-Fi', () async {
     var calls = 0;
     final options = storage.options;
-    await options.set('wifi', true);
+    expect(options.flag('wifi'), true);
+    options.wifi = false;
     final client = DownloadClient(
       options,
       MockClient((request) async {
@@ -65,6 +66,10 @@ void main() {
     options.wifi = true;
     expect((await client.get(url)).body, 'ok');
     expect(calls, 1);
+    await options.set('wifi', false);
+    options.wifi = false;
+    expect((await client.get(url)).body, 'ok');
+    expect(calls, 2);
   });
   test('playlist round trip keeps Unicode, order and repeated songs', () {
     final path = Directory.systemTemp.path;

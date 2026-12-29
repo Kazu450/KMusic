@@ -13,7 +13,7 @@ class PlayerOptions {
     'disconnect': true,
     'resume': false,
     'startup': false,
-    'wifi': false,
+    'wifi': true,
     'private': false,
     'tap': true,
     'extras': true,
@@ -48,7 +48,7 @@ class PlayerOptions {
       );
 
   static const channel = MethodChannel('kmusic/wifi');
-  bool wifi = false;
+  bool wifi = !Platform.isAndroid;
   bool get online => !flag('wifi') || wifi;
   Future<void> monitor(void Function() changed) async {
     if (!Platform.isAndroid) return;

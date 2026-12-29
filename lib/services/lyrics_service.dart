@@ -45,6 +45,23 @@ class LyricsService {
     AudioTrack track, {
     bool allowOnline = true,
     bool forceRefresh = false,
+  }) async => (await _loadLyricsDetailed(
+    track,
+    allowOnline: allowOnline,
+    forceRefresh: forceRefresh,
+  )).document;
+
+  /// Fetches lyrics for background auto-download and reports whether at least
+  /// one upstream lyrics endpoint responded cleanly (`status < 500 && != 429`)
+  /// so transient offline/rate-limit errors are never cached as permanent misses.
+  Future<({LyricsDocument? document, bool contacted})>
+  downloadLyricsForLibrary(AudioTrack track) =>
+      _loadLyricsDetailed(track, allowOnline: true, forceRefresh: false);
+
+  Future<({LyricsDocument? document, bool contacted})> _loadLyricsDetailed(
+    AudioTrack track, {
+    required bool allowOnline,
+    required bool forceRefresh,
   }) async {
     final cacheDir = await _storage.lyricsCacheDir;
     File cacheFile(String name) => File(p.join(cacheDir.path, name));
@@ -57,7 +74,7 @@ class LyricsService {
         final parsed = ext == 'ttml'
             ? parseTtml(raw, source: 'Imported TTML')
             : parseLrc(raw, source: 'Imported LRC');
-        if (parsed != null) return parsed;
+        if (parsed != null) return (document: parsed, contacted: true);
       }
     }
     final userTxt = cacheFile('${track.id}.user.txt');
@@ -67,7 +84,7 @@ class LyricsService {
         await userTxt.readAsString(),
         source: 'Imported',
       );
-      if (custom != null) return custom;
+      if (custom != null) return (document: custom, contacted: true);
     }
 
     // Prefer edits embedded in the audio over a sidecar or online copy.
@@ -75,79 +92,122 @@ class LyricsService {
     if (embedded != null) {
       final parsed = parseAuto(embedded, source: 'Embedded');
       if (parsed != null) {
-        if (parsed.isSynced || !forceRefresh) return parsed;
+        if (parsed.isSynced || !forceRefresh) {
+          return (document: parsed, contacted: true);
+        }
         plainFallback = parsed;
       }
     }
 
-    // 3. Sidecar files.
+    // 3. Sidecar files (check both lowercase and uppercase extensions for
+    //    case-sensitive Android filesystems).
     final baseNoExt = p.join(
       p.dirname(track.filePath),
       p.basenameWithoutExtension(track.filePath),
     );
-    for (final ext in ['ttml', 'elrc', 'lrc']) {
+    for (final ext in const ['ttml', 'TTML', 'elrc', 'ELRC', 'lrc', 'LRC']) {
       final sidecar = File('$baseNoExt.$ext');
       if (await sidecar.exists()) {
         final raw = await sidecar.readAsString();
-        final parsed = ext == 'ttml'
+        final lower = ext.toLowerCase();
+        final parsed = lower == 'ttml'
             ? parseTtml(raw, source: 'Local TTML')
-            : parseLrc(raw, source: 'Local ${ext.toUpperCase()}');
-        if (parsed != null) return parsed;
+            : parseLrc(raw, source: 'Local ${lower.toUpperCase()}');
+        if (parsed != null) return (document: parsed, contacted: true);
       }
     }
 
-    // 4. Word-level TTML (prefer exact/compatible duration match).
+    // 4. Already-downloaded cache files — return immediately with zero network
+    //    requests unless the user explicitly asked for an online refresh.
     final ttmlCache = cacheFile('${track.id}.ttml');
     final lrcCache = cacheFile('${track.id}.lrc');
     final txtCache = cacheFile('${track.id}.txt');
-    LyricsDocument? mismatchedTtmlFallback;
-    String? mismatchedTtmlRaw;
 
-    if (!forceRefresh && await ttmlCache.exists()) {
-      final cachedRaw = await ttmlCache.readAsString();
-      final parsed = parseTtml(cachedRaw, source: 'BetterLyrics');
-      if (parsed != null) {
-        if (isTtmlDurationCompatible(cachedRaw, parsed, track.durationMs) ||
-            !allowOnline) {
+    Future<LyricsDocument?> readCachedLyrics() async {
+      if (await ttmlCache.exists()) {
+        final cachedRaw = await ttmlCache.readAsString();
+        final parsed = parseTtml(cachedRaw, source: 'BetterLyrics');
+        if (parsed != null) {
+          _storage.touchDownload(ttmlCache.path);
           return parsed;
         }
-        mismatchedTtmlFallback = parsed;
-        mismatchedTtmlRaw = cachedRaw;
       }
+      if (await lrcCache.exists()) {
+        final parsed = parseLrc(
+          await lrcCache.readAsString(),
+          source: 'LRCLIB',
+        );
+        if (parsed != null) {
+          _storage.touchDownload(lrcCache.path);
+          return parsed;
+        }
+      }
+      if (await txtCache.exists()) {
+        final parsed = parsePlainText(
+          await txtCache.readAsString(),
+          source: 'LRCLIB',
+        );
+        if (parsed != null) {
+          _storage.touchDownload(txtCache.path);
+          return parsed;
+        }
+      }
+      return null;
     }
-    if (allowOnline && mismatchedTtmlFallback == null) {
-      final ttml = await _fetchBetterLyricsTtml(track);
+
+    if (!forceRefresh) {
+      final cached = await readCachedLyrics();
+      if (cached != null) return (document: cached, contacted: true);
+    } else if (allowOnline && _storage.options.online) {
+      // Explicit refresh deletes stale cached downloads before fetching fresh
+      // lyrics so the replacement is stored cleanly and old formats never win.
+      await _deleteIfExists(ttmlCache);
+      await _deleteIfExists(lrcCache);
+      await _deleteIfExists(txtCache);
+    }
+
+    // 5. Online fetch (only when no local/cached lyrics exist, or on explicit
+    //    manual refresh). Prefer duration-compatible word-level TTML, then
+    //    synced LRCLIB LRC, then mismatched TTML fallback, then plain text.
+    LyricsDocument? mismatchedTtmlFallback;
+    String? mismatchedTtmlRaw;
+    var contacted = false;
+
+    if (allowOnline) {
+      final ttmlResult = await _fetchBetterLyricsTtml(track);
+      contacted = contacted || ttmlResult.contacted;
+      final ttml = ttmlResult.ttml;
       if (ttml != null) {
         final parsed = parseTtml(ttml, source: 'BetterLyrics');
         if (parsed != null) {
           if (isTtmlDurationCompatible(ttml, parsed, track.durationMs)) {
-            if (_storage.downloadsDisabled) return parsed;
+            if (_storage.isCategoryDisabled(MediaCacheCategory.lyrics)) {
+              return (document: parsed, contacted: true);
+            }
             await _storage.saveDownloadedLyrics(ttmlCache, ttml);
             await _deleteIfExists(lrcCache);
             await _deleteIfExists(txtCache);
-            return parsed;
+            return (document: parsed, contacted: true);
           }
           mismatchedTtmlFallback = parsed;
           mismatchedTtmlRaw = ttml;
         }
       }
-    }
 
-    // 5. Line-level LRC.
-    if (!forceRefresh && await lrcCache.exists()) {
-      final parsed = parseLrc(await lrcCache.readAsString(), source: 'LRCLIB');
-      if (parsed != null) return parsed;
-    }
-    if (allowOnline) {
-      final fetched = await _fetchFromLrclib(
+      final lrclibResult = await _fetchFromLrclib(
         track,
         cacheDir,
         maxDurationDiffSec: mismatchedTtmlFallback != null ? 3 : null,
       );
+      contacted = contacted || lrclibResult.contacted;
+      final fetched = lrclibResult.document;
       if (fetched != null) {
         if (fetched.isSynced) {
-          if (!_storage.downloadsDisabled) await _deleteIfExists(ttmlCache);
-          return fetched;
+          if (!_storage.isCategoryDisabled(MediaCacheCategory.lyrics)) {
+            await _deleteIfExists(ttmlCache);
+            await _deleteIfExists(txtCache);
+          }
+          return (document: fetched, contacted: true);
         }
         plainFallback ??= fetched;
       }
@@ -158,18 +218,66 @@ class LyricsService {
     if (mismatchedTtmlFallback != null) {
       if (mismatchedTtmlRaw != null) {
         await _storage.saveDownloadedLyrics(ttmlCache, mismatchedTtmlRaw);
+        if (!_storage.isCategoryDisabled(MediaCacheCategory.lyrics)) {
+          await _deleteIfExists(lrcCache);
+          await _deleteIfExists(txtCache);
+        }
       }
-      return mismatchedTtmlFallback;
+      return (document: mismatchedTtmlFallback, contacted: true);
     }
 
-    // 6. Unsynced text.
-    if (plainFallback == null && await txtCache.exists()) {
-      plainFallback = parsePlainText(
-        await txtCache.readAsString(),
-        source: 'LRCLIB',
-      );
+    // 6. Fallback to plain lyrics (or keep previously cached lyrics only when
+    //    networking was disabled/blocked so offline refresh doesn't blank them).
+    if (plainFallback != null) {
+      return (document: plainFallback, contacted: true);
     }
-    return plainFallback;
+    if (forceRefresh && (!allowOnline || !_storage.options.online)) {
+      final cached = await readCachedLyrics();
+      if (cached != null) return (document: cached, contacted: false);
+    }
+    return (document: null, contacted: contacted);
+  }
+
+  /// Returns all track IDs that already have a cached or user-saved lyrics file
+  /// using a single directory listing so library auto-download skips them fast.
+  Future<Set<String>> cachedLyricsTrackIds() async {
+    final ids = <String>{};
+    try {
+      final dir = await _storage.lyricsCacheDir;
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path);
+        const exts = ['.ttml', '.lrc', '.txt'];
+        String? matchedExt;
+        for (final ext in exts) {
+          if (name.endsWith(ext)) {
+            matchedExt = ext;
+            break;
+          }
+        }
+        if (matchedExt == null) continue;
+        var stem = name.substring(0, name.length - matchedExt.length);
+        if (stem.endsWith('.user')) {
+          stem = stem.substring(0, stem.length - '.user'.length);
+        }
+        if (stem.isNotEmpty) ids.add(stem);
+      }
+    } catch (_) {}
+    return ids;
+  }
+
+  /// Returns true when [track] already has local sidecar or embedded lyrics so
+  /// background auto-download can skip it without making network requests.
+  Future<bool> hasSidecarOrEmbeddedLyrics(AudioTrack track) async {
+    final baseNoExt = p.join(
+      p.dirname(track.filePath),
+      p.basenameWithoutExtension(track.filePath),
+    );
+    for (final ext in const ['ttml', 'TTML', 'elrc', 'ELRC', 'lrc', 'LRC']) {
+      if (await File('$baseNoExt.$ext').exists()) return true;
+    }
+    final embedded = await _readEmbeddedLyrics(track);
+    return embedded != null && embedded.trim().isNotEmpty;
   }
 
   Future<void> _deleteIfExists(File file) async {
@@ -313,7 +421,7 @@ class LyricsService {
       p.dirname(track.filePath),
       p.basenameWithoutExtension(track.filePath),
     );
-    for (final ext in const ['ttml', 'elrc', 'lrc']) {
+    for (final ext in const ['ttml', 'TTML', 'elrc', 'ELRC', 'lrc', 'LRC']) {
       final sidecar = File('$baseNoExt.$ext');
       if (await sidecar.exists()) {
         return sidecar.readAsString();
@@ -426,9 +534,11 @@ class LyricsService {
 
   /// Word-level, Apple Music style TTML served by the BetterLyrics API.
   /// Tries several cleaned-up spellings because the service is strict.
-  Future<String?> _fetchBetterLyricsTtml(AudioTrack track) async {
+  Future<({String? ttml, bool contacted})> _fetchBetterLyricsTtml(
+    AudioTrack track,
+  ) async {
     final artist = track.artist == 'Unknown Artist' ? '' : track.artist.trim();
-    if (artist.isEmpty) return null;
+    if (artist.isEmpty) return (ttml: null, contacted: false);
     final album = track.album == 'Unknown Album' ? '' : track.album.trim();
     final durValue = track.durationMs > 0
         ? '${(track.durationMs / 1000).round()}'
@@ -446,6 +556,7 @@ class LyricsService {
     ];
 
     final seen = <String>{};
+    var contacted = false;
     for (final params in attempts) {
       final uri = Uri.https('lyrics-api.boidu.dev', '/getLyrics', params);
       if (!seen.add(uri.toString())) continue;
@@ -453,20 +564,26 @@ class LyricsService {
         final res = await _client
             .get(uri, headers: _headers)
             .timeout(const Duration(seconds: 10));
+        if (res.statusCode < 500 && res.statusCode != 429) {
+          contacted = true;
+        }
+        if (res.statusCode == 429) break;
         if (res.statusCode != 200) continue;
         final decoded = jsonDecode(utf8.decode(res.bodyBytes));
         if (decoded is Map<String, dynamic>) {
           final ttml = decoded['ttml'];
-          if (ttml is String && ttml.trim().isNotEmpty) return ttml;
+          if (ttml is String && ttml.trim().isNotEmpty) {
+            return (ttml: ttml, contacted: true);
+          }
         }
       } catch (_) {
         continue;
       }
     }
-    return null;
+    return (ttml: null, contacted: contacted);
   }
 
-  Future<LyricsDocument?> _fetchFromLrclib(
+  Future<({LyricsDocument? document, bool contacted})> _fetchFromLrclib(
     AudioTrack track,
     Directory cacheDir, {
     int? maxDurationDiffSec,
@@ -480,6 +597,7 @@ class LyricsService {
     final mainArtist = primaryArtist(cleanArtist);
     final cleanedTitle = cleanTitle(track.title);
     final cleanAlbum = track.album == 'Unknown Album' ? '' : track.album.trim();
+    var contacted = false;
 
     try {
       if (cleanArtist.isNotEmpty) {
@@ -508,6 +626,12 @@ class LyricsService {
                 headers: _headers,
               )
               .timeout(const Duration(seconds: 8));
+          if (res.statusCode < 500 && res.statusCode != 429) {
+            contacted = true;
+          }
+          if (res.statusCode == 429) {
+            return (document: null, contacted: false);
+          }
           if (res.statusCode == 200) {
             final map =
                 jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
@@ -520,7 +644,7 @@ class LyricsService {
             }
             final doc = await _handleLrclibJson(map, track.id, cacheDir);
             if (doc != null && (maxDurationDiffSec == null || doc.isSynced)) {
-              return doc;
+              return (document: doc, contacted: true);
             }
           }
         }
@@ -535,6 +659,9 @@ class LyricsService {
             headers: _headers,
           )
           .timeout(const Duration(seconds: 8));
+      if (searchRes.statusCode < 500 && searchRes.statusCode != 429) {
+        contacted = true;
+      }
       if (searchRes.statusCode == 200) {
         final list =
             jsonDecode(utf8.decode(searchRes.bodyBytes)) as List<dynamic>;
@@ -548,14 +675,15 @@ class LyricsService {
             maxDurationDiffSec: maxDurationDiffSec,
           );
           if (best != null) {
-            return await _handleLrclibJson(best, track.id, cacheDir);
+            final doc = await _handleLrclibJson(best, track.id, cacheDir);
+            return (document: doc, contacted: true);
           }
         }
       }
     } catch (_) {
-      return null;
+      return (document: null, contacted: contacted);
     }
-    return null;
+    return (document: null, contacted: contacted);
   }
 
   static String _normMatch(String value) => value

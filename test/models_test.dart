@@ -808,6 +808,21 @@ void main() {
         expect(full.length, 8);
         expect(full.any((t) => t.id == 'b1'), isTrue);
         expect(full.any((t) => t.id == 'empty'), isFalse);
+
+        // Large libraries are capped at max 75 songs (seed + 74 random tracks).
+        final largeLibrary = List.generate(
+          120,
+          (i) => makeTrack('t$i', 'Artist ${i % 10}'),
+        );
+        final capped = MusicController.buildRandomQueue(
+          largeLibrary[5],
+          largeLibrary,
+          random: Random(99),
+        );
+        expect(capped.first.id, 't5');
+        expect(capped.length, MusicController.maxRandomQueueLength);
+        expect(capped.length, 75);
+        expect(capped.map((t) => t.id).toSet().length, 75);
       },
     );
 

@@ -87,7 +87,75 @@ class RecentSearchItem {
   }
 }
 
+enum MediaCacheCategory { animatedCovers, lyrics, artistPhotos }
+
+class MediaCacheBreakdown {
+  const MediaCacheBreakdown({
+    this.animatedCovers = 0,
+    this.lyrics = 0,
+    this.artistPhotos = 0,
+  });
+
+  final int animatedCovers;
+  final int lyrics;
+  final int artistPhotos;
+
+  int get total => animatedCovers + lyrics + artistPhotos;
+
+  int bytesFor(MediaCacheCategory category) => switch (category) {
+    MediaCacheCategory.animatedCovers => animatedCovers,
+    MediaCacheCategory.lyrics => lyrics,
+    MediaCacheCategory.artistPhotos => artistPhotos,
+  };
+
+  MediaCacheBreakdown addDelta(MediaCacheCategory category, int delta) {
+    int clampAdd(int current) =>
+        (current + delta).clamp(0, 0x7fffffffffffffff);
+    return switch (category) {
+      MediaCacheCategory.animatedCovers => MediaCacheBreakdown(
+        animatedCovers: clampAdd(animatedCovers),
+        lyrics: lyrics,
+        artistPhotos: artistPhotos,
+      ),
+      MediaCacheCategory.lyrics => MediaCacheBreakdown(
+        animatedCovers: animatedCovers,
+        lyrics: clampAdd(lyrics),
+        artistPhotos: artistPhotos,
+      ),
+      MediaCacheCategory.artistPhotos => MediaCacheBreakdown(
+        animatedCovers: animatedCovers,
+        lyrics: lyrics,
+        artistPhotos: clampAdd(artistPhotos),
+      ),
+    };
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is MediaCacheBreakdown &&
+      other.animatedCovers == animatedCovers &&
+      other.lyrics == lyrics &&
+      other.artistPhotos == artistPhotos;
+
+  @override
+  int get hashCode => Object.hash(animatedCovers, lyrics, artistPhotos);
+}
+
 class StorageService {
+  static const allCacheLimits = <int, String>{
+    -1: 'Disabled',
+    10: '10 MB',
+    25: '25 MB',
+    50: '50 MB',
+    100: '100 MB',
+    250: '250 MB',
+    500: '500 MB',
+    1024: '1 GB',
+    2048: '2 GB',
+    5120: '5 GB',
+    10240: '10 GB',
+    0: 'Unlimited',
+  };
   static const cacheLimits = <int, String>{
     -1: 'Disabled',
     100: '100 MB',
@@ -99,51 +167,226 @@ class StorageService {
     10240: '10 GB',
     0: 'Unlimited',
   };
+  static Map<int, String> cacheLimitsFor(MediaCacheCategory category) =>
+      switch (category) {
+        MediaCacheCategory.animatedCovers => cacheLimits,
+        MediaCacheCategory.lyrics => const <int, String>{
+          -1: 'Disabled',
+          10: '10 MB',
+          25: '25 MB',
+          50: '50 MB',
+          100: '100 MB',
+          250: '250 MB',
+          500: '500 MB',
+          0: 'Unlimited',
+        },
+        MediaCacheCategory.artistPhotos => const <int, String>{
+          -1: 'Disabled',
+          50: '50 MB',
+          100: '100 MB',
+          250: '250 MB',
+          500: '500 MB',
+          1024: '1 GB',
+          2048: '2 GB',
+          0: 'Unlimited',
+        },
+      };
+
   static const _cacheLimitKey = 'kmusic_cache_limit_mb';
+  static const _categoryLimitKeys = <MediaCacheCategory, String>{
+    MediaCacheCategory.animatedCovers: 'kmusic_cache_limit_animated_covers_mb',
+    MediaCacheCategory.lyrics: 'kmusic_cache_limit_lyrics_mb',
+    MediaCacheCategory.artistPhotos: 'kmusic_cache_limit_artist_photos_mb',
+  };
+  static const _categoryDefaultLimits = <MediaCacheCategory, int>{
+    MediaCacheCategory.animatedCovers: 5120,
+    MediaCacheCategory.lyrics: 100,
+    MediaCacheCategory.artistPhotos: 500,
+  };
+
+  int cacheLimitMbFor(MediaCacheCategory category) {
+    final direct = _prefs.getInt(_categoryLimitKeys[category]!);
+    if (direct != null && allCacheLimits.containsKey(direct)) return direct;
+    final legacy = _prefs.getInt(_cacheLimitKey);
+    if (legacy != null && allCacheLimits.containsKey(legacy)) return legacy;
+    return _categoryDefaultLimits[category]!;
+  }
+
+  Future<void> saveCategoryCacheLimit(
+    MediaCacheCategory category,
+    int value,
+  ) async {
+    if (!allCacheLimits.containsKey(value)) throw ArgumentError.value(value);
+    await _prefs.setInt(_categoryLimitKeys[category]!, value);
+    _noRoomCategories.remove(category);
+  }
+
   int get cacheLimitMb {
     final value = _prefs.getInt(_cacheLimitKey);
-    return cacheLimits.containsKey(value) ? value! : 5120;
+    return allCacheLimits.containsKey(value) ? value! : 5120;
   }
 
   Future<void> saveCacheLimit(int value) async {
-    if (!cacheLimits.containsKey(value)) throw ArgumentError.value(value);
+    if (!allCacheLimits.containsKey(value)) throw ArgumentError.value(value);
     await _prefs.setInt(_cacheLimitKey, value);
+    for (final key in _categoryLimitKeys.values) {
+      await _prefs.setInt(key, value);
+    }
+    _noRoomCategories.clear();
   }
 
-  bool get downloadsDisabled => cacheLimitMb == -1;
+  bool isCategoryDisabled(MediaCacheCategory category) =>
+      cacheLimitMbFor(category) == -1;
+  bool get downloadsDisabled =>
+      MediaCacheCategory.values.every(isCategoryDisabled);
   // Only generated downloads belong to the cache. Catalog metadata and
   // user files are permanent library data, regardless of the selected limit.
   final downloadBytes = ValueNotifier<int?>(null);
+  final cacheBreakdown = ValueNotifier<MediaCacheBreakdown?>(null);
   int get _estimatedBytes => downloadBytes.value ?? 0;
-  void _changeBytes(int delta) {
+
+  static MediaCacheCategory? _cacheCategoryForPath(String filePath) {
+    final folder = p.basename(p.dirname(filePath));
+    return switch (folder) {
+      'canvas_cache' => MediaCacheCategory.animatedCovers,
+      'lyrics_cache' => MediaCacheCategory.lyrics,
+      'artist_cache' || 'kmusic_portraits' => MediaCacheCategory.artistPhotos,
+      _ => null,
+    };
+  }
+
+  void _changeBytes(
+    int delta, {
+    Map<MediaCacheCategory, int> categoryDeltas = const {},
+  }) {
     downloadBytes.value = (_estimatedBytes + delta).clamp(
       0,
       0x7fffffffffffffff,
     );
+    final current = cacheBreakdown.value;
+    if (current != null && categoryDeltas.isNotEmpty) {
+      var next = current;
+      for (final entry in categoryDeltas.entries) {
+        if (entry.value != 0) {
+          next = next.addDelta(entry.key, entry.value);
+        }
+      }
+      cacheBreakdown.value = next;
+    }
   }
 
   Future<void> removeDownload(File file) async {
     final stat = await file.stat();
     if (stat.type != FileSystemEntityType.file) return;
     await file.delete();
-    _changeBytes(-stat.size);
-    _noRoom = false;
+    final category = _cacheCategoryForPath(file.path);
+    _changeBytes(
+      -stat.size,
+      categoryDeltas: category == null ? const {} : {category: -stat.size},
+    );
+    if (category != null) {
+      _noRoomCategories.remove(category);
+    } else {
+      _noRoomCategories.clear();
+    }
   }
 
-  bool _noRoom = false;
+  final Set<MediaCacheCategory> _noRoomCategories = {};
   int _generation = 0;
   bool _cleaning = false;
+  bool get isCleaning => _cleaning;
+  Future<void> _cleanupTail = Future.value();
+  Future<void> waitForCleanup() => _cleaning ? _cleanupTail : Future.value();
   final _scanKey = Object();
+  final _scanCategoryKey = Object();
   final _catalogKey = Object();
   Future<void> _writes = Future.value();
-  bool get cacheFull =>
-      cacheLimitMb > 0 &&
-      (_noRoom || _estimatedBytes >= cacheLimitMb * 1024 * 1024);
+  Set<String> Function()? activePathsProvider;
+  void Function(MediaCacheCategory category)? onCategoryEvicted;
+  final Map<String, DateTime> _lastTouched = {};
+
+  /// Refreshes a cached file's modification timestamp (throttled to once every
+  /// 6 hours per path) so on-the-fly cache eviction removes least-recently-used
+  /// items rather than frequently played favorites.
+  void touchDownload(String? filePath) {
+    if (filePath == null ||
+        filePath.isEmpty ||
+        filePath.startsWith('http://') ||
+        filePath.startsWith('https://')) {
+      return;
+    }
+    final category = _cacheCategoryForPath(filePath);
+    if (category == null) return;
+    final normalized = p.normalize(filePath);
+    final now = DateTime.now();
+    final previous = _lastTouched[normalized];
+    if (previous != null && now.difference(previous) < const Duration(hours: 6)) {
+      return;
+    }
+    if (_lastTouched.length > 500) {
+      _lastTouched.removeWhere(
+        (_, ts) => now.difference(ts) >= const Duration(hours: 6),
+      );
+    }
+    _lastTouched[normalized] = now;
+    unawaited(_touchFileAndSibling(filePath, category, now));
+  }
+
+  Future<void> _touchFileAndSibling(
+    String filePath,
+    MediaCacheCategory category,
+    DateTime now,
+  ) async {
+    try {
+      final file = File(filePath);
+      if (await file.exists()) {
+        await file.setLastModified(now);
+      }
+      if (category == MediaCacheCategory.animatedCovers) {
+        final ext = p.extension(filePath).toLowerCase();
+        final siblingExt = ext == '.m3u8'
+            ? '.mp4'
+            : ext == '.mp4'
+            ? '.m3u8'
+            : null;
+        if (siblingExt != null) {
+          final sibling = File(p.setExtension(filePath, siblingExt));
+          if (await sibling.exists()) {
+            await sibling.setLastModified(now);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  bool get inDownloadScan => Zone.current[_scanKey] != null;
+
+  bool isCategoryFull(MediaCacheCategory category) {
+    final limit = cacheLimitMbFor(category);
+    if (limit <= 0) return false;
+    final used = cacheBreakdown.value?.bytesFor(category) ?? 0;
+    return _noRoomCategories.contains(category) || used >= limit * 1024 * 1024;
+  }
+
+  bool get cacheFull => MediaCacheCategory.values.any(isCategoryFull);
+  bool canScanCategory(MediaCacheCategory category) =>
+      options.online &&
+      !_cleaning &&
+      !isCategoryDisabled(category) &&
+      !isCategoryFull(category);
+  bool canCacheCategory(MediaCacheCategory category) =>
+      options.online &&
+      !_cleaning &&
+      !isCategoryDisabled(category) &&
+      (!inDownloadScan || !isCategoryFull(category));
   bool get canScan =>
       options.online && !_cleaning && !downloadsDisabled && !cacheFull;
   // Metadata remains available after cache cleanup. Only the media portion
   // of a running catalog scan belongs to the old download generation.
   bool get inCatalogScan => Zone.current[_catalogKey] != null;
+  bool canScanMediaFor(MediaCacheCategory category) =>
+      canScanCategory(category) &&
+      (!inCatalogScan || Zone.current[_catalogKey] == _generation);
   bool get canScanMedia =>
       canScan && (!inCatalogScan || Zone.current[_catalogKey] == _generation);
   Future<void> runCatalogScan(Future<void> Function() scan) =>
@@ -151,41 +394,121 @@ class StorageService {
 
   bool get scanCancelled {
     final token = Zone.current[_scanKey];
-    return token != null && (token != _generation || !canScan);
+    if (token == null) return false;
+    final category = Zone.current[_scanCategoryKey] as MediaCacheCategory?;
+    final allowed = category != null ? canScanCategory(category) : canScan;
+    return token != _generation || !allowed;
   }
 
   // Keep a cancelled library scan separate from concurrent, user-opened items.
-  Future<T> runDownloadScan<T>(Future<T> Function() scan) =>
-      runZoned(scan, zoneValues: {_scanKey: _generation});
+  Future<T> runDownloadScan<T>(
+    Future<T> Function() scan, {
+    MediaCacheCategory? category,
+  }) => runZoned(
+    scan,
+    zoneValues: {
+      _scanKey: _generation,
+      if (category != null) _scanCategoryKey: category,
+    },
+  );
 
   Future<bool> saveDownload(
     Map<File, List<int>> files, {
     bool temporary = false,
   }) {
     final generation = _generation;
+    final inScan = inDownloadScan;
     final task = _writes.then((_) async {
-      if (_cleaning ||
-          generation != _generation ||
-          scanCancelled ||
-          (downloadsDisabled && !temporary))
+      if (_cleaning || generation != _generation || scanCancelled) {
         return false;
+      }
       var growth = 0;
+      final categoryDeltas = <MediaCacheCategory, int>{};
+      final incomingBytes = <MediaCacheCategory, int>{};
       for (final entry in files.entries) {
         final old = await entry.key.stat();
-        growth +=
+        final delta =
             entry.value.length -
             (old.type == FileSystemEntityType.file ? old.size : 0);
+        growth += delta;
+        final category = _cacheCategoryForPath(entry.key.path);
+        if (category != null) {
+          categoryDeltas[category] = (categoryDeltas[category] ?? 0) + delta;
+          incomingBytes[category] =
+              (incomingBytes[category] ?? 0) + entry.value.length;
+        }
       }
-      if (!temporary &&
-          cacheLimitMb > 0 &&
-          _estimatedBytes + growth > cacheLimitMb * 1024 * 1024) {
-        _noRoom = true;
-        return false;
+      if (!temporary) {
+        if (categoryDeltas.isNotEmpty) {
+          final evictBudgets = <MediaCacheCategory, int>{};
+          for (final entry in categoryDeltas.entries) {
+            final cat = entry.key;
+            final delta = entry.value;
+            if (isCategoryDisabled(cat)) return false;
+            final limit = cacheLimitMbFor(cat);
+            if (limit <= 0) continue;
+            final limitBytes = limit * 1024 * 1024;
+            if ((incomingBytes[cat] ?? 0) > limitBytes) {
+              // Single item exceeds the entire category limit — never wipe
+              // existing cached items for something that cannot fit.
+              return false;
+            }
+            final used = cacheBreakdown.value?.bytesFor(cat);
+            if (inScan) {
+              if ((used ?? 0) + delta > limitBytes) {
+                _noRoomCategories.add(cat);
+                return false;
+              }
+            } else if (used == null || used + delta > limitBytes) {
+              evictBudgets[cat] = (limitBytes - delta).clamp(0, limitBytes);
+            }
+          }
+          if (evictBudgets.isNotEmpty) {
+            final root = _appDocDir.path;
+            final protected = _protectedDownloadPaths();
+            final active = <String>{
+              ...?activePathsProvider?.call(),
+              for (final file in files.keys) file.path,
+            };
+            final evicted = await _runTrimIsolate(
+              root,
+              protected,
+              active: active,
+              includeTemporary: true,
+              categoryBudgets: evictBudgets,
+            );
+            if (_cleaning || generation != _generation) return false;
+            downloadBytes.value = evicted.bytes;
+            cacheBreakdown.value = evicted.breakdown;
+            if (evicted.removed) {
+              for (final cat in evictBudgets.keys) {
+                onCategoryEvicted?.call(cat);
+              }
+            }
+            for (final entry in evictBudgets.entries) {
+              final cat = entry.key;
+              final limitBytes = cacheLimitMbFor(cat) * 1024 * 1024;
+              if (evicted.breakdown.bytesFor(cat) + categoryDeltas[cat]! >
+                  limitBytes) {
+                _noRoomCategories.add(cat);
+                return false;
+              }
+              _noRoomCategories.remove(cat);
+            }
+          }
+        } else {
+          if (downloadsDisabled) return false;
+          if (cacheLimitMb > 0 &&
+              _estimatedBytes + growth > cacheLimitMb * 1024 * 1024) {
+            _noRoomCategories.addAll(MediaCacheCategory.values);
+            return false;
+          }
+        }
       }
       for (final entry in files.entries) {
         await entry.key.writeAsBytes(entry.value);
       }
-      _changeBytes(growth);
+      _changeBytes(growth, categoryDeltas: categoryDeltas);
       return true;
     });
     _writes = task.then<void>((_) {}, onError: (Object _) {});
@@ -193,49 +516,117 @@ class StorageService {
   }
 
   Future<void> saveDownloadedLyrics(File file, String text) async {
-    if (!downloadsDisabled) await saveDownload({file: utf8.encode(text)});
+    if (!isCategoryDisabled(MediaCacheCategory.lyrics)) {
+      await saveDownload({file: utf8.encode(text)});
+    }
+  }
+
+  Set<String> _protectedDownloadPaths() => {
+    for (final key in _prefs.getKeys())
+      if (key.startsWith(_keyCanvasPrefix) ||
+          key.startsWith(_keyArtistPhotoPrefix))
+        if (_prefs.get(key) case final String path) path,
+  };
+
+  static Future<({bool removed, int bytes, MediaCacheBreakdown breakdown})>
+  _runTrimIsolate(
+    String root,
+    Set<String> protected, {
+    Set<String> active = const {},
+    bool includeTemporary = false,
+    Map<MediaCacheCategory, int>? categoryBudgets,
+  }) => Isolate.run(
+    () => _trimMediaCache(
+      root,
+      0x7fffffffffffffff,
+      protected,
+      active: active,
+      includeTemporary: includeTemporary,
+      categoryBudgets: categoryBudgets,
+    ),
+  );
+
+  int _budgetForCategory(MediaCacheCategory category, {bool clear = false}) {
+    if (clear) return 0;
+    final limit = cacheLimitMbFor(category);
+    if (limit < 0) return 0;
+    if (limit == 0) return 0x7fffffffffffffff;
+    return limit * 1024 * 1024;
+  }
+
+  Future<MediaCacheBreakdown?> measureDownloads() async {
+    if (_cleaning) return cacheBreakdown.value;
+    final generation = _generation;
+    await _writes;
+    if (_cleaning || generation != _generation) return cacheBreakdown.value;
+    final root = _appDocDir.path;
+    final protected = _protectedDownloadPaths();
+    final result = await Isolate.run(
+      () => _trimMediaCache(
+        root,
+        0x7fffffffffffffff,
+        protected,
+        includeTemporary: true,
+      ),
+    );
+    if (_cleaning || generation != _generation) return cacheBreakdown.value;
+    downloadBytes.value = result.bytes;
+    cacheBreakdown.value = result.breakdown;
+    return result.breakdown;
   }
 
   Future<bool> trimDownloads(
     Set<String> activePaths, {
     bool clear = false,
+    MediaCacheCategory? category,
   }) async {
-    final limit = cacheLimitMb;
-    final budget = clear || limit < 0
-        ? 0
-        : limit == 0
-        ? 0x7fffffffffffffff
-        : limit * 1024 * 1024;
+    final categoryBudgets = category != null
+        ? {category: _budgetForCategory(category, clear: clear)}
+        : {
+            for (final c in MediaCacheCategory.values)
+              c: _budgetForCategory(c, clear: clear),
+          };
     _generation++;
     _cleaning = true;
+    final cleanupDone = Completer<void>();
+    _cleanupTail = cleanupDone.future;
     try {
       await _writes;
       final root = _appDocDir.path;
-      final protected = {
-        for (final key in _prefs.getKeys())
-          if (key.startsWith(_keyCanvasPrefix) ||
-              key.startsWith(_keyArtistPhotoPrefix))
-            if (_prefs.get(key) case final String path) path,
-      };
+      final protected = _protectedDownloadPaths();
       final result = await Isolate.run(
         () => _trimMediaCache(
           root,
-          budget,
+          0x7fffffffffffffff,
           protected,
           active: activePaths,
           includeTemporary: true,
+          categoryBudgets: categoryBudgets,
         ),
       );
       downloadBytes.value = result.bytes;
-      _noRoom = false;
-      if (result.bytes > budget && activePaths.isEmpty) {
-        throw const FileSystemException(
-          'Some cache files could not be removed',
-        );
+      cacheBreakdown.value = result.breakdown;
+      if (category != null) {
+        _noRoomCategories.remove(category);
+      } else {
+        _noRoomCategories.clear();
+      }
+      if (activePaths.isEmpty) {
+        for (final entry in categoryBudgets.entries) {
+          if (result.breakdown.bytesFor(entry.key) > entry.value) {
+            throw const FileSystemException(
+              'Some cache files could not be removed',
+            );
+          }
+        }
       }
       return result.removed;
     } finally {
       _cleaning = false;
+      if (!cleanupDone.isCompleted) cleanupDone.complete();
+      if (identical(_cleanupTail, cleanupDone.future)) {
+        _cleanupTail = Future.value();
+      }
     }
   }
 
@@ -267,7 +658,11 @@ class StorageService {
         }.contains(key) ||
         key.startsWith('removed_motion_'))
       return bool;
-    if ({_keyLyricsOffset, _cacheLimitKey}.contains(key) ||
+    if ({
+          _keyLyricsOffset,
+          _cacheLimitKey,
+          ..._categoryLimitKeys.values,
+        }.contains(key) ||
         key.startsWith('$_keyLyricsOffset.') ||
         key.startsWith(_keyAlbumReleaseYearPrefix))
       return int;
@@ -305,10 +700,13 @@ class StorageService {
         continue;
       }
       if (type == bool && v is bool) await _prefs.setBool(k, v);
-      if (type == int &&
-          v is int &&
-          (k != _cacheLimitKey || cacheLimits.containsKey(v)))
-        await _prefs.setInt(k, v);
+      if (type == int && v is int) {
+        final isLimitKey =
+            k == _cacheLimitKey || _categoryLimitKeys.values.contains(k);
+        if (!isLimitKey || allCacheLimits.containsKey(v)) {
+          await _prefs.setInt(k, v);
+        }
+      }
       if (type == String && v is String) await _prefs.setString(k, v);
       if (type == List && v is List) {
         final values = v.whereType<String>().toSet();
@@ -317,6 +715,14 @@ class StorageService {
           k,
           k == _keyEqBands ? v.whereType<String>().toList() : values.toList(),
         );
+      }
+    }
+    final legacyLimit = data[_cacheLimitKey];
+    if (legacyLimit is int && allCacheLimits.containsKey(legacyLimit)) {
+      for (final key in _categoryLimitKeys.values) {
+        if (!data.containsKey(key)) {
+          await _prefs.setInt(key, legacyLimit);
+        }
       }
     }
   }
@@ -418,6 +824,8 @@ class StorageService {
       File(p.join(_appDocDir.path, 'kazu_playlists.json'));
   File get _catalogScanFile =>
       File(p.join(_appDocDir.path, 'kazu_catalog_scan.json'));
+  File get _lyricsScanFile =>
+      File(p.join(_appDocDir.path, 'kazu_lyrics_scan.json'));
   File get _historyFile =>
       File(p.join(_appDocDir.path, 'kazu_listening_history.json'));
 
@@ -975,6 +1383,52 @@ class StorageService {
     return save;
   }
 
+  Future<void> _lyricsScanSaveTail = Future.value();
+
+  Future<Map<String, int>> loadLyricsMissCache() async {
+    await _lyricsScanSaveTail;
+    try {
+      if (!await _lyricsScanFile.exists()) return {};
+      final raw = await _lyricsScanFile.readAsString();
+      if (raw.trim().isEmpty) return {};
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      final out = <String, int>{};
+      for (final entry in decoded.entries) {
+        final key = entry.key;
+        final value = entry.value;
+        if (key is String && value is int) {
+          out[key] = value;
+        }
+      }
+      return out;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveLyricsMissCache(Map<String, int> data) {
+    final snapshot = Map<String, dynamic>.from(data);
+    final path = _lyricsScanFile.path;
+    final save = _lyricsScanSaveTail.then(
+      (_) => _saveCatalogSnapshot(path, snapshot),
+    );
+    _lyricsScanSaveTail = save.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return save;
+  }
+
+  Future<void> clearLyricsMissCache() async {
+    await _lyricsScanSaveTail;
+    try {
+      if (_lyricsScanFile.existsSync()) {
+        _lyricsScanFile.deleteSync();
+      }
+    } catch (_) {}
+  }
+
   int loadTagSchemaVersion() => _prefs.getInt(_keyTagSchemaVersion) ?? 1;
   Future<void> saveTagSchemaVersion(int version) =>
       _prefs.setInt(_keyTagSchemaVersion, version);
@@ -1093,20 +1547,25 @@ class StorageService {
 bool trimMediaCache(String root, int budget, Set<String> protected) =>
     _trimMediaCache(root, budget, protected).removed;
 
-({bool removed, int bytes}) _trimMediaCache(
+({bool removed, int bytes, MediaCacheBreakdown breakdown}) _trimMediaCache(
   String root,
   int budget,
   Set<String> protected, {
   Set<String> active = const {},
   bool includeTemporary = false,
+  Map<MediaCacheCategory, int>? categoryBudgets,
 }) {
   final motion = RegExp(r'^am_(?:tall_)?[0-9a-f-]+(?:_\d+)?\.(mp4|m3u8)$');
   final portraits = RegExp(r'^[0-9a-f-]+(?:_v\d+)?\.(jpg|png)$');
-  final videos = <String>{};
-  final groups = <String, List<File>>{};
-  final sizes = <String, int>{};
+  final normalizedProtected = protected.map(p.normalize).toSet();
+  final groups = <String, List<({File file, int size})>>{};
+  final groupCategories = <String, MediaCacheCategory>{};
   final dates = <String, DateTime>{};
-  var total = 0;
+  final categoryTotals = <MediaCacheCategory, int>{
+    MediaCacheCategory.animatedCovers: 0,
+    MediaCacheCategory.lyrics: 0,
+    MediaCacheCategory.artistPhotos: 0,
+  };
   var removed = false;
   for (final folder in [
     'canvas_cache',
@@ -1114,6 +1573,11 @@ bool trimMediaCache(String root, int budget, Set<String> protected) =>
     'lyrics_cache',
     if (includeTemporary) 'kmusic_portraits',
   ]) {
+    final category = switch (folder) {
+      'canvas_cache' => MediaCacheCategory.animatedCovers,
+      'lyrics_cache' => MediaCacheCategory.lyrics,
+      _ => MediaCacheCategory.artistPhotos,
+    };
     final dir = Directory(
       p.join(
         folder == 'kmusic_portraits' ? Directory.systemTemp.path : root,
@@ -1125,50 +1589,120 @@ bool trimMediaCache(String root, int budget, Set<String> protected) =>
       final name = p.basename(file.path);
       if (folder == 'canvas_cache' && !motion.hasMatch(name)) continue;
       if ((folder == 'artist_cache' || folder == 'kmusic_portraits') &&
-          !portraits.hasMatch(name))
+          !portraits.hasMatch(name)) {
         continue;
+      }
       if (folder == 'lyrics_cache' &&
           (name.contains('.user.') ||
-              !['.ttml', '.lrc', '.txt'].contains(p.extension(name))))
+              !['.ttml', '.lrc', '.txt'].contains(p.extension(name)))) {
         continue;
+      }
       final stat = file.statSync();
       if (stat.type != FileSystemEntityType.file) continue;
       final key = folder == 'canvas_cache'
           ? p.withoutExtension(file.path)
           : file.path;
-      if (folder == 'canvas_cache') videos.add(key);
-      (groups[key] ??= []).add(file);
-      if (!protected.contains(file.path)) total += stat.size;
-      sizes[key] = (sizes[key] ?? 0) + stat.size;
+      (groups[key] ??= []).add((file: file, size: stat.size));
+      groupCategories[key] = category;
+      if (!normalizedProtected.contains(p.normalize(file.path))) {
+        categoryTotals[category] = categoryTotals[category]! + stat.size;
+      }
       if (dates[key] == null || dates[key]!.isBefore(stat.modified)) {
         dates[key] = stat.modified;
       }
     }
   }
-  if (total <= budget) return (removed: removed, bytes: total);
-  final preserved = {...protected, ...active}.map(p.normalize).toSet();
+  MediaCacheBreakdown buildBreakdown() => MediaCacheBreakdown(
+    animatedCovers: categoryTotals[MediaCacheCategory.animatedCovers]!,
+    lyrics: categoryTotals[MediaCacheCategory.lyrics]!,
+    artistPhotos: categoryTotals[MediaCacheCategory.artistPhotos]!,
+  );
+
+  final preserved = {...normalizedProtected, ...active.map(p.normalize)};
+
+  if (categoryBudgets != null) {
+    for (final budgetEntry in categoryBudgets.entries) {
+      final cat = budgetEntry.key;
+      final catBudget = budgetEntry.value;
+      if (categoryTotals[cat]! <= catBudget) continue;
+      final oldest = [
+        for (final key in groups.keys)
+          if (groupCategories[key] == cat) key,
+      ]..sort((a, b) => dates[a]!.compareTo(dates[b]!));
+      for (final key in oldest) {
+        if (categoryTotals[cat]! <= catBudget) break;
+        final files = groups[key]!;
+        if (files.any(
+          (item) => preserved.contains(p.normalize(item.file.path)),
+        )) {
+          continue;
+        }
+        var deletedSize = 0;
+        for (final item in files) {
+          try {
+            item.file.deleteSync();
+            removed = true;
+            deletedSize += item.size;
+          } on FileSystemException {
+            // A download may have been replaced or removed during cleanup.
+          }
+        }
+        if (deletedSize > 0) {
+          categoryTotals[cat] = (categoryTotals[cat]! - deletedSize).clamp(
+            0,
+            0x7fffffffffffffff,
+          );
+        }
+      }
+    }
+    final breakdown = buildBreakdown();
+    return (removed: removed, bytes: breakdown.total, breakdown: breakdown);
+  }
+
+  var total =
+      categoryTotals[MediaCacheCategory.animatedCovers]! +
+      categoryTotals[MediaCacheCategory.lyrics]! +
+      categoryTotals[MediaCacheCategory.artistPhotos]!;
+  if (total <= budget) {
+    final breakdown = buildBreakdown();
+    return (removed: removed, bytes: breakdown.total, breakdown: breakdown);
+  }
+
   final oldest = groups.keys.toList()
     ..sort((a, b) {
       // Free large videos before evicting hundreds of small photos and lyrics.
-      if (videos.contains(a) != videos.contains(b))
-        return videos.contains(a) ? -1 : 1;
+      final aVideo = groupCategories[a] == MediaCacheCategory.animatedCovers;
+      final bVideo = groupCategories[b] == MediaCacheCategory.animatedCovers;
+      if (aVideo != bVideo) return aVideo ? -1 : 1;
       return dates[a]!.compareTo(dates[b]!);
     });
   for (final key in oldest) {
     if (total <= budget) break;
     final files = groups[key]!;
-    if (files.any((file) => preserved.contains(p.normalize(file.path))))
-      continue;
-    try {
-      for (final file in files) {
-        file.deleteSync();
-        removed = true;
-      }
-      total -= sizes[key]!;
-    } on FileSystemException {
-      // A download may have been replaced or removed during cleanup.
+    if (files.any(
+      (item) => preserved.contains(p.normalize(item.file.path)),
+    )) {
       continue;
     }
+    var deletedSize = 0;
+    for (final item in files) {
+      try {
+        item.file.deleteSync();
+        removed = true;
+        deletedSize += item.size;
+      } on FileSystemException {
+        // A download may have been replaced or removed during cleanup.
+      }
+    }
+    if (deletedSize > 0) {
+      final cat = groupCategories[key]!;
+      categoryTotals[cat] = (categoryTotals[cat]! - deletedSize).clamp(
+        0,
+        0x7fffffffffffffff,
+      );
+      total = (total - deletedSize).clamp(0, 0x7fffffffffffffff);
+    }
   }
-  return (removed: removed, bytes: total);
+  final breakdown = buildBreakdown();
+  return (removed: removed, bytes: breakdown.total, breakdown: breakdown);
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../widgets/confirm_removal.dart';
 
 import 'package:flutter/material.dart';
@@ -18,10 +20,7 @@ import '../widgets/sleep_timer_sheet.dart';
 import 'listening_history_screen.dart';
 import 'replay_screen.dart';
 
-String _cacheUsageLabel(int? bytes, int limit) {
-  if (limit < 0) return 'Disabled';
-  final label = StorageService.cacheLimits[limit];
-  if (bytes == null) return '$label · Calculating size…';
+String _formatCacheBytes(int bytes) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   var amount = bytes.toDouble();
   var unit = 0;
@@ -29,12 +28,18 @@ String _cacheUsageLabel(int? bytes, int limit) {
     amount /= 1024;
     unit++;
   }
-  final size =
-      '${amount.toStringAsFixed(unit == 0
-          ? 0
-          : unit >= 3
-          ? 2
-          : 1)} ${units[unit]}';
+  return '${amount.toStringAsFixed(unit == 0
+      ? 0
+      : unit >= 3
+      ? 2
+      : 1)} ${units[unit]}';
+}
+
+String _cacheUsageLabel(int? bytes, int limit) {
+  if (limit < 0) return 'Disabled';
+  final label = StorageService.allCacheLimits[limit] ?? '$limit MB';
+  if (bytes == null) return '$label · Calculating size…';
+  final size = _formatCacheBytes(bytes);
   return limit > 0 ? '$size used of $label' : '$label · $size used';
 }
 
@@ -119,9 +124,18 @@ class SettingsScreen extends StatelessWidget {
               color: p.iconIdle,
               size: 22,
             ),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(builder: (_) => _CategoryPage(category)),
-            ),
+            onTap: () {
+              if (category == _Category.storage) {
+                final controller = context.read<MusicController>();
+                if (controller.cacheBreakdown.value == null &&
+                    !controller.allDownloadsDisabled) {
+                  unawaited(controller.refreshCacheUsage());
+                }
+              }
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => _CategoryPage(category)),
+              );
+            },
           ),
           Divider(
             height: 1,
@@ -453,7 +467,8 @@ class _CategoryPage extends StatelessWidget {
                   section('Sync & controls', [
                     _SettingsSwitchRow(
                       title: 'Auto-fetch Synced Lyrics',
-                      subtitle: 'Automatically fetch word-synced and line-synced lyrics',
+                      subtitle:
+                          'Automatically download and cache synced lyrics for your library',
                       value: controller.autoFetchLyrics,
                       onChanged: controller.setAutoFetchLyrics,
                     ),
@@ -583,19 +598,6 @@ class _CategoryPage extends StatelessWidget {
                         ),
                       ),
                     _SettingsActionRow(
-                      title: 'Scan library metadata',
-                      busy: controller.isScanningCatalog,
-                      subtitle: controller.isScanningCatalog
-                          ? 'Scanning library metadata...'
-                          : controller.cacheLimitMb < 0 || controller.cacheFull
-                          ? 'Scan release types, artist credits and genres without downloading artwork'
-                          : 'Scan release types, artist credits, genres, artist photos and motion covers',
-                      onTap: () {
-                        controller.autoScanCatalog();
-                        showCleanToast(context, 'Scanning library metadata...');
-                      },
-                    ),
-                    _SettingsActionRow(
                       title: 'Hidden albums',
                       subtitle: controller.hiddenAlbums.isEmpty
                           ? 'None'
@@ -690,88 +692,285 @@ class _CategoryPage extends StatelessWidget {
                       'Wi-Fi only downloads',
                       'Artwork, artist photos, metadata and online lyrics',
                     ),
-                  ]),
-                  section('Cache', [
-                    ValueListenableBuilder<int?>(
-                      valueListenable: controller.cacheUsage,
-                      builder: (context, bytes, _) => _SettingsActionRow(
-                        title: 'Cache limit',
-                        busy: controller.cleaningCache,
-                        busySubtitle: 'Updating cache…',
-                        subtitle: _cacheUsageLabel(
-                          bytes,
-                          controller.cacheLimitMb,
+                    _SettingsActionRow(
+                      title: 'Scan & download all',
+                      busy: controller.isAnyMediaDownloadActive,
+                      busySubtitle: () {
+                        if (controller.isDownloadingLyrics &&
+                            controller.lyricsDownloadTotal > 0) {
+                          return controller.isScanningCatalog
+                              ? 'Scanning metadata & lyrics (${controller.lyricsDownloadDone} / ${controller.lyricsDownloadTotal})…'
+                              : 'Downloading lyrics (${controller.lyricsDownloadDone} / ${controller.lyricsDownloadTotal})…';
+                        }
+                        if (controller.isDownloadingAnimatedCovers) {
+                          return controller.motionDownloadTotal > 0
+                              ? 'Downloading animated covers (${controller.motionDownloadDone} / ${controller.motionDownloadTotal})…'
+                              : 'Checking animated covers…';
+                        }
+                        if (controller.isDownloadingArtistPhotos) {
+                          return controller.artistPhotoDownloadTotal > 0
+                              ? 'Downloading artist photos (${controller.artistPhotoDownloadDone} / ${controller.artistPhotoDownloadTotal})…'
+                              : 'Checking artist photos…';
+                        }
+                        return 'Scanning library metadata…';
+                      }(),
+                      subtitle: switch ((
+                        controller.canDownloadCategory(
+                          MediaCacheCategory.animatedCovers,
                         ),
-                        onTap: () async {
-                          final selected = await showCleanOptionSheet<int>(
-                            context: context,
-                            title: 'Cache limit',
-                            selectedValue: controller.cacheLimitMb,
-                            options: [
-                              for (final entry
-                                  in StorageService.cacheLimits.entries)
-                                CleanSheetOption<int>(
-                                  value: entry.key,
-                                  label: entry.value,
-                                  subtitle: entry.key == -1
-                                      ? 'Clear downloads and fetch artwork and lyrics only as you open or play music.'
-                                      : null,
-                                ),
-                            ],
+                        controller.autoFetchLyrics &&
+                            controller.canDownloadCategory(
+                              MediaCacheCategory.lyrics,
+                            ),
+                        controller.canDownloadCategory(
+                          MediaCacheCategory.artistPhotos,
+                        ),
+                      )) {
+                        (true, true, true) =>
+                          'Metadata, animated covers, lyrics and artist photos',
+                        (true, true, false) =>
+                          'Metadata, animated covers and lyrics',
+                        (true, false, true) =>
+                          'Metadata, animated covers and artist photos',
+                        (false, true, true) =>
+                          'Metadata, lyrics and artist photos',
+                        (true, false, false) => 'Metadata and animated covers',
+                        (false, true, false) => 'Metadata and lyrics',
+                        (false, false, true) => 'Metadata and artist photos',
+                        (false, false, false) =>
+                          'Release types, artist credits and genres',
+                      },
+                      onTap: () {
+                        if (controller.allTracks.isEmpty) {
+                          showCleanToast(context, 'Scan device music first');
+                          return;
+                        }
+                        if (!controller.options.online) {
+                          showCleanToast(
+                            context,
+                            'Connect to Wi-Fi or turn off Wi-Fi only downloads',
                           );
-                          if (!context.mounted) return;
-                          if (selected != null &&
-                              selected != controller.cacheLimitMb) {
+                          return;
+                        }
+                        controller.autoScanCatalog();
+                        controller.autoDownloadLyrics(forceRetryMisses: true);
+                        showCleanToast(
+                          context,
+                          'Scanning library metadata and downloads…',
+                        );
+                      },
+                    ),
+                  ]),
+                  ValueListenableBuilder<MediaCacheBreakdown?>(
+                    valueListenable: controller.cacheBreakdown,
+                    builder: (context, breakdown, _) => section('Cache', [
+                      for (final spec in const [
+                        (
+                          category: MediaCacheCategory.animatedCovers,
+                          title: 'Animated covers',
+                          downloadLabel: 'Download missing animated covers',
+                          downloadToast: 'Downloading missing animated covers…',
+                          disabledHint:
+                              'Clear downloaded animated covers and stream only as you open or play music.',
+                          clearTitle: 'Clear animated covers?',
+                          clearBody:
+                              'Downloaded animated covers will be removed. Your music files and custom covers will stay.',
+                          clearedToast: 'Animated covers cache cleared',
+                          disabledToast:
+                              'Animated covers cache disabled. Covers will stream on demand.',
+                        ),
+                        (
+                          category: MediaCacheCategory.lyrics,
+                          title: 'Lyrics',
+                          downloadLabel: 'Download missing lyrics',
+                          downloadToast: 'Downloading missing lyrics…',
+                          disabledHint:
+                              'Clear downloaded lyrics and fetch online lyrics only as you play music.',
+                          clearTitle: 'Clear lyrics cache?',
+                          clearBody:
+                              'Downloaded lyrics will be removed. Your custom, edited and embedded lyrics will stay.',
+                          clearedToast: 'Lyrics cache cleared',
+                          disabledToast:
+                              'Lyrics cache disabled. Online lyrics will load on demand.',
+                        ),
+                        (
+                          category: MediaCacheCategory.artistPhotos,
+                          title: 'Artist photos',
+                          downloadLabel: 'Download missing artist photos',
+                          downloadToast: 'Downloading missing artist photos…',
+                          disabledHint:
+                              'Clear downloaded artist photos and load them only as you open an artist.',
+                          clearTitle: 'Clear artist photos?',
+                          clearBody:
+                              'Downloaded artist photos will be removed. Your custom artist photos will stay.',
+                          clearedToast: 'Artist photos cache cleared',
+                          disabledToast:
+                              'Artist photos cache disabled. Photos will load on demand.',
+                        ),
+                      ])
+                        _CacheCategoryRow(
+                          title: spec.title,
+                          bytes: breakdown?.bytesFor(spec.category),
+                          limitMb: controller.cacheLimitFor(spec.category),
+                          downloadingLabel: controller
+                              .categoryDownloadProgressLabel(spec.category),
+                          busy:
+                              controller.cleaningCache &&
+                              (controller.cleaningCacheCategory == null ||
+                                  controller.cleaningCacheCategory ==
+                                      spec.category),
+                          anyBusy: controller.cleaningCache,
+                          onTapOptions: () async {
+                            final currentLimit = controller.cacheLimitFor(
+                              spec.category,
+                            );
+                            final currentBytes =
+                                breakdown?.bytesFor(spec.category) ?? 0;
+                            final isLyricsOff =
+                                spec.category == MediaCacheCategory.lyrics &&
+                                !controller.autoFetchLyrics;
+                            final hasTracks = controller.allTracks.isNotEmpty;
+                            final canDownload =
+                                hasTracks &&
+                                currentLimit >= 0 &&
+                                !isLyricsOff &&
+                                controller.options.online &&
+                                !controller.isCacheCategoryFull(spec.category);
+                            final downloadSubtitle = !hasTracks
+                                ? 'Scan device music first'
+                                : currentLimit < 0
+                                ? 'Enable a cache limit first'
+                                : isLyricsOff
+                                ? 'Enable Auto-fetch Synced Lyrics first'
+                                : !controller.options.online
+                                ? 'Connect to Wi-Fi or turn off Wi-Fi only'
+                                : controller.isCacheCategoryFull(spec.category)
+                                ? 'Cache limit reached — raise limit or clear space'
+                                : 'Fetch and cache items missing from your library';
+
+                            final action = await showCleanOptionSheet<String>(
+                              context: context,
+                              title: spec.title,
+                              options: [
+                                CleanSheetOption<String>(
+                                  value: 'download',
+                                  label: spec.downloadLabel,
+                                  subtitle: downloadSubtitle,
+                                ),
+                                CleanSheetOption<String>(
+                                  value: 'limit',
+                                  label: 'Cache limit',
+                                  subtitle: _cacheUsageLabel(
+                                    breakdown?.bytesFor(spec.category),
+                                    currentLimit,
+                                  ),
+                                ),
+                              ],
+                            );
+                            if (!context.mounted || action == null) return;
+                            if (action == 'download') {
+                              if (!canDownload) {
+                                showCleanToast(context, downloadSubtitle);
+                                return;
+                              }
+                              unawaited(
+                                controller.downloadMissingCategory(
+                                  spec.category,
+                                ),
+                              );
+                              showCleanToast(context, spec.downloadToast);
+                              return;
+                            }
+                            final baseOptions = StorageService.cacheLimitsFor(
+                              spec.category,
+                            );
+                            final optionEntries = <MapEntry<int, String>>[
+                              ...baseOptions.entries,
+                              if (!baseOptions.containsKey(currentLimit) &&
+                                  StorageService.allCacheLimits.containsKey(
+                                    currentLimit,
+                                  ))
+                                MapEntry(
+                                  currentLimit,
+                                  StorageService.allCacheLimits[currentLimit]!,
+                                ),
+                            ];
+                            final selected = await showCleanOptionSheet<int>(
+                              context: context,
+                              title: '${spec.title} cache limit',
+                              selectedValue: currentLimit,
+                              options: [
+                                for (final entry in optionEntries)
+                                  CleanSheetOption<int>(
+                                    value: entry.key,
+                                    label: entry.value,
+                                    subtitle: entry.key == -1
+                                        ? spec.disabledHint
+                                        : null,
+                                  ),
+                              ],
+                            );
+                            if (!context.mounted ||
+                                selected == null ||
+                                selected == currentLimit) {
+                              return;
+                            }
                             try {
                               if ((selected == -1 ||
                                           (selected > 0 &&
-                                              (bytes ?? 0) >
+                                              currentBytes >
                                                   selected * 1024 * 1024)) &&
                                       !await confirmRemoval(
                                         context,
-                                        "Clear cached downloads?",
-                                        "This limit will remove downloaded content. Your music files and edits will stay.",
-                                        "Continue",
+                                        'Clear cached ${spec.title.toLowerCase()}?',
+                                        'This limit will remove downloaded ${spec.title.toLowerCase()}. Your music files and edits will stay.',
+                                        'Continue',
                                       ) ||
-                                  !context.mounted)
+                                  !context.mounted) {
                                 return;
-                              await controller.setCacheLimit(selected);
-                              if (context.mounted && selected == -1)
-                                showCleanToast(
-                                  context,
-                                  'Cache cleared. Downloads are now on demand.',
-                                );
+                              }
+                              await controller.setCategoryCacheLimit(
+                                spec.category,
+                                selected,
+                              );
+                              if (context.mounted && selected == -1) {
+                                showCleanToast(context, spec.disabledToast);
+                              }
                             } catch (_) {
-                              if (context.mounted)
+                              if (context.mounted) {
                                 showCleanToast(
                                   context,
                                   'Could not finish updating the cache',
                                 );
+                              }
                             }
-                          }
-                        },
-                      ),
-                    ),
-                    _SettingsActionRow(
-                      title: 'Clear cache',
-                      subtitle: 'Removes downloaded artwork, artist photos and lyrics. Keeps release types, album credits, genres and your edits.',
-                      busy: controller.cleaningCache,
-                      busySubtitle: 'Clearing cache…',
-                      onAsyncTap: () async {
-                        if (!await confirmRemoval(
-                              context,
-                              "Clear cache?",
-                              "Downloaded artwork, artist photos and lyrics will be removed. Your music files, edits and library details will stay.",
-                              "Clear cache",
-                            ) ||
-                            !context.mounted)
-                          return;
-                        await controller.clearCache();
-                        if (context.mounted)
-                          showCleanToast(context, 'Cache cleared');
-                      },
-                    ),
-                  ]),
+                          },
+                          onClear: () async {
+                            if (!await confirmRemoval(
+                                  context,
+                                  spec.clearTitle,
+                                  spec.clearBody,
+                                  'Clear',
+                                ) ||
+                                !context.mounted) {
+                              return;
+                            }
+                            try {
+                              await controller.clearCacheCategory(
+                                spec.category,
+                              );
+                              if (context.mounted) {
+                                showCleanToast(context, spec.clearedToast);
+                              }
+                            } catch (_) {
+                              if (context.mounted) {
+                                showCleanToast(context, 'Could not clear cache');
+                              }
+                            }
+                          },
+                        ),
+                    ]),
+                  ),
                 ],
                 _Category.rewind => [
                   section('Listening activity', [
@@ -1122,6 +1321,118 @@ class _SettingsActionRowState extends State<_SettingsActionRow> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _CacheCategoryRow extends StatelessWidget {
+  const _CacheCategoryRow({
+    required this.title,
+    required this.bytes,
+    required this.limitMb,
+    required this.downloadingLabel,
+    required this.busy,
+    required this.anyBusy,
+    required this.onTapOptions,
+    required this.onClear,
+  });
+
+  final String title;
+  final int? bytes;
+  final int limitMb;
+  final String? downloadingLabel;
+  final bool busy;
+  final bool anyBusy;
+  final VoidCallback onTapOptions;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final hasCachedBytes = bytes != null && bytes! > 0;
+    final isDownloading = downloadingLabel != null;
+    final canEdit = !busy && !anyBusy && !isDownloading;
+    final canClear = !busy && !anyBusy && hasCachedBytes;
+    final subtitle = busy
+        ? 'Updating cache…'
+        : isDownloading
+        ? downloadingLabel!
+        : _cacheUsageLabel(bytes, limitMb);
+
+    return Row(
+      children: [
+        Expanded(
+          child: InkWell(
+            onTap: canEdit ? onTapOptions : null,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 12, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: p.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          subtitle,
+                          style: TextStyle(fontSize: 12, color: p.textMuted),
+                        ),
+                      ),
+                      if (canEdit) ...[
+                        const SizedBox(width: 2),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 14,
+                          color: p.iconIdle,
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (busy || isDownloading)
+          Padding(
+            padding: const EdgeInsets.only(right: 16),
+            child: BusyIndicator(
+              label: busy ? 'Updating cache…' : downloadingLabel!,
+            ),
+          )
+        else ...[
+          Container(
+            width: 1,
+            height: 20,
+            color: p.border.withValues(alpha: 0.45),
+          ),
+          InkWell(
+            onTap: canClear ? onClear : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+              child: Text(
+                'Clear',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: canClear
+                      ? p.textPrimary
+                      : p.textMuted.withValues(alpha: 0.45),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

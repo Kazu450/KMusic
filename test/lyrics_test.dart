@@ -352,5 +352,189 @@ void main() {
       expect(doc!.source, 'LRCLIB');
       expect(doc.lines.first.text, 'Radio edit synced line');
     });
+
+    test(
+      'already-downloaded .lrc, .txt, fallback .ttml, and uppercase sidecar load with zero online requests',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final dir = await Directory.systemTemp.createTemp('kazu_lyrics_cache_');
+        addTearDown(() async {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+
+        var onlineRequests = 0;
+        final client = MockClient((request) async {
+          onlineRequests++;
+          return http.Response('{}', 404);
+        });
+        final storage = StorageService(prefs, dir);
+        final service = LyricsService(storage, client: client);
+        final cacheDir = await storage.lyricsCacheDir;
+
+        AudioTrack makeTrack(String id, String name) => AudioTrack(
+          id: id,
+          filePath: '${dir.path}/$name.flac',
+          title: 'Song $id',
+          artist: 'Artist',
+          album: 'Album',
+          durationMs: 200000,
+          format: 'FLAC',
+          fileSizeBytes: 1024,
+          folderPath: dir.path,
+          dateAdded: DateTime(2026, 1, 1),
+        );
+
+        // 1. Cached .lrc must NOT hit BetterLyrics online.
+        await File('${cacheDir.path}/t_lrc.lrc')
+            .writeAsString('[00:05.00]Already downloaded LRC\n');
+        final lrcDoc = await service.loadLyricsForTrack(
+          makeTrack('t_lrc', 'lrc_song'),
+        );
+        expect(lrcDoc?.lines.single.text, 'Already downloaded LRC');
+        expect(onlineRequests, 0);
+
+        // 2. Cached .txt must NOT hit BetterLyrics or LRCLIB online.
+        await File('${cacheDir.path}/t_txt.txt')
+            .writeAsString('Already downloaded plain lyrics\n');
+        final txtDoc = await service.loadLyricsForTrack(
+          makeTrack('t_txt', 'txt_song'),
+        );
+        expect(txtDoc?.lines.single.text, 'Already downloaded plain lyrics');
+        expect(onlineRequests, 0);
+
+        // 3. Cached fallback .ttml (even with >6s duration diff) must NOT hit
+        //    LRCLIB online on repeat plays.
+        await File('${cacheDir.path}/t_ttml.ttml').writeAsString(
+          '<tt xmlns="http://www.w3.org/ns/ttml">'
+          '<body dur="04:00.000"><div>'
+          '<p begin="2.000" end="5.000">Cached TTML line</p>'
+          '</div></body></tt>',
+        );
+        final ttmlDoc = await service.loadLyricsForTrack(
+          makeTrack('t_ttml', 'ttml_song'),
+        );
+        expect(ttmlDoc?.lines.single.text, 'Cached TTML line');
+        expect(onlineRequests, 0);
+
+        // 4. Manual forceRefresh deletes the old cached file and queries online
+        //    (when 404 is returned, stale cache does not remain on disk).
+        final refreshed = await service.loadLyricsForTrack(
+          makeTrack('t_lrc', 'lrc_song'),
+          forceRefresh: true,
+        );
+        expect(onlineRequests, greaterThan(0));
+        expect(refreshed, isNull);
+        expect(File('${cacheDir.path}/t_lrc.lrc').existsSync(), isFalse);
+
+        // 5. Uppercase sidecar .LRC loads with zero online requests.
+        onlineRequests = 0;
+        await File('${dir.path}/sidecar_song.LRC')
+            .writeAsString('[00:03.00]Uppercase sidecar line\n');
+        final sidecarDoc = await service.loadLyricsForTrack(
+          makeTrack('t_sidecar', 'sidecar_song'),
+        );
+        expect(sidecarDoc?.lines.single.text, 'Uppercase sidecar line');
+        expect(onlineRequests, 0);
+      },
+    );
+
+    test(
+      'forceRefresh deletes old cached lyrics and stores newly fetched lyrics in cache',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final dir = await Directory.systemTemp.createTemp('kazu_lyrics_refresh_');
+        addTearDown(() async {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+
+        var phase = 1;
+        final client = MockClient((request) async {
+          if (phase == 1 && request.url.host == 'lyrics-api.boidu.dev') {
+            return http.Response(
+              jsonEncode({
+                'ttml': '<tt xmlns="http://www.w3.org/ns/ttml">'
+                    '<body dur="03:20.000"><div>'
+                    '<p begin="2.000" end="5.000">'
+                    '<span begin="2.000" end="5.000">Fresh TTML line</span>'
+                    '</p></div></body></tt>',
+              }),
+              200,
+            );
+          }
+          if (phase == 2 &&
+              request.url.host == 'lrclib.net' &&
+              request.url.path == '/api/get') {
+            return http.Response(
+              jsonEncode({
+                'trackName': 'Refresh Song',
+                'artistName': 'Artist',
+                'duration': 200.0,
+                'syncedLyrics': '[00:04.00]Fresh LRC line\n',
+              }),
+              200,
+            );
+          }
+          return http.Response('{}', 404);
+        });
+
+        final storage = StorageService(prefs, dir);
+        final service = LyricsService(storage, client: client);
+        final cacheDir = await storage.lyricsCacheDir;
+        final track = AudioTrack(
+          id: 'ref1',
+          filePath: '${dir.path}/refresh.flac',
+          title: 'Refresh Song',
+          artist: 'Artist',
+          album: 'Album',
+          durationMs: 200000,
+          format: 'FLAC',
+          fileSizeBytes: 1024,
+          folderPath: dir.path,
+          dateAdded: DateTime(2026, 1, 1),
+        );
+
+        final oldLrc = File('${cacheDir.path}/ref1.lrc');
+        await oldLrc.writeAsString('[00:01.00]Old stale LRC\n');
+        await storage.measureDownloads();
+        expect(storage.cacheBreakdown.value!.lyrics, greaterThan(0));
+
+        // Phase 1: refresh deletes old .lrc and stores new .ttml in cache.
+        final doc1 = await service.loadLyricsForTrack(
+          track,
+          allowOnline: true,
+          forceRefresh: true,
+        );
+        expect(doc1?.lines.single.text, 'Fresh TTML line');
+        expect(oldLrc.existsSync(), isFalse);
+        final newTtml = File('${cacheDir.path}/ref1.ttml');
+        expect(newTtml.existsSync(), isTrue);
+        expect(storage.cacheBreakdown.value!.lyrics, newTtml.lengthSync());
+
+        // Phase 2: refresh deletes old .ttml and stores new .lrc in cache.
+        phase = 2;
+        final doc2 = await service.loadLyricsForTrack(
+          track,
+          allowOnline: true,
+          forceRefresh: true,
+        );
+        expect(doc2?.lines.single.text, 'Fresh LRC line');
+        expect(newTtml.existsSync(), isFalse);
+        expect(oldLrc.existsSync(), isTrue);
+        expect(storage.cacheBreakdown.value!.lyrics, oldLrc.lengthSync());
+
+        // Offline / Wi-Fi-only blocked refresh must NOT delete cached lyrics.
+        await storage.options.set('wifi', true);
+        storage.options.wifi = false;
+        final offlineDoc = await service.loadLyricsForTrack(
+          track,
+          allowOnline: true,
+          forceRefresh: true,
+        );
+        expect(offlineDoc?.lines.single.text, 'Fresh LRC line');
+        expect(oldLrc.existsSync(), isTrue);
+      },
+    );
   });
 }

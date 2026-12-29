@@ -335,15 +335,18 @@ class _HomeScreenState extends State<HomeScreen> {
                   size: 36,
                   iconSize: 20,
                   tooltip: 'Play all',
-                  onPressed: () => controller.playTracks(
-                    allTracks,
-                    shuffle: true,
-                    pickRandomStartWhenShuffled: true,
-                    source: const PlaybackSource(
-                      label: 'PLAYING FROM',
-                      title: 'Quick Play',
-                    ),
-                  ),
+                  onPressed: () {
+                    if (allTracks.isEmpty) return;
+                    final seed = allTracks[Random().nextInt(allTracks.length)];
+                    controller.playSmartRadio(
+                      seed,
+                      pool: allTracks,
+                      source: const PlaybackSource(
+                        label: 'PLAYING FROM',
+                        title: 'Quick Play',
+                      ),
+                    );
+                  },
                 ),
               ],
             ),

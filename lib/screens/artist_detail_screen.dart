@@ -742,12 +742,13 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                         if (_isSelecting) {
                           _toggleSelection(track.id);
                         } else {
-                          controller.playSmartRadio(
-                            track,
-                            pool: liveArtist.tracks,
+                          controller.playTracks(
+                            tracks,
+                            initialIndex: idx,
                             source: PlaybackSource(
                               label: 'PLAYING FROM ARTIST',
                               title: liveArtist.name,
+                              contextKey: artistContextKey,
                             ),
                           );
                         }

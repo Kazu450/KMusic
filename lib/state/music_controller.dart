@@ -65,14 +65,29 @@ class MusicController extends ChangeNotifier {
     LyricsService? lyricsService,
     ArtworkPaletteService? paletteService,
     CatalogScanService? catalogScanService,
+    Duration lyricsAutoDownloadDelay = const Duration(milliseconds: 120),
   }) : _lyricsService = lyricsService ?? LyricsService(_storage),
        _paletteService = paletteService ?? ArtworkPaletteService(),
        _catalogScanService =
-           catalogScanService ?? CatalogScanService(_storage) {
+           catalogScanService ?? CatalogScanService(_storage),
+       _lyricsAutoDownloadDelay = lyricsAutoDownloadDelay {
+    _storage.activePathsProvider = () => {
+      ...AnimatedCanvasCache.protectedPaths,
+      ?_customCanvasPath,
+      ?_tallCanvasPath,
+    };
+    _storage.onCategoryEvicted = (category) {
+      if (_disposed) return;
+      _existingFileCache.clear();
+      if (category == MediaCacheCategory.animatedCovers) {
+        AnimatedCanvasCache.invalidateFilePath(null);
+      }
+    };
     _bindStreams();
   }
 
   final StorageService _storage;
+  final Duration _lyricsAutoDownloadDelay;
   PlayerOptions get options => _storage.options;
   List<AudioTrack> _filteredOut = [];
   List<AudioTrack> get _indexedTracks => [..._tracks, ..._filteredOut];
@@ -93,11 +108,18 @@ class MusicController extends ChangeNotifier {
 
   void _networkChanged() {
     if (_disposed) return;
-    if (!options.online) AnimatedCanvasCache.clearAll();
+    if (!options.online) {
+      AnimatedCanvasCache.clearAll();
+      _lyricsDownloadToken++;
+      _mediaDownloadToken++;
+    }
     if (options.online) _catalogRetryAfter.clear();
     _syncCurrentTrackCanvasState();
     notifyListeners();
-    if (options.online) unawaited(autoScanCatalog());
+    if (options.online) {
+      unawaited(autoScanCatalog());
+      unawaited(autoDownloadLyrics());
+    }
   }
 
   Future<void> setOption(String key, Object value) async {
@@ -498,23 +520,79 @@ class MusicController extends ChangeNotifier {
   }
 
   int get cacheLimitMb => _storage.cacheLimitMb;
+  int cacheLimitFor(MediaCacheCategory category) =>
+      _storage.cacheLimitMbFor(category);
+  bool isCacheCategoryDisabled(MediaCacheCategory category) =>
+      _storage.isCategoryDisabled(category);
+  bool isCacheCategoryFull(MediaCacheCategory category) =>
+      _storage.isCategoryFull(category);
+  bool canDownloadCategory(MediaCacheCategory category) =>
+      !isCacheCategoryDisabled(category) && !isCacheCategoryFull(category);
+  bool get allDownloadsDisabled => _storage.downloadsDisabled;
   ValueNotifier<int?> get cacheUsage => _storage.downloadBytes;
+  ValueNotifier<MediaCacheBreakdown?> get cacheBreakdown =>
+      _storage.cacheBreakdown;
   bool get cacheFull => _storage.cacheFull;
   bool _cleaningCache = false;
   bool get cleaningCache => _cleaningCache;
+  MediaCacheCategory? _cleaningCacheCategory;
+  MediaCacheCategory? get cleaningCacheCategory => _cleaningCacheCategory;
+  bool _measuringCache = false;
 
   Future<void> setCacheLimit(int value) => _updateCache(limit: value);
+  Future<void> setCategoryCacheLimit(MediaCacheCategory category, int value) =>
+      _updateCache(limit: value, category: category);
   Future<void> clearCache() => _updateCache(clear: true);
+  Future<void> clearCacheCategory(MediaCacheCategory category) =>
+      _updateCache(clear: true, category: category);
 
-  Future<void> _updateCache({int? limit, bool clear = false}) async {
-    if (_cleaningCache || (limit != null && limit == cacheLimitMb)) return;
+  Future<void> refreshCacheUsage() async {
+    if (_measuringCache || _cleaningCache || _storage.isCleaning) return;
+    _measuringCache = true;
+    try {
+      await _storage.measureDownloads();
+    } on FileSystemException {
+      // Measurement is best-effort.
+    } finally {
+      _measuringCache = false;
+    }
+  }
+
+  Future<void> _updateCache({
+    int? limit,
+    bool clear = false,
+    MediaCacheCategory? category,
+  }) async {
+    if (_cleaningCache) return;
+    if (limit != null) {
+      final current = category != null
+          ? _storage.cacheLimitMbFor(category)
+          : cacheLimitMb;
+      if (limit == current) return;
+    }
     _cleaningCache = true;
+    _cleaningCacheCategory = category;
     notifyListeners();
+    final clearsMotion =
+        (clear || limit == -1) &&
+        (category == null || category == MediaCacheCategory.animatedCovers);
+    final clearsLyrics =
+        (clear || limit == -1) &&
+        (category == null || category == MediaCacheCategory.lyrics);
     try {
       if (limit != null) {
-        final wasDisabled = _storage.downloadsDisabled;
-        await _storage.saveCacheLimit(limit);
-        if (wasDisabled != _storage.downloadsDisabled &&
+        final wasDisabled = _storage.isCategoryDisabled(
+          MediaCacheCategory.animatedCovers,
+        );
+        if (category != null) {
+          await _storage.saveCategoryCacheLimit(category, limit);
+        } else {
+          await _storage.saveCacheLimit(limit);
+        }
+        if (wasDisabled !=
+                _storage.isCategoryDisabled(
+                  MediaCacheCategory.animatedCovers,
+                ) &&
             currentTallCanvasPath?.startsWith('https://') == true) {
           _pendingBlend = null;
           _currentEdgeBlendSourceKey = null;
@@ -522,19 +600,50 @@ class MusicController extends ChangeNotifier {
       }
       // Persist any pending album credits, release types and genres first.
       await _catalogScanService.flushChanges();
-      await _storage.trimDownloads({}, clear: clear);
+      if (clearsMotion) {
+        _mediaDownloadToken++;
+        AnimatedCanvasCache.clearAll();
+      }
+      if (category == null || category == MediaCacheCategory.artistPhotos) {
+        if (clear || limit == -1) _mediaDownloadToken++;
+      }
+      if (clearsLyrics) {
+        _lyricsDownloadToken++;
+        _lyricsMissCheckedAt?.clear();
+        _localOnlyLyricsTrackIds.clear();
+        await _storage.clearLyricsMissCache();
+      }
+      await _storage.trimDownloads({}, clear: clear, category: category);
       _catalogRetryAfter.clear();
     } finally {
       _cleaningCache = false;
+      _cleaningCacheCategory = null;
       if (!_disposed) {
         _existingFileCache.clear();
-        AnimatedCanvasCache.invalidateFilePath(null);
-        _invalidateCatalogViews();
-        _syncCurrentTrackCanvasState();
+        if (category == null || category == MediaCacheCategory.animatedCovers) {
+          AnimatedCanvasCache.invalidateFilePath(null);
+          _syncCurrentTrackCanvasState();
+        }
+        if (category == null ||
+            category == MediaCacheCategory.animatedCovers ||
+            category == MediaCacheCategory.artistPhotos) {
+          _invalidateCatalogViews();
+        }
+        if (clearsLyrics && _currentTrack != null) {
+          unawaited(_loadLyrics(_currentTrack!, allowOnline: false));
+        }
         notifyListeners();
       }
     }
-    if (limit != null && !_disposed) unawaited(autoScanCatalog());
+    if (limit != null && category != MediaCacheCategory.lyrics && !_disposed) {
+      unawaited(autoScanCatalog());
+    }
+    if (limit != null &&
+        limit != -1 &&
+        (category == null || category == MediaCacheCategory.lyrics) &&
+        !_disposed) {
+      unawaited(autoDownloadLyrics());
+    }
   }
 
   Future<void> _prepareDownloads() async {
@@ -547,7 +656,10 @@ class MusicController extends ChangeNotifier {
     } on FileSystemException {
       // Catalog lookups do not depend on the media directory.
     }
-    if (!_disposed) await autoScanCatalog();
+    if (!_disposed) {
+      unawaited(autoDownloadLyrics());
+      await autoScanCatalog();
+    }
   }
 
   int get animatedArtworkQuality =>
@@ -1778,6 +1890,7 @@ class MusicController extends ChangeNotifier {
     if (path == null || path.isEmpty || !_cachedFileExists(path)) {
       return null;
     }
+    _storage.touchDownload(path);
     return path;
   }
 
@@ -2292,11 +2405,9 @@ class MusicController extends ChangeNotifier {
           : LibraryViewState.data;
       notifyListeners();
       if (scanned.isNotEmpty && _tracks.isNotEmpty) {
-        unawaited(
-          autoScanCatalog(
-            importedPaths: scanned.map((t) => t.filePath).toSet(),
-          ),
-        );
+        final imported = scanned.map((t) => t.filePath).toSet();
+        unawaited(autoScanCatalog(importedPaths: imported));
+        unawaited(autoDownloadLyrics(importedPaths: imported));
       }
       return addedCount;
     } catch (_) {
@@ -2324,7 +2435,10 @@ class MusicController extends ChangeNotifier {
           ? LibraryViewState.empty
           : LibraryViewState.data;
       notifyListeners();
-      if (paths.isNotEmpty) unawaited(autoScanCatalog(importedPaths: paths));
+      if (paths.isNotEmpty) {
+        unawaited(autoScanCatalog(importedPaths: paths));
+        unawaited(autoDownloadLyrics(importedPaths: paths));
+      }
       return addedCount;
     } catch (_) {
       return -1;
@@ -2359,7 +2473,10 @@ class MusicController extends ChangeNotifier {
           ? LibraryViewState.empty
           : LibraryViewState.data;
       notifyListeners();
-      if (paths.isNotEmpty) unawaited(autoScanCatalog(importedPaths: paths));
+      if (paths.isNotEmpty) {
+        unawaited(autoScanCatalog(importedPaths: paths));
+        unawaited(autoDownloadLyrics(importedPaths: paths));
+      }
       return addedCount;
     } catch (_) {
       _isScanning = false;
@@ -3006,14 +3123,24 @@ class MusicController extends ChangeNotifier {
     }
   }
 
-  /// Plays the selected song first, followed by the remaining playable tracks
-  /// in [pool] (or the full library when omitted) in pure random order.
+  /// Maximum number of songs included in a randomized radio queue (Quick Play,
+  /// Search, Recent Search, etc.).
+  static const int maxRandomQueueLength = 75;
+
+  /// Plays the selected song first, followed by up to [maxRandomQueueLength] - 1
+  /// remaining playable tracks in [pool] (or the full library when omitted) in
+  /// pure random order.
   Future<void> playSmartRadio(
     AudioTrack seed, {
     PlaybackSource? source,
     List<AudioTrack>? pool,
+    int maxTracks = maxRandomQueueLength,
   }) async {
-    final queue = buildRandomQueue(seed, pool ?? _tracks);
+    final queue = buildRandomQueue(
+      seed,
+      pool ?? _tracks,
+      maxTracks: maxTracks,
+    );
     await playTracks(
       queue,
       initialIndex: 0,
@@ -3022,12 +3149,13 @@ class MusicController extends ChangeNotifier {
     );
   }
 
-  /// Builds a randomized queue starting with [seed] followed by all other
-  /// unique playable tracks from [pool] in shuffled order.
+  /// Builds a randomized queue starting with [seed] followed by up to
+  /// [maxTracks] - 1 unique playable tracks from [pool] in shuffled order.
   static List<AudioTrack> buildRandomQueue(
     AudioTrack seed,
     List<AudioTrack> pool, {
     Random? random,
+    int maxTracks = maxRandomQueueLength,
   }) {
     final seen = <String>{seed.id};
     final rest = <AudioTrack>[];
@@ -3038,7 +3166,11 @@ class MusicController extends ChangeNotifier {
       }
     }
     rest.shuffle(random ?? Random());
-    return <AudioTrack>[seed, ...rest];
+    final maxAdditional = maxTracks <= 1 ? 0 : maxTracks - 1;
+    final capped = rest.length > maxAdditional
+        ? rest.sublist(0, maxAdditional)
+        : rest;
+    return <AudioTrack>[seed, ...capped];
   }
 
   static String? _genreFamily(String rawGenre) {
@@ -3251,6 +3383,8 @@ class MusicController extends ChangeNotifier {
 
   void onAppBackgrounded() {
     _isAppBackgrounded = true;
+    _lyricsDownloadToken++;
+    _mediaDownloadToken++;
     _streamWarmTimer?.cancel();
     _streamWarmTimer = null;
     _nextColorTimer?.cancel();
@@ -3327,7 +3461,7 @@ class MusicController extends ChangeNotifier {
 
   Future<void> _onTrackActivated(AudioTrack track) async {
     _deferredRestore =
-        _storage.downloadsDisabled &&
+        _storage.isCategoryDisabled(MediaCacheCategory.animatedCovers) &&
         _restoringQueue &&
         !_isPlaying &&
         !AnimatedCanvasCache.isNowPlayingOpen;
@@ -3432,6 +3566,8 @@ class MusicController extends ChangeNotifier {
     _tallCanvasPath = tall.path;
     _tallCanvasFallbackUrl = tall.fallbackUrl;
     _tallCanvasBgColor = tall.bgColor;
+    _storage.touchDownload(_customCanvasPath);
+    _storage.touchDownload(_tallCanvasPath);
     final nextCanvas = currentTallCanvasPath;
     final foreground = _isAppForeground;
     if (nextCanvas != null &&
@@ -4003,7 +4139,8 @@ class MusicController extends ChangeNotifier {
   }
 
   bool _needsStreamBlend(String? path) =>
-      (_storage.downloadsDisabled || _storage.cacheFull) &&
+      (_storage.isCategoryDisabled(MediaCacheCategory.animatedCovers) ||
+          _storage.isCategoryFull(MediaCacheCategory.animatedCovers)) &&
       path != null &&
       path.startsWith('https://');
 
@@ -4214,6 +4351,10 @@ class MusicController extends ChangeNotifier {
   Future<void> fetchLyricsOnline() async {
     final track = _currentTrack;
     if (track == null) return;
+    _localOnlyLyricsTrackIds.remove(track.id);
+    if (_lyricsMissCheckedAt?.remove(track.id) != null) {
+      unawaited(_storage.saveLyricsMissCache(_lyricsMissCheckedAt!));
+    }
     await _loadLyrics(track, allowOnline: true, forceRefresh: true);
   }
 
@@ -5149,6 +5290,21 @@ class MusicController extends ChangeNotifier {
     _invalidateLibraryCache();
     _audioHandler.updateTracksMetadata(updatedById);
     await _storage.saveTracks(_indexedTracks);
+    if (updatedById.isNotEmpty) {
+      var missChanged = false;
+      for (final id in updatedById.keys) {
+        _localOnlyLyricsTrackIds.remove(id);
+        if (_lyricsMissCheckedAt?.remove(id) != null) missChanged = true;
+      }
+      if (missChanged && _lyricsMissCheckedAt != null) {
+        unawaited(_storage.saveLyricsMissCache(_lyricsMissCheckedAt!));
+      }
+      unawaited(
+        autoDownloadLyrics(
+          importedPaths: updatedById.values.map((t) => t.filePath).toSet(),
+        ),
+      );
+    }
     notifyListeners();
     return (
       wroteFile: fileWritten,
@@ -5359,7 +5515,569 @@ class MusicController extends ChangeNotifier {
   Future<void> setAutoFetchLyrics(bool value) async {
     _autoFetchLyrics = value;
     await _storage.saveAutoFetchLyrics(value);
+    if (!value) {
+      _lyricsDownloadToken++;
+    }
     notifyListeners();
+    if (value && !_disposed) {
+      unawaited(autoDownloadLyrics());
+    }
+  }
+
+  static const int _lyricsAutoDownloadConcurrency = 3;
+  static const Duration _lyricsMissTtl = Duration(days: 7);
+  Future<void>? _activeLyricsDownload;
+  Set<String>? _activeLyricsPaths;
+  bool _activeLyricsForceRetry = false;
+  bool _pendingLyricsDownload = false;
+  bool _pendingLyricsForceRetry = false;
+  Set<String>? _pendingLyricsPaths;
+  int _lyricsDownloadToken = 0;
+  Map<String, int>? _lyricsMissCheckedAt;
+  final Set<String> _localOnlyLyricsTrackIds = {};
+  int _lyricsDownloadDone = 0;
+  int _lyricsDownloadTotal = 0;
+  int _mediaDownloadToken = 0;
+  Future<void>? _activeMotionDownload;
+  int _motionDownloadDone = 0;
+  int _motionDownloadTotal = 0;
+  Future<void>? _activeArtistPhotoDownload;
+  int _artistPhotoDownloadDone = 0;
+  int _artistPhotoDownloadTotal = 0;
+
+  bool get isDownloadingLyrics => _activeLyricsDownload != null;
+  bool get isDownloadingAnimatedCovers => _activeMotionDownload != null;
+  bool get isDownloadingArtistPhotos => _activeArtistPhotoDownload != null;
+  bool get isAnyMediaDownloadActive =>
+      _isScanningCatalog ||
+      isDownloadingLyrics ||
+      isDownloadingAnimatedCovers ||
+      isDownloadingArtistPhotos;
+  int get lyricsDownloadDone => _lyricsDownloadDone;
+  int get lyricsDownloadTotal => _lyricsDownloadTotal;
+  int get motionDownloadDone => _motionDownloadDone;
+  int get motionDownloadTotal => _motionDownloadTotal;
+  int get artistPhotoDownloadDone => _artistPhotoDownloadDone;
+  int get artistPhotoDownloadTotal => _artistPhotoDownloadTotal;
+
+  bool isDownloadingCategory(MediaCacheCategory category) => switch (category) {
+    MediaCacheCategory.animatedCovers => isDownloadingAnimatedCovers,
+    MediaCacheCategory.lyrics => isDownloadingLyrics,
+    MediaCacheCategory.artistPhotos => isDownloadingArtistPhotos,
+  };
+
+  String? categoryDownloadProgressLabel(MediaCacheCategory category) {
+    if (!isDownloadingCategory(category)) return null;
+    final (done, total) = switch (category) {
+      MediaCacheCategory.animatedCovers => (
+        _motionDownloadDone,
+        _motionDownloadTotal,
+      ),
+      MediaCacheCategory.lyrics => (_lyricsDownloadDone, _lyricsDownloadTotal),
+      MediaCacheCategory.artistPhotos => (
+        _artistPhotoDownloadDone,
+        _artistPhotoDownloadTotal,
+      ),
+    };
+    if (total <= 0) return 'Checking…';
+    return 'Downloading ($done / $total)…';
+  }
+
+  Future<void> downloadMissingCategory(MediaCacheCategory category) =>
+      switch (category) {
+        MediaCacheCategory.animatedCovers => downloadMissingAnimatedCovers(),
+        MediaCacheCategory.lyrics => autoDownloadLyrics(forceRetryMisses: true),
+        MediaCacheCategory.artistPhotos => downloadMissingArtistPhotos(),
+      };
+
+  /// Downloads missing animated covers only for albums in the library without
+  /// re-scanning artist photos or lyrics.
+  Future<void> downloadMissingAnimatedCovers() {
+    if (_disposed ||
+        !_isAppForeground ||
+        _cleaningCache ||
+        _tracks.isEmpty ||
+        !_storage.canScanCategory(MediaCacheCategory.animatedCovers)) {
+      return Future.value();
+    }
+    if (_activeMotionDownload != null) return _activeMotionDownload!;
+    final run = _runDownloadMissingAnimatedCovers();
+    _activeMotionDownload = run;
+    return run;
+  }
+
+  Future<void> _runDownloadMissingAnimatedCovers() async {
+    final token = _mediaDownloadToken;
+    bool stopped() =>
+        _disposed ||
+        !_isAppForeground ||
+        _cleaningCache ||
+        token != _mediaDownloadToken ||
+        !_storage.canScanCategory(MediaCacheCategory.animatedCovers);
+    final clock = Stopwatch()..start();
+    void notifyProgress({bool force = false}) {
+      if (_disposed) return;
+      if (!force && clock.elapsedMilliseconds < 400) return;
+      clock.reset();
+      notifyListeners();
+    }
+
+    try {
+      await _catalogScanService.loadCache();
+      if (stopped()) return;
+
+      final quality = animatedArtworkQuality;
+      final albumSeeds =
+          <String, ({String album, String artist, String sampleTitle})>{};
+      for (final track in _tracks) {
+        if (track.album.trim().isEmpty ||
+            track.album.trim().toLowerCase() == 'unknown album') {
+          continue;
+        }
+        if (!_canUseAlbumNameCatalog(track.album, track.artist)) continue;
+        final key = CatalogScanService.albumKey(track.album, track.artist);
+        if (_storage.motionRemoved(key)) continue;
+        albumSeeds.putIfAbsent(
+          key,
+          () => (
+            album: track.album,
+            artist: track.artist,
+            sampleTitle: track.title,
+          ),
+        );
+      }
+
+      final pending = <({String album, String artist, String sampleTitle})>[];
+      for (final seed in albumSeeds.values) {
+        final cached = _catalogScanService.getCachedAlbum(
+          seed.album,
+          seed.artist,
+        );
+        final localPath = cached?.animatedArtworkPath;
+        final hasLocal =
+            localPath != null &&
+            localPath.isNotEmpty &&
+            File(localPath).existsSync();
+        final needs =
+            !hasLocal &&
+            (CatalogScanService.needsAnimatedArtworkRefresh(
+                  cached,
+                  quality: quality,
+                ) ||
+                (cached?.animatedArtworkStreamUrl?.isNotEmpty ?? false));
+        if (needs) pending.add(seed);
+      }
+
+      if (pending.isEmpty || stopped()) return;
+      _motionDownloadDone = 0;
+      _motionDownloadTotal = pending.length;
+      notifyProgress(force: true);
+
+      for (final seed in pending) {
+        if (stopped()) break;
+        final cached = _catalogScanService.getCachedAlbum(
+          seed.album,
+          seed.artist,
+        );
+        final ctx = _albumScanContext(
+          seed.album,
+          seed.artist,
+          sampleTrackTitle: seed.sampleTitle,
+        );
+        final resultPath = await _storage.runDownloadScan(
+          () => _catalogScanService.scanAppleMusicAnimatedArtwork(
+            album: seed.album,
+            artist: seed.artist,
+            allArtists: ctx.allArtists,
+            releaseType: ctx.releaseType ?? cached?.releaseType,
+            releaseYear: ctx.releaseYear ?? cached?.releaseDate?.year,
+            localTrackCount: ctx.localTrackCount,
+            expectedTrackTotal: ctx.expectedTrackTotal,
+            sampleTrackTitle: ctx.sampleTrackTitle,
+            trackTitles: ctx.trackTitles,
+            forceRefresh: false,
+          ),
+          category: MediaCacheCategory.animatedCovers,
+        );
+        if (resultPath != null &&
+            _currentTrack != null &&
+            _currentTrack!.album == seed.album &&
+            _currentTrack!.artist == seed.artist) {
+          _syncCurrentTrackCanvasState(_currentTrack);
+        }
+        _motionDownloadDone++;
+        notifyProgress();
+      }
+    } finally {
+      await _catalogScanService.flushChanges();
+      _activeMotionDownload = null;
+      _motionDownloadDone = 0;
+      _motionDownloadTotal = 0;
+      if (!_disposed) {
+        _invalidateCatalogViews();
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Downloads missing artist portraits only for artists in the library without
+  /// scanning animated covers or lyrics.
+  Future<void> downloadMissingArtistPhotos() {
+    if (_disposed ||
+        !_isAppForeground ||
+        _cleaningCache ||
+        _tracks.isEmpty ||
+        !_storage.canScanCategory(MediaCacheCategory.artistPhotos)) {
+      return Future.value();
+    }
+    if (_activeArtistPhotoDownload != null) return _activeArtistPhotoDownload!;
+    final run = _runDownloadMissingArtistPhotos();
+    _activeArtistPhotoDownload = run;
+    return run;
+  }
+
+  Future<void> _runDownloadMissingArtistPhotos() async {
+    final token = _mediaDownloadToken;
+    bool stopped() =>
+        _disposed ||
+        !_isAppForeground ||
+        _cleaningCache ||
+        token != _mediaDownloadToken ||
+        !_storage.canScanCategory(MediaCacheCategory.artistPhotos);
+    final clock = Stopwatch()..start();
+    void notifyProgress({bool force = false}) {
+      if (_disposed) return;
+      if (!force && clock.elapsedMilliseconds < 400) return;
+      clock.reset();
+      notifyListeners();
+    }
+
+    try {
+      await _catalogScanService.loadCache();
+      if (stopped()) return;
+
+      final artistSeeds = <String, AudioTrack>{};
+      for (final track in _tracks) {
+        final credits = track.allArtists;
+        final names = credits.isNotEmpty ? credits : [track.artist];
+        for (final name in names) {
+          final cleaned = name.trim();
+          if (cleaned.isEmpty || cleaned.toLowerCase() == 'unknown artist') {
+            continue;
+          }
+          if (!_canUseNameCatalog(cleaned, null)) continue;
+          if (customArtistPhotoFor(cleaned) != null) continue;
+          if (cleaned == track.artist || !artistSeeds.containsKey(cleaned)) {
+            artistSeeds[cleaned] = track;
+          }
+        }
+      }
+
+      final pending = <MapEntry<String, AudioTrack>>[];
+      for (final entry in artistSeeds.entries) {
+        final cached = _catalogScanService.getCachedArtist(entry.key);
+        final path = cached?.imagePath;
+        final hasPhoto =
+            path != null && path.isNotEmpty && File(path).existsSync();
+        final needsUpgrade =
+            cached != null &&
+            cached.imageVersion < CatalogScanService.currentArtistImageVersion;
+        if (!hasPhoto || needsUpgrade) {
+          pending.add(entry);
+        }
+      }
+
+      if (pending.isEmpty || stopped()) return;
+      _artistPhotoDownloadDone = 0;
+      _artistPhotoDownloadTotal = pending.length;
+      notifyProgress(force: true);
+
+      for (final entry in pending) {
+        if (stopped()) break;
+        final cached = _catalogScanService.getCachedArtist(entry.key);
+        final needsUpgrade =
+            cached != null &&
+            cached.imageVersion < CatalogScanService.currentArtistImageVersion;
+        await _storage.runDownloadScan(
+          () => _catalogScanService.scanArtistProfile(
+            artist: entry.key,
+            sampleTrackTitle: entry.value.title,
+            sampleAlbum: entry.value.album,
+            forceRefresh: needsUpgrade,
+            includeVideoProfile: _artistVideoProfileEnabled,
+          ),
+          category: MediaCacheCategory.artistPhotos,
+        );
+        _artistPhotoDownloadDone++;
+        notifyProgress();
+      }
+    } finally {
+      await _catalogScanService.flushChanges();
+      _activeArtistPhotoDownload = null;
+      _artistPhotoDownloadDone = 0;
+      _artistPhotoDownloadTotal = 0;
+      if (!_disposed) {
+        _invalidateCatalogViews();
+        notifyListeners();
+      }
+    }
+  }
+
+  bool get _canAutoDownloadLyrics =>
+      !_disposed &&
+      _isAppForeground &&
+      _autoFetchLyrics &&
+      !_cleaningCache &&
+      _tracks.isNotEmpty &&
+      _storage.canScanCategory(MediaCacheCategory.lyrics);
+
+  bool get _canScheduleAutoDownloadLyrics =>
+      !_disposed &&
+      _isAppForeground &&
+      _autoFetchLyrics &&
+      !_cleaningCache &&
+      _tracks.isNotEmpty &&
+      options.online &&
+      !_storage.isCategoryDisabled(MediaCacheCategory.lyrics) &&
+      !_storage.isCategoryFull(MediaCacheCategory.lyrics);
+
+  /// Quietly downloads and caches lyrics for library tracks in the foreground,
+  /// prioritizing the current track and upcoming queue while skipping cached,
+  /// local, and recently checked tracks with gentle concurrency and pacing.
+  Future<void> autoDownloadLyrics({
+    Set<String>? importedPaths,
+    bool forceRetryMisses = false,
+  }) {
+    if (!_canScheduleAutoDownloadLyrics) return Future.value();
+    if (_activeLyricsDownload != null) {
+      final alreadyCovered =
+          _activeLyricsPaths == null &&
+          (!forceRetryMisses || _activeLyricsForceRetry);
+      if (!alreadyCovered) {
+        if (!_pendingLyricsDownload) {
+          _pendingLyricsPaths = importedPaths?.toSet();
+        } else if (importedPaths == null) {
+          _pendingLyricsPaths = null;
+        } else {
+          _pendingLyricsPaths?.addAll(importedPaths);
+        }
+        _pendingLyricsForceRetry = _pendingLyricsForceRetry || forceRetryMisses;
+        _pendingLyricsDownload = true;
+      }
+      return _activeLyricsDownload!;
+    }
+    _activeLyricsPaths = importedPaths?.toSet();
+    _activeLyricsForceRetry = forceRetryMisses;
+    final run = _runAutoDownloadLyrics(
+      importedPaths: importedPaths,
+      forceRetryMisses: forceRetryMisses,
+    );
+    _activeLyricsDownload = run;
+    return run;
+  }
+
+  Future<void> _runAutoDownloadLyrics({
+    Set<String>? importedPaths,
+    bool forceRetryMisses = false,
+  }) async {
+    final token = _lyricsDownloadToken;
+    var abortOnNetwork = false;
+    bool stopped() =>
+        abortOnNetwork ||
+        !_canAutoDownloadLyrics ||
+        token != _lyricsDownloadToken;
+    var missDirty = false;
+    var unsavedMisses = 0;
+    final progressClock = Stopwatch()..start();
+
+    void notifyProgress({bool force = false}) {
+      if (_disposed) return;
+      if (!force && progressClock.elapsedMilliseconds < 400) return;
+      progressClock.reset();
+      notifyListeners();
+    }
+
+    try {
+      if (_storage.isCleaning) {
+        await _storage.waitForCleanup();
+      }
+      if (stopped()) return;
+      final cachedIds = await _lyricsService.cachedLyricsTrackIds();
+      if (stopped()) return;
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final cutoffMs = nowMs - _lyricsMissTtl.inMilliseconds;
+      final liveIds = {for (final t in _tracks) t.id};
+      final missMap =
+          _lyricsMissCheckedAt ??= await _storage.loadLyricsMissCache();
+      if (stopped()) return;
+      final beforePrune = missMap.length;
+      missMap.removeWhere(
+        (id, checkedAt) => checkedAt < cutoffMs || !liveIds.contains(id),
+      );
+      if (missMap.length != beforePrune) missDirty = true;
+
+      final prioritized = <AudioTrack>[];
+      final seen = <String>{};
+      void addCandidate(AudioTrack? track) {
+        if (track == null || track.title.trim().isEmpty) return;
+        if (importedPaths != null && !importedPaths.contains(track.filePath)) {
+          return;
+        }
+        if (seen.add(track.id)) prioritized.add(track);
+      }
+
+      if (importedPaths == null) {
+        addCandidate(_currentTrack);
+        final queue = queueTracks;
+        final startIdx = currentQueueIndex >= 0 ? currentQueueIndex : 0;
+        for (var i = startIdx; i < queue.length; i++) {
+          addCandidate(queue[i]);
+        }
+        final recent = List<AudioTrack>.of(_tracks)
+          ..sort((a, b) => b.dateAdded.compareTo(a.dateAdded));
+        for (final track in recent) {
+          addCandidate(track);
+        }
+      } else {
+        for (final track in _tracks) {
+          addCandidate(track);
+        }
+      }
+
+      final pending = <AudioTrack>[];
+      for (var i = 0; i < prioritized.length; i++) {
+        if (i > 0 && i % 48 == 0) {
+          await Future<void>.delayed(Duration.zero);
+          if (stopped()) return;
+        }
+        final track = prioritized[i];
+        if (cachedIds.contains(track.id)) continue;
+        if (_localOnlyLyricsTrackIds.contains(track.id)) continue;
+        if (!forceRetryMisses) {
+          final prevMiss = missMap[track.id];
+          if (prevMiss != null && prevMiss >= cutoffMs) continue;
+        }
+        pending.add(track);
+      }
+
+      if (pending.isEmpty || stopped()) return;
+      _lyricsDownloadDone = 0;
+      _lyricsDownloadTotal = pending.length;
+      notifyProgress(force: true);
+
+      var nextIndex = 0;
+      var consecutiveNetworkFailures = 0;
+
+      Future<void> worker() async {
+        while (!stopped()) {
+          if (nextIndex >= pending.length) break;
+          final track = pending[nextIndex++];
+          if (_lyricsTrackId == track.id &&
+              _lyricsState == LyricsLoadState.loading) {
+            _lyricsDownloadDone++;
+            notifyProgress();
+            continue;
+          }
+
+          if (await _lyricsService.hasSidecarOrEmbeddedLyrics(track)) {
+            _localOnlyLyricsTrackIds.add(track.id);
+            _lyricsDownloadDone++;
+            notifyProgress();
+            continue;
+          }
+          if (stopped()) break;
+
+          ({LyricsDocument? document, bool contacted}) result;
+          try {
+            result = await _storage.runDownloadScan(
+              () => _lyricsService.downloadLyricsForLibrary(track),
+              category: MediaCacheCategory.lyrics,
+            );
+          } catch (_) {
+            if (++consecutiveNetworkFailures >= 6) {
+              abortOnNetwork = true;
+              break;
+            }
+            if (_lyricsAutoDownloadDelay > Duration.zero && !stopped()) {
+              await Future<void>.delayed(const Duration(milliseconds: 1200));
+            }
+            continue;
+          }
+
+          final doc = result.document;
+          if (doc != null && !doc.isEmpty) {
+            consecutiveNetworkFailures = 0;
+            cachedIds.add(track.id);
+            if (missMap.remove(track.id) != null) missDirty = true;
+            if (!_disposed &&
+                _currentTrack?.id == track.id &&
+                _currentLyrics == null &&
+                _lyricsState == LyricsLoadState.empty) {
+              _lyricsTrackId = track.id;
+              _currentLyrics = doc;
+              _lyricsState = LyricsLoadState.data;
+              _lyricsError = null;
+              notifyListeners();
+            }
+          } else if (!result.contacted) {
+            // Offline, timeout, or upstream 429/5xx — back off and stop after
+            // 6 consecutive failures so we never poison the 7-day miss cache.
+            if (++consecutiveNetworkFailures >= 6) {
+              abortOnNetwork = true;
+              break;
+            }
+            if (_lyricsAutoDownloadDelay > Duration.zero && !stopped()) {
+              await Future<void>.delayed(const Duration(milliseconds: 1200));
+            }
+          } else if (!stopped()) {
+            consecutiveNetworkFailures = 0;
+            missMap[track.id] = DateTime.now().millisecondsSinceEpoch;
+            missDirty = true;
+            if (++unsavedMisses >= 10) {
+              unsavedMisses = 0;
+              missDirty = false;
+              await _storage.saveLyricsMissCache(missMap);
+            }
+          }
+
+          _lyricsDownloadDone++;
+          notifyProgress();
+          if (_lyricsAutoDownloadDelay > Duration.zero && !stopped()) {
+            await Future<void>.delayed(_lyricsAutoDownloadDelay);
+          }
+        }
+      }
+
+      final workerCount = pending.length < _lyricsAutoDownloadConcurrency
+          ? pending.length
+          : _lyricsAutoDownloadConcurrency;
+      await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+    } finally {
+      if (missDirty && _lyricsMissCheckedAt != null) {
+        await _storage.saveLyricsMissCache(_lyricsMissCheckedAt!);
+      }
+      _activeLyricsDownload = null;
+      _activeLyricsPaths = null;
+      _activeLyricsForceRetry = false;
+      _lyricsDownloadDone = 0;
+      _lyricsDownloadTotal = 0;
+      if (!_disposed) notifyListeners();
+      final runPending = _pendingLyricsDownload && _canScheduleAutoDownloadLyrics;
+      final nextPaths = _pendingLyricsPaths;
+      final nextForceRetry = _pendingLyricsForceRetry;
+      _pendingLyricsDownload = false;
+      _pendingLyricsForceRetry = false;
+      _pendingLyricsPaths = null;
+      if (runPending) {
+        unawaited(
+          autoDownloadLyrics(
+            importedPaths: nextPaths,
+            forceRetryMisses: nextForceRetry,
+          ),
+        );
+      }
+    }
   }
 
   Future<void> setColorMiniPlayer(bool enabled) async {
@@ -5531,7 +6249,7 @@ class MusicController extends ChangeNotifier {
             artistSeeds.putIfAbsent(name.trim(), () => sample);
           }
         }
-        if (!_storage.canScanMedia) {
+        if (!_storage.canScanMediaFor(MediaCacheCategory.animatedCovers)) {
           publishCatalogUpdates();
           continue;
         }
@@ -5561,8 +6279,9 @@ class MusicController extends ChangeNotifier {
               trackTitles: motionCtx.trackTitles,
               forceRefresh: forceRefresh || (cached != null && refreshMotion),
             ),
+            category: MediaCacheCategory.animatedCovers,
           );
-          if (_storage.canScanMedia) {
+          if (_storage.canScanMediaFor(MediaCacheCategory.animatedCovers)) {
             recordResult(
               motionKey,
               !CatalogScanService.needsAnimatedArtworkRefresh(
@@ -5597,8 +6316,11 @@ class MusicController extends ChangeNotifier {
             continue;
         }
         final cached = _catalogScanService.getCachedArtist(artistName);
+        final canScanArtistPhotos = _storage.canScanMediaFor(
+          MediaCacheCategory.artistPhotos,
+        );
         final hasPhoto =
-            _storage.canScanMedia &&
+            canScanArtistPhotos &&
             cached?.imagePath != null &&
             cached!.imagePath!.isNotEmpty &&
             await File(cached.imagePath!).exists();
@@ -5608,14 +6330,14 @@ class MusicController extends ChangeNotifier {
         if (stopped()) return;
         final needsPhoto =
             hasLocalArtist &&
-            _storage.canScanMedia &&
+            canScanArtistPhotos &&
             (forceRefresh ||
                 cached == null ||
                 needsAppleMusicUpgrade ||
                 (!hasPhoto && cached.imagePath?.isNotEmpty == true));
         final needsVideoUrl =
             hasLocalArtist &&
-            _storage.canScanMedia &&
+            canScanArtistPhotos &&
             _artistVideoProfileEnabled &&
             options.online &&
             customArtistPhotoFor(artistName) == null &&
@@ -5644,6 +6366,7 @@ class MusicController extends ChangeNotifier {
                   forceRefresh: forceRefresh || needsAppleMusicUpgrade,
                   includeVideoProfile: _artistVideoProfileEnabled,
                 ),
+                category: MediaCacheCategory.artistPhotos,
               )
             : needsVideoUrl
             ? await _catalogScanService.scanArtistVideoProfile(
@@ -5656,7 +6379,8 @@ class MusicController extends ChangeNotifier {
                 artist: artistName,
                 forceRefresh: forceRefresh,
               );
-        if (!needsPhoto || _storage.canScanMedia) {
+        if (!needsPhoto ||
+            _storage.canScanMediaFor(MediaCacheCategory.artistPhotos)) {
           recordResult(
             artistKey,
             res != null &&
@@ -6091,7 +6815,9 @@ class MusicController extends ChangeNotifier {
     }
     await _storage.saveArtistVideoProfileEnabled(value);
     notifyListeners();
-    if (value && _isAppForeground && _storage.canScanMedia) {
+    if (value &&
+        _isAppForeground &&
+        _storage.canScanMediaFor(MediaCacheCategory.artistPhotos)) {
       unawaited(autoScanCatalog());
     }
   }
@@ -6314,6 +7040,9 @@ class MusicController extends ChangeNotifier {
   Future<void> onAppResumed() {
     _isAppBackgrounded = false;
     _resumeDeferredForegroundPrep();
+    if (_canScheduleAutoDownloadLyrics) {
+      unawaited(autoDownloadLyrics());
+    }
     return _audioHandler.restoreFullVolumeAndFocus();
   }
 
@@ -6528,12 +7257,16 @@ class MusicController extends ChangeNotifier {
     _audioHandler.onNaturalEnd = null;
     _audioHandler.onHistorySeek = null;
     _audioHandler.onBeforeTaskRemoved = null;
+    _storage.activePathsProvider = null;
+    _storage.onCategoryEvicted = null;
     rewindProgress.dispose();
     _disposed = true;
     _streamWarmTimer?.cancel();
     _nextColorTimer?.cancel();
     _audioDispatchToken++;
     _activationToken++;
+    _lyricsDownloadToken++;
+    _mediaDownloadToken++;
     _audioDispatchTimer?.cancel();
     _activationDebounceTimer?.cancel();
     for (final sub in _subs) {

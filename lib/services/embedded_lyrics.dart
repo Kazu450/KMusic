@@ -7,8 +7,79 @@ import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 
 import 'audio_tag_writer.dart';
 
+final RegExp _syncedLyricHint = RegExp(
+  r'\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]|<tt\b|<p\b[^>]*\bbegin=',
+  caseSensitive: false,
+);
+final RegExp _vorbisLangPrefix = RegExp(r'^[a-zA-Z]{3}\|\|');
+
+String? _normalizeEmbeddedLyricText(String? raw, {bool stripLangPrefix = false}) {
+  if (raw == null) return null;
+  var text = raw.trim();
+  if (stripLangPrefix && _vorbisLangPrefix.hasMatch(text)) {
+    text = text.replaceFirst(_vorbisLangPrefix, '').trim();
+  }
+  return text.isEmpty ? null : text;
+}
+
+String? _pickBestEmbeddedLyric(List<String> candidates) {
+  if (candidates.isEmpty) return null;
+  for (final c in candidates) {
+    if (_syncedLyricHint.hasMatch(c)) return c;
+  }
+  return candidates.first;
+}
+
+String? extractEmbeddedLyricsFromFile(File file) {
+  try {
+    final raw = readAllMetadata(file, getImage: false);
+    final candidates = <String>[];
+    void add(String? value, {bool stripLangPrefix = false}) {
+      final cleaned = _normalizeEmbeddedLyricText(
+        value,
+        stripLangPrefix: stripLangPrefix,
+      );
+      if (cleaned != null && !candidates.contains(cleaned)) {
+        candidates.add(cleaned);
+      }
+    }
+
+    if (raw is VorbisMetadata) {
+      add(raw.unknowns['SYNCEDLYRICS'], stripLangPrefix: true);
+      add(raw.lyric);
+      add(raw.unknowns['LYRICS']);
+      add(raw.unknowns['UNSYNCEDLYRICS'], stripLangPrefix: true);
+      add(raw.unknowns['UNSYNCHRONIZEDLYRICS'], stripLangPrefix: true);
+      add(raw.unknowns['LYRIC'], stripLangPrefix: true);
+    } else if (raw is Mp3Metadata) {
+      String? lookupCustom(String target) {
+        for (final entry in raw.customMetadata.entries) {
+          if (entry.key.trim().toUpperCase() == target) {
+            return entry.value;
+          }
+        }
+        return null;
+      }
+
+      add(lookupCustom('SYNCEDLYRICS'), stripLangPrefix: true);
+      add(raw.lyric);
+      add(lookupCustom('LYRICS'));
+      add(lookupCustom('UNSYNCEDLYRICS'), stripLangPrefix: true);
+      add(lookupCustom('UNSYNCHRONIZEDLYRICS'), stripLangPrefix: true);
+      add(lookupCustom('LYRIC'), stripLangPrefix: true);
+    } else if (raw is Mp4Metadata) {
+      add(raw.lyrics);
+    } else if (raw is ApeMetadata) {
+      add(raw.lyric);
+    }
+    final picked = _pickBestEmbeddedLyric(candidates);
+    if (picked != null) return picked;
+  } catch (_) {}
+  return _normalizeEmbeddedLyricText(readMetadata(file, getImage: false).lyrics);
+}
+
 Future<String?> readEmbeddedLyrics(File file) =>
-    Isolate.run(() => readMetadata(file, getImage: false).lyrics);
+    Isolate.run(() => extractEmbeddedLyricsFromFile(file));
 
 Future<int> writeEmbeddedLyrics(
   File file, {
@@ -24,8 +95,8 @@ Future<int> _writeEmbeddedLyrics(
   required String? lyrics,
 }) async {
   final expected = lyrics?.trim() ?? '';
-  final before = readMetadata(file, getImage: false);
-  if ((before.lyrics?.trim() ?? '') == expected) return file.length();
+  final before = extractEmbeddedLyricsFromFile(file) ?? '';
+  if (before == expected) return file.length();
   final raw = readAllMetadata(file, getImage: false);
   bool matches(AudioMetadata tags) => (tags.lyrics?.trim() ?? '') == expected;
 
@@ -236,7 +307,14 @@ Uint8List _updateVorbisLyrics(Uint8List data, String lyrics) {
     final key = separator < 0
         ? ''
         : String.fromCharCodes(field.take(separator)).toUpperCase();
-    if (key != 'LYRICS') comments.add(field);
+    const lyricKeys = {
+      'LYRICS',
+      'LYRIC',
+      'SYNCEDLYRICS',
+      'UNSYNCEDLYRICS',
+      'UNSYNCHRONIZEDLYRICS',
+    };
+    if (!lyricKeys.contains(key)) comments.add(field);
   }
   if (lyrics.isNotEmpty) comments.add(utf8.encode('LYRICS=$lyrics'));
 

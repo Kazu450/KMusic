@@ -1085,7 +1085,46 @@ class CatalogScanService {
           cached.animatedArtworkChecked &&
           cached.animatedArtworkQuality == quality &&
           cached.animatedArtworkVersion >= currentAnimatedArtworkVersion) {
-        return cached.animatedArtworkStreamUrl;
+        final streamUrl = cached.animatedArtworkStreamUrl;
+        if (_storage.canCacheCategory(MediaCacheCategory.animatedCovers) &&
+            !_storage.scanCancelled &&
+            streamUrl != null &&
+            streamUrl.isNotEmpty) {
+          final recachedSquare = await _cacheVariantFromStreamUrl(
+            streamUrl,
+            cleanAlbum,
+            cleanArtist,
+            quality,
+            isTall: false,
+          );
+          final tallStream = cached.tallAnimatedArtworkStreamUrl;
+          final existingTall = cached.tallAnimatedArtworkPath;
+          final hasValidTall =
+              existingTall != null &&
+              existingTall.isNotEmpty &&
+              File(existingTall).existsSync();
+          final recachedTall = (!hasValidTall &&
+                  tallStream != null &&
+                  tallStream.isNotEmpty)
+              ? await _cacheVariantFromStreamUrl(
+                  tallStream,
+                  cleanAlbum,
+                  cleanArtist,
+                  quality,
+                  isTall: true,
+                )
+              : null;
+          if (recachedSquare != null || recachedTall != null) {
+            _albumCache[key] = cached.copyWith(
+              animatedArtworkPath: recachedSquare ?? cached.animatedArtworkPath,
+              tallAnimatedArtworkPath:
+                  recachedTall ?? cached.tallAnimatedArtworkPath,
+            );
+            await _saveCache();
+          }
+          if (recachedSquare != null) return recachedSquare;
+        }
+        return streamUrl;
       }
     }
 
@@ -1455,7 +1494,9 @@ class CatalogScanService {
 
         String? savedPath;
         final mp4Uri = extractMp4AssetFromVariantM3u8(variantBody, variantUri);
-        if (mp4Uri != null && _storage.canScan && !_storage.scanCancelled) {
+        if (mp4Uri != null &&
+            _storage.canCacheCategory(MediaCacheCategory.animatedCovers) &&
+            !_storage.scanCancelled) {
           savedPath = await _downloadAnimatedMotionBundle(
             mp4Uri,
             variantBody,
@@ -1469,6 +1510,48 @@ class CatalogScanService {
       }
     }
     return (localPath: null, streamUrl: null);
+  }
+
+  /// Re-downloads and caches a previously discovered HLS variant stream URL on
+  /// demand (e.g. after LRU eviction) without re-scraping Apple Music pages.
+  Future<String?> _cacheVariantFromStreamUrl(
+    String variantUrl,
+    String album,
+    String artist,
+    int quality, {
+    required bool isTall,
+  }) async {
+    try {
+      final variantUri = Uri.tryParse(variantUrl);
+      if (variantUri == null) return null;
+      final variantRes = await _client
+          .get(variantUri, headers: const {'User-Agent': _browserAgent})
+          .timeout(_timeout);
+      if (variantRes.statusCode != 200) return null;
+      final variantBody = _decodeBody(variantRes);
+      if (RegExp(
+        r'#EXT-X-KEY:METHOD=(?!NONE)',
+        caseSensitive: false,
+      ).hasMatch(variantBody)) {
+        return null;
+      }
+      final mp4Uri = extractMp4AssetFromVariantM3u8(variantBody, variantUri);
+      if (mp4Uri == null ||
+          !_storage.canCacheCategory(MediaCacheCategory.animatedCovers) ||
+          _storage.scanCancelled) {
+        return null;
+      }
+      return await _downloadAnimatedMotionBundle(
+        mp4Uri,
+        variantBody,
+        album,
+        artist,
+        quality,
+        isTall: isTall,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Downloads the single-file fragmented MP4 and writes an offline companion
@@ -2161,7 +2244,9 @@ class CatalogScanService {
         return null;
       }
       if (_storage.scanCancelled) return null;
-      final temporary = _storage.downloadsDisabled;
+      final temporary = _storage.isCategoryDisabled(
+        MediaCacheCategory.artistPhotos,
+      );
       final dir = temporary
           ? await Directory(
               p.join(Directory.systemTemp.path, 'kmusic_portraits'),

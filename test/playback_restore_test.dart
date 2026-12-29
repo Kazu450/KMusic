@@ -37,6 +37,7 @@ import 'package:kazu_music/screens/settings_screen.dart';
 import 'package:kazu_music/screens/replay_screen.dart';
 import 'package:kazu_music/services/audio_handler.dart';
 import 'package:kazu_music/services/library_scanner.dart';
+import 'package:kazu_music/services/lyrics_service.dart';
 import 'package:kazu_music/services/storage_service.dart';
 import 'package:kazu_music/state/music_controller.dart';
 import 'package:kazu_music/theme/app_theme.dart';
@@ -182,11 +183,16 @@ void main() {
           StorageService.currentTagSchemaVersion,
         );
         if (limit > 0) {
-          final cache = await storage.lyricsCacheDir;
-          final file = await File('${cache.path}/full.txt')
-              .open(mode: FileMode.write);
-          await file.truncate(limit * 1024 * 1024);
-          await file.close();
+          final targets = [
+            File('${(await storage.canvasCacheDir).path}/am_tall_deadbeef_1080.mp4'),
+            File('${(await storage.artistCacheDir).path}/deadbeef_v2.jpg'),
+            File('${(await storage.lyricsCacheDir).path}/full.txt'),
+          ];
+          for (final target in targets) {
+            final file = await target.open(mode: FileMode.write);
+            await file.truncate(limit * 1024 * 1024);
+            await file.close();
+          }
         }
         final song = await File('${dir.path}/song.mp3').writeAsBytes([1]);
         await storage.saveTracks([
@@ -263,7 +269,10 @@ void main() {
               .every((url) => url.queryParameters['limit'] == '5'),
           isTrue,
         );
-        expect(storage.downloadBytes.value, limit > 0 ? 100 * 1024 * 1024 : 0);
+        expect(
+          storage.downloadBytes.value,
+          limit > 0 ? 3 * 100 * 1024 * 1024 : 0,
+        );
       },
     );
   }
@@ -848,8 +857,11 @@ void main() {
       await tester.ensureVisible(find.text('Downloads & storage'));
       await tester.tap(find.text('Downloads & storage'));
       await tester.pumpAndSettle();
-      expect(find.text('Cache limit'), findsOneWidget);
-      expect(find.text('Disabled'), findsWidgets);
+      expect(find.text('Cache limit'), findsNothing);
+      expect(find.text('Animated covers'), findsOneWidget);
+      expect(find.text('Lyrics'), findsOneWidget);
+      expect(find.text('Artist photos'), findsOneWidget);
+      expect(find.text('Disabled'), findsNWidgets(3));
       expect(find.textContaining('5.0 MB'), findsNothing);
       expect(find.textContaining('Calculating size'), findsNothing);
       await tester.binding.handlePopRoute();
@@ -872,6 +884,170 @@ void main() {
         await tester.pageBack();
         await tester.pumpAndSettle();
       }
+    },
+  );
+
+  testWidgets(
+    'Downloads & storage puts per-category cache limits and clear actions on animated covers, lyrics and artist photos',
+    (tester) async {
+      late Directory dir;
+      late File motionFile;
+      late File lyricsFile;
+      late File userLyricsFile;
+      late File artistFile;
+      final controller = (await tester.runAsync(() async {
+        SharedPreferences.setMockInitialValues({});
+        dir = await Directory.systemTemp.createTemp('km_separate_cache_ui');
+        final storage = StorageService(
+          await SharedPreferences.getInstance(),
+          dir,
+        );
+        final canvasDir = await storage.canvasCacheDir;
+        final lyricsDir = await storage.lyricsCacheDir;
+        final artistDir = await storage.artistCacheDir;
+
+        motionFile = File('${canvasDir.path}/am_tall_01234567_1080.mp4');
+        lyricsFile = File('${lyricsDir.path}/song1.lrc');
+        userLyricsFile = File('${lyricsDir.path}/song1.user.lrc');
+        artistFile = File('${artistDir.path}/abcdef12_v2.jpg');
+
+        await motionFile.writeAsBytes(List<int>.filled(2048 * 1024, 1));
+        await lyricsFile.writeAsBytes(List<int>.filled(2048, 2));
+        await userLyricsFile.writeAsBytes(List<int>.filled(1024, 3));
+        await artistFile.writeAsBytes(List<int>.filled(3072, 4));
+
+        final ctrl = _LocalMusicController(storage, _RestoringAudioHandler());
+        await ctrl.refreshCacheUsage();
+        return ctrl;
+      }))!;
+      addTearDown(() async {
+        controller.dispose();
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<MusicController>.value(
+          value: controller,
+          child: MaterialApp(
+            theme: buildKazuTheme(KazuPalette.amoledDark),
+            home: const Scaffold(body: SettingsScreen()),
+          ),
+        ),
+      );
+
+      await tester.ensureVisible(find.text('Downloads & storage'));
+      await tester.tap(find.text('Downloads & storage'));
+      await tester.pumpAndSettle();
+
+      // Old global Cache limit and Clear cache buttons must be gone, while
+      // Scan & download all lives under Downloads.
+      expect(find.text('Cache limit'), findsNothing);
+      expect(find.text('Clear cache'), findsNothing);
+      expect(find.text('Scan & download all'), findsOneWidget);
+
+      // Each category displays its current usage and its own limit.
+      expect(find.text('Animated covers'), findsOneWidget);
+      expect(find.text('2.0 MB used of 5 GB'), findsOneWidget);
+      expect(find.text('Lyrics'), findsOneWidget);
+      expect(find.text('2.0 KB used of 100 MB'), findsOneWidget);
+      expect(find.text('Artist photos'), findsOneWidget);
+      expect(find.text('3.0 KB used of 500 MB'), findsOneWidget);
+
+      // Tapping Lyrics opens its options sheet (Download missing lyrics + Cache limit).
+      await tester.tap(find.text('Lyrics'));
+      await tester.pumpAndSettle();
+      expect(find.text('Download missing lyrics'), findsOneWidget);
+      expect(find.text('Cache limit'), findsOneWidget);
+      await tester.tap(find.text('Cache limit'));
+      await tester.pumpAndSettle();
+      expect(find.text('Lyrics cache limit'), findsOneWidget);
+      await tester.tap(find.text('50 MB'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while ((controller.cleaningCache ||
+                controller.cacheLimitFor(MediaCacheCategory.lyrics) != 50) &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(controller.cacheLimitFor(MediaCacheCategory.lyrics), 50);
+      expect(controller.cacheLimitFor(MediaCacheCategory.animatedCovers), 5120);
+      expect(controller.cacheLimitFor(MediaCacheCategory.artistPhotos), 500);
+      expect(find.text('2.0 KB used of 50 MB'), findsOneWidget);
+      expect(find.text('2.0 MB used of 5 GB'), findsOneWidget);
+
+      // Clear Lyrics only via its 1-tap Clear button.
+      await tester.tap(find.text('Clear').at(1));
+      await tester.pumpAndSettle();
+      expect(find.text('Clear lyrics cache?'), findsOneWidget);
+      await tester.tap(find.text('Clear').last);
+      await tester.pump();
+      await tester.runAsync(() async {
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while ((controller.cleaningCache || lyricsFile.existsSync()) &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(lyricsFile.existsSync(), isFalse);
+      expect(userLyricsFile.existsSync(), isTrue);
+      expect(motionFile.existsSync(), isTrue);
+      expect(artistFile.existsSync(), isTrue);
+      expect(find.text('0 B used of 50 MB'), findsOneWidget);
+      expect(find.text('2.0 MB used of 5 GB'), findsOneWidget);
+      expect(find.text('3.0 KB used of 500 MB'), findsOneWidget);
+
+      // Disable Animated covers cache limit via its sheet (clears only animated covers).
+      await tester.tap(find.text('Animated covers'));
+      await tester.pumpAndSettle();
+      expect(find.text('Download missing animated covers'), findsOneWidget);
+      await tester.tap(find.text('Cache limit'));
+      await tester.pumpAndSettle();
+      expect(find.text('Animated covers cache limit'), findsOneWidget);
+      await tester.tap(find.text('Disabled'));
+      await tester.pumpAndSettle();
+      expect(find.text('Clear cached animated covers?'), findsOneWidget);
+      await tester.tap(find.text('Continue'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while ((controller.cleaningCache || motionFile.existsSync()) &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(motionFile.existsSync(), isFalse);
+      expect(artistFile.existsSync(), isTrue);
+      expect(find.text('Disabled'), findsOneWidget);
+      expect(find.text('3.0 KB used of 500 MB'), findsOneWidget);
+
+      // Clear Artist photos only via its Clear button.
+      await tester.tap(find.text('Clear').at(2));
+      await tester.pumpAndSettle();
+      expect(find.text('Clear artist photos?'), findsOneWidget);
+      await tester.tap(find.text('Clear').last);
+      await tester.pump();
+      await tester.runAsync(() async {
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while ((controller.cleaningCache || artistFile.existsSync()) &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(artistFile.existsSync(), isFalse);
+      expect(userLyricsFile.existsSync(), isTrue);
+      expect(find.text('0 B used of 500 MB'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -3040,12 +3216,14 @@ billie.mp4
       expect(find.byType(FullBleedAnimatedCanvas), findsNothing);
       expect(fakeVideo.disposals, greaterThan(disposalsBeforePop));
 
-      // Turning back ON with Wi-Fi-only while offline blocks streaming cleanly.
+      // Turning back ON with Wi-Fi-only while off Wi-Fi blocks streaming cleanly.
       await env.controller.setArtistVideoProfileEnabled(true);
+      env.controller.options.wifi = false;
       await env.controller.setOption('wifi', true);
       await tester.pump();
       expect(find.byType(FullBleedAnimatedCanvas), findsNothing);
       await tester.pumpWidget(const SizedBox());
+      env.controller.options.wifi = true;
       await env.controller.setOption('wifi', false);
 
       // Artist without Apple Music video falls back cleanly to static profile
@@ -3213,6 +3391,450 @@ sq_1080.m3u8
         .toList();
     expect(mediaFiles, isEmpty);
   });
+
+  testWidgets(
+    'ArtistDetailScreen only shuffles queue when Shuffle button is active, and playSmartRadio caps queues at 75 tracks',
+    (tester) async {
+      final env = (await tester.runAsync(() async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final dir = await Directory.systemTemp.createTemp('artist_queue_cap_');
+        final storage = StorageService(prefs, dir);
+        addTearDown(() async {
+          await storage.waitForCleanup();
+          await storage.loadPlayHistory();
+          try {
+            if (await dir.exists()) await dir.delete(recursive: true);
+          } catch (_) {}
+        });
+        await storage.saveTagSchemaVersion(
+          StorageService.currentTagSchemaVersion,
+        );
+        await storage.saveArtistVideoProfileEnabled(false);
+        final tracks = <AudioTrack>[];
+        for (var i = 0; i < 90; i++) {
+          final f = File('${dir.path}/song_$i.mp3')..writeAsStringSync('x');
+          tracks.add(
+            AudioTrack(
+              id: 'tr_$i',
+              title: i < 4 ? 'Artist Track $i' : 'Library Track $i',
+              artist: i < 4 ? 'Solo Artist' : 'Other ${i % 5}',
+              album: 'Album ${i % 6}',
+              filePath: f.path,
+              folderPath: dir.path,
+              fileSizeBytes: 1024,
+              dateAdded: DateTime(2026),
+              durationMs: 180000,
+              format: 'MP3',
+            ),
+          );
+        }
+        await storage.saveTracks(tracks);
+        final handler = _RestoringAudioHandler();
+        handler.finishLoad.complete();
+        final controller = _LocalMusicController(storage, handler);
+        addTearDown(controller.dispose);
+        await controller.initialize();
+        return (controller: controller, handler: handler, tracks: tracks);
+      }))!;
+
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 960);
+
+      final artist = env.controller.artists.firstWhere(
+        (a) => a.name == 'Solo Artist',
+      );
+      await tester.pumpWidget(
+        ChangeNotifierProvider<MusicController>.value(
+          value: env.controller,
+          child: MaterialApp(
+            theme: buildKazuTheme(KazuPalette.amoledDark),
+            home: ArtistDetailScreen(artist: artist),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Tapping a song on the Artist page when Shuffle is OFF does NOT shuffle.
+      await tester.tap(find.text('Artist Track 1'));
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(env.controller.shuffleEnabled, isFalse);
+      expect(env.handler.currentTracks.length, 4);
+      expect(env.handler.currentTrack?.title, 'Artist Track 1');
+
+      // Enabling the Shuffle button on Artist page shuffles on next tap.
+      final shuffleIcon = find.byIcon(Icons.shuffle_rounded).first;
+      await tester.tap(shuffleIcon);
+      await tester.pump();
+      await tester.tap(find.text('Artist Track 2'));
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(env.controller.shuffleEnabled, isTrue);
+      expect(env.handler.currentTracks.length, 4);
+      expect(env.handler.currentTrack?.title, 'Artist Track 2');
+
+      // Randomized radio queues cap at max 75 tracks even with 90 tracks in library.
+      await env.controller.playSmartRadio(
+        env.tracks[10],
+        source: const PlaybackSource(label: 'PLAYING FROM', title: 'Quick Play'),
+      );
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(env.handler.currentTracks.length, 75);
+      expect(env.handler.currentTracks.first.id, 'tr_10');
+
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  test(
+    'autoDownloadLyrics caches uncached tracks, skips cached/sidecar/missed tracks, respects backgrounding, and Now Playing refresh replaces cached lyrics',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final dir = await Directory.systemTemp.createTemp('km_auto_lyrics_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final storage = StorageService(prefs, dir);
+      await storage.saveTagSchemaVersion(StorageService.currentTagSchemaVersion);
+      final cacheDir = await storage.lyricsCacheDir;
+
+      AudioTrack makeTrack(String id, String title, DateTime added) {
+        final f = File('${dir.path}/$id.mp3')..writeAsStringSync('audio');
+        return AudioTrack(
+          id: id,
+          title: title,
+          artist: 'Artist',
+          album: 'Album',
+          filePath: f.path,
+          folderPath: dir.path,
+          fileSizeBytes: 1024,
+          dateAdded: added,
+          durationMs: 200000,
+          format: 'MP3',
+        );
+      }
+
+      final tCached = makeTrack('t_cached', 'Already Cached', DateTime(2026, 1, 1));
+      final tSidecar = makeTrack('t_sidecar', 'Has Sidecar', DateTime(2026, 1, 2));
+      final tNew = makeTrack('t_new', 'Fresh Track', DateTime(2026, 1, 3));
+      final tMiss = makeTrack('t_miss', 'Instrumental Track', DateTime(2026, 1, 4));
+
+      await File('${cacheDir.path}/t_cached.lrc')
+          .writeAsString('[00:01.00]Old cached lyrics\n');
+      await File('${dir.path}/t_sidecar.lrc')
+          .writeAsString('[00:01.00]Sidecar lyrics\n');
+
+      await storage.saveTracks([tCached, tSidecar, tNew, tMiss]);
+      await storage.measureDownloads();
+
+      final requestedTitles = <String>[];
+      var refreshPhase = false;
+      final client = MockClient((request) async {
+        final title =
+            request.url.queryParameters['s'] ??
+            request.url.queryParameters['track_name'] ??
+            request.url.queryParameters['q'] ??
+            '';
+        requestedTitles.add(title);
+        if (title.contains('Fresh Track') &&
+            request.url.host == 'lrclib.net' &&
+            request.url.path == '/api/get') {
+          return http.Response(
+            jsonEncode({
+              'trackName': 'Fresh Track',
+              'artistName': 'Artist',
+              'duration': 200.0,
+              'syncedLyrics': '[00:02.00]Auto-downloaded line\n',
+            }),
+            200,
+          );
+        }
+        if (refreshPhase &&
+            title.contains('Already Cached') &&
+            request.url.host == 'lyrics-api.boidu.dev') {
+          return http.Response(
+            jsonEncode({
+              'ttml': '<tt xmlns="http://www.w3.org/ns/ttml">'
+                  '<body dur="03:20.000"><div>'
+                  '<p begin="3.000" end="6.000">'
+                  '<span begin="3.000" end="6.000">Refreshed TTML line</span>'
+                  '</p></div></body></tt>',
+            }),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final handler = _RestoringAudioHandler();
+      handler.finishLoad.complete();
+      final controller = _AutoLyricsTestController(
+        storage,
+        handler,
+        LyricsService(storage, client: client),
+      );
+      addTearDown(controller.dispose);
+
+      // Backgrounded app must NOT run autoDownloadLyrics.
+      controller.onAppBackgrounded();
+      await controller.initialize();
+      await controller.autoDownloadLyrics();
+      expect(requestedTitles, isEmpty);
+
+      // Returning to foreground auto-downloads ONLY uncached tracks (skips
+      // already cached and local sidecar tracks).
+      await controller.onAppResumed();
+      await controller.autoDownloadLyrics();
+      expect(
+        requestedTitles.any((q) => q.contains('Already Cached')),
+        isFalse,
+      );
+      expect(requestedTitles.any((q) => q.contains('Has Sidecar')), isFalse);
+      expect(File('${cacheDir.path}/t_new.lrc').existsSync(), isTrue);
+      expect(
+        storage.cacheBreakdown.value!.lyrics,
+        File('${cacheDir.path}/t_cached.lrc').lengthSync() +
+            File('${cacheDir.path}/t_new.lrc').lengthSync(),
+      );
+
+      // Second autoDownloadLyrics run must make ZERO requests (t_new is cached,
+      // t_miss is in the 7-day miss cache).
+      requestedTitles.clear();
+      await controller.autoDownloadLyrics();
+      expect(requestedTitles, isEmpty);
+
+      // Play t_cached, then tap Now Playing Refresh (fetchLyricsOnline):
+      // old .lrc must be deleted from cache and replaced with new .ttml.
+      refreshPhase = true;
+      await controller.playTracks([tCached, tNew]);
+      final lyricsDeadline = DateTime.now().add(const Duration(seconds: 2));
+      while (controller.currentLyrics == null &&
+          DateTime.now().isBefore(lyricsDeadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(controller.currentLyrics?.lines.single.text, 'Old cached lyrics');
+
+      await controller.fetchLyricsOnline();
+      expect(File('${cacheDir.path}/t_cached.lrc').existsSync(), isFalse);
+      expect(File('${cacheDir.path}/t_cached.ttml').existsSync(), isTrue);
+      expect(
+        controller.currentLyrics?.lines.single.text,
+        'Refreshed TTML line',
+      );
+      expect(
+        storage.cacheBreakdown.value!.lyrics,
+        File('${cacheDir.path}/t_cached.ttml').lengthSync() +
+            File('${cacheDir.path}/t_new.lrc').lengthSync(),
+      );
+    },
+  );
+
+  testWidgets(
+    'Scan library metadata downloads lyrics with live progress so tracks play offline without Fetch online',
+    (tester) async {
+      late Directory dir;
+      late Directory cacheDir;
+      late StorageService storage;
+      late _AutoLyricsTestController controller;
+      late AudioTrack trackA;
+      late AudioTrack trackB;
+      var offline = false;
+      var offlineRequests = 0;
+
+      await tester.runAsync(() async {
+        SharedPreferences.setMockInitialValues({});
+        dir = await Directory.systemTemp.createTemp('km_meta_lyrics_scan_');
+        storage = StorageService(await SharedPreferences.getInstance(), dir);
+        await storage.saveTagSchemaVersion(
+          StorageService.currentTagSchemaVersion,
+        );
+        cacheDir = await storage.lyricsCacheDir;
+
+        AudioTrack makeTrack(String id, String title) {
+          final f = File('${dir.path}/$id.mp3')..writeAsStringSync('audio');
+          return AudioTrack(
+            id: id,
+            title: title,
+            artist: 'Artist',
+            album: 'Album',
+            filePath: f.path,
+            folderPath: dir.path,
+            fileSizeBytes: 1024,
+            dateAdded: DateTime(2026, 1, 1),
+            durationMs: 200000,
+            format: 'MP3',
+          );
+        }
+
+        trackA = makeTrack('meta_a', 'Offline Song A');
+        trackB = makeTrack('meta_b', 'Offline Song B');
+        await storage.saveTracks([trackA, trackB]);
+        // Pretend trackB was previously missed so we verify Scan library
+        // metadata retries misses too.
+        await storage.saveLyricsMissCache({
+          trackB.id: DateTime.now().millisecondsSinceEpoch,
+        });
+
+        final client = MockClient((request) async {
+          if (offline) {
+            offlineRequests++;
+            throw const SocketException('Offline');
+          }
+          final title =
+              request.url.queryParameters['track_name'] ??
+              request.url.queryParameters['s'] ??
+              '';
+          if (request.url.host == 'lrclib.net' &&
+              request.url.path == '/api/get') {
+            return http.Response(
+              jsonEncode({
+                'trackName': title,
+                'artistName': 'Artist',
+                'duration': 200.0,
+                'syncedLyrics': '[00:02.00]Cached for $title\n',
+              }),
+              200,
+            );
+          }
+          return http.Response('{}', 404);
+        });
+
+        final handler = _RestoringAudioHandler();
+        handler.finishLoad.complete();
+        controller = _AutoLyricsTestController(
+          storage,
+          handler,
+          LyricsService(storage, client: client),
+        );
+        // Start backgrounded so startup initialize() doesn't pre-download yet.
+        controller.onAppBackgrounded();
+        await controller.initialize();
+        await storage.waitForCleanup();
+        controller.onAppBackgrounded();
+        // Flip back to foreground manually without triggering onAppResumed scan
+        // by pausing auto-fetch during resume, then re-enabling before tap.
+        await controller.setAutoFetchLyrics(false);
+        await controller.onAppResumed();
+        await controller.setAutoFetchLyrics(true);
+        // Wait for any auto-download triggered by enabling auto-fetch (which
+        // skips trackB because it's in the miss cache).
+        await controller.autoDownloadLyrics();
+      });
+
+      addTearDown(() async {
+        controller.dispose();
+        await storage.waitForCleanup();
+        try {
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+
+      expect(File('${cacheDir.path}/meta_a.lrc').existsSync(), isTrue);
+      expect(File('${cacheDir.path}/meta_b.lrc').existsSync(), isFalse);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<MusicController>.value(
+          value: controller,
+          child: MaterialApp(
+            theme: buildKazuTheme(KazuPalette.amoledDark),
+            home: const Scaffold(body: SettingsScreen()),
+          ),
+        ),
+      );
+
+      // Music library no longer hosts online metadata scanning.
+      await tester.ensureVisible(find.text('Music library'));
+      await tester.tap(find.text('Music library'));
+      await tester.pumpAndSettle();
+      expect(find.text('Scan library metadata'), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      // Downloads & storage hosts Scan & download all plus per-category Download missing.
+      await tester.ensureVisible(find.text('Downloads & storage'));
+      await tester.tap(find.text('Downloads & storage'));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('Scan & download all'));
+      await tester.tap(find.text('Scan & download all'));
+      await tester.pump();
+      for (var i = 0;
+          i < 80 &&
+              (controller.isDownloadingLyrics ||
+                  !File('${cacheDir.path}/meta_b.lrc').existsSync());
+          i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+
+      expect(File('${cacheDir.path}/meta_b.lrc').existsSync(), isTrue);
+      expect(controller.isDownloadingLyrics, isFalse);
+
+      // Clearing Lyrics via its Clear button and tapping Lyrics -> Download missing lyrics re-downloads only Lyrics.
+      await tester.tap(find.text('Clear').at(1));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Clear').last);
+      await tester.pump();
+      for (var i = 0;
+          i < 80 &&
+              (controller.cleaningCache ||
+                  File('${cacheDir.path}/meta_b.lrc').existsSync());
+          i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(File('${cacheDir.path}/meta_b.lrc').existsSync(), isFalse);
+      await tester.tap(find.text('Lyrics'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Download missing lyrics'));
+      await tester.pump();
+      for (var i = 0;
+          i < 80 &&
+              (controller.isDownloadingLyrics ||
+                  !File('${cacheDir.path}/meta_b.lrc').existsSync());
+          i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(File('${cacheDir.path}/meta_b.lrc').existsSync(), isTrue);
+
+      // Now turn Wi-Fi completely offline and play trackB: cached lyrics must
+      // load immediately with zero online requests.
+      offline = true;
+      await tester.runAsync(() async {
+        await controller.playTracks([trackB, trackA]);
+        final deadline = DateTime.now().add(const Duration(seconds: 3));
+        while (controller.currentLyrics == null &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pump();
+      expect(
+        controller.currentLyrics?.lines.single.text,
+        'Cached for Offline Song B',
+      );
+      expect(offlineRequests, 0);
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 class _LifecyclePlayer extends Fake implements AudioPlayer {
@@ -3481,6 +4103,12 @@ class _BackgroundTestController extends MusicController {
       );
     }
   }
+
+  @override
+  Future<void> autoDownloadLyrics({
+    Set<String>? importedPaths,
+    bool forceRetryMisses = false,
+  }) async {}
 }
 
 class _RecordingFolderScanner extends LibraryScanner {
@@ -3534,6 +4162,12 @@ class _MetadataController extends MusicController {
     );
     if (!firstScan.isCompleted) firstScan.complete();
   }
+
+  @override
+  Future<void> autoDownloadLyrics({
+    Set<String>? importedPaths,
+    bool forceRetryMisses = false,
+  }) async {}
 }
 
 class _LocalMusicController extends MusicController {
@@ -3555,10 +4189,36 @@ class _LocalMusicController extends MusicController {
   }) async {}
 
   @override
+  Future<void> autoDownloadLyrics({
+    Set<String>? importedPaths,
+    bool forceRetryMisses = false,
+  }) async {}
+
+  @override
   Future<String> loadRawLyricsForEditing(AudioTrack track) async => '';
 
   @override
   Future<bool> hasCustomLyrics(AudioTrack track) async => false;
+}
+
+class _AutoLyricsTestController extends MusicController {
+  _AutoLyricsTestController(
+    StorageService storage,
+    KazuAudioHandler handler,
+    LyricsService lyricsService,
+  ) : super(
+        storage: storage,
+        scanner: LibraryScanner(storage),
+        audioHandler: handler,
+        lyricsService: lyricsService,
+        lyricsAutoDownloadDelay: Duration.zero,
+      );
+
+  @override
+  Future<void> autoScanCatalog({
+    bool forceRefresh = false,
+    Set<String>? importedPaths,
+  }) async {}
 }
 
 class _RestoringAudioHandler extends BaseAudioHandler

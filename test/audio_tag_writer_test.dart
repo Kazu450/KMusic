@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:kazu_music/models/audio_track.dart';
 import 'package:kazu_music/services/audio_tag_writer.dart';
 import 'package:kazu_music/services/embedded_lyrics.dart';
@@ -239,6 +241,84 @@ void main() {
     expect(bytes.sublist(bytes.length - audio.length), audio);
     expect((await file.lastModified()).isAtSameMomentAs(added), isTrue);
   });
+
+  test(
+    'FLAC UNSYNCEDLYRICS and SYNCEDLYRICS tags load offline without online fetch',
+    () async {
+      final file = File('${folder.path}/vorbis_alt_lyrics.flac');
+      final streamInfo = ByteData(34)
+        ..setUint64(10, (44100 << 44) | (1 << 41) | (15 << 36) | 44100);
+      final comments = [
+        'ARTIST=Echo',
+        'TITLE=Starlight',
+        'UNSYNCEDLYRICS=eng||Plain fallback line',
+        'SYNCEDLYRICS=[00:04.00]Embedded synced Vorbis line',
+      ];
+      final vorbis = [
+        ..._littleEndianLength(0),
+        ..._littleEndianLength(comments.length),
+        for (final comment in comments) ...[
+          ..._littleEndianLength(comment.length),
+          ...ascii.encode(comment),
+        ],
+      ];
+      final audio = List<int>.generate(128, (index) => index);
+      await file.writeAsBytes([
+        ...ascii.encode('fLaC'),
+        0,
+        0,
+        0,
+        34,
+        ...streamInfo.buffer.asUint8List(),
+        0x84,
+        0,
+        vorbis.length >> 8,
+        vorbis.length & 255,
+        ...vorbis,
+        ...audio,
+      ]);
+
+      expect(
+        await readEmbeddedLyrics(file),
+        '[00:04.00]Embedded synced Vorbis line',
+      );
+
+      final track = AudioTrack(
+        id: 'flac_synced_1',
+        filePath: file.path,
+        title: 'Starlight',
+        artist: 'Echo',
+        album: 'Night',
+        durationMs: 180000,
+        format: 'FLAC',
+        fileSizeBytes: await file.length(),
+        folderPath: folder.path,
+        dateAdded: DateTime(2026),
+      );
+      SharedPreferences.setMockInitialValues({});
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        folder,
+      );
+      var onlineCalls = 0;
+      final service = LyricsService(
+        storage,
+        client: MockClient((_) async {
+          onlineCalls++;
+          return http.Response('{}', 404);
+        }),
+      );
+      final doc = await service.loadLyricsForTrack(track, allowOnline: true);
+      expect(onlineCalls, 0);
+      expect(doc?.isSynced, isTrue);
+      expect(doc?.lines.single.text, 'Embedded synced Vorbis line');
+
+      // Clearing lyrics removes alternate Vorbis lyric keys too.
+      final added = DateTime.utc(2020, 1, 1);
+      await writeEmbeddedLyrics(file, dateAdded: added, lyrics: null);
+      expect(await readEmbeddedLyrics(file), isNull);
+    },
+  );
 
   test('ID3v2.3 lyrics keep non-ASCII text', () async {
     final file = File('${folder.path}/legacy.mp3');
