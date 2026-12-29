@@ -360,6 +360,7 @@ class StorageService {
   static const _keyLastBackupAt = 'kazu_history_last_backup_at';
   static const _keyPersistentQueue = 'kazu_persistent_queue';
   static const _keySavedQueueState = 'kazu_saved_queue_state';
+  static const _keyActivePlaySession = 'kazu_active_play_session';
   static const _keyRecentSearches = 'kazu_recent_searches';
   static const _keyHiddenAlbums = 'kazu_hidden_albums';
   static const _keyShuffledContexts = 'kazu_shuffled_contexts';
@@ -735,6 +736,57 @@ class StorageService {
   }
 
   Future<void> clearSavedQueueState() => _prefs.remove(_keySavedQueueState);
+
+  ({
+    String trackId,
+    int startedAtMs,
+    int listenedMs,
+    int lastPosMs,
+    bool committed,
+  })?
+  loadActivePlaySession() {
+    final raw = _prefs.getString(_keyActivePlaySession);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final trackId = (decoded['trackId'] as String?)?.trim() ?? '';
+      if (trackId.isEmpty) return null;
+      final startedAtMs = (decoded['startedAtMs'] as num?)?.toInt() ?? 0;
+      final listenedMs = (decoded['listenedMs'] as num?)?.toInt() ?? 0;
+      final lastPosMs = (decoded['lastPosMs'] as num?)?.toInt() ?? 0;
+      final committed = decoded['committed'] == true;
+      if (startedAtMs <= 0 || listenedMs < 0) return null;
+      return (
+        trackId: trackId,
+        startedAtMs: startedAtMs,
+        listenedMs: listenedMs,
+        lastPosMs: lastPosMs < 0 ? 0 : lastPosMs,
+        committed: committed,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveActivePlaySession({
+    required String trackId,
+    required int startedAtMs,
+    required int listenedMs,
+    required int lastPosMs,
+    required bool committed,
+  }) => _prefs.setString(
+    _keyActivePlaySession,
+    jsonEncode({
+      'trackId': trackId,
+      'startedAtMs': startedAtMs,
+      'listenedMs': listenedMs,
+      'lastPosMs': lastPosMs,
+      'committed': committed,
+    }),
+  );
+
+  Future<void> clearActivePlaySession() => _prefs.remove(_keyActivePlaySession);
 
   List<RecentSearchItem> loadRecentSearches() {
     final raw = _prefs.getString(_keyRecentSearches);

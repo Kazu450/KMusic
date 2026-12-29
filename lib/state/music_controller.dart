@@ -335,6 +335,7 @@ class MusicController extends ChangeNotifier {
   DateTime? _trackedSessionStartedAt;
   int _trackedSessionListenedMs = 0;
   int? _lastSessionSamplePosMs;
+  int? _sessionResumeWatermarkMs;
   bool _trackedSessionCommitted = false;
   int _trackedSessionEventIndex = -1;
   int _checkpointMs = 0;
@@ -342,6 +343,7 @@ class MusicController extends ChangeNotifier {
   bool _historySeeking = false;
   final rewindProgress = ValueNotifier<int>(0);
   Future<void> _historyWrite = Future.value();
+  Future<void> _sessionWrite = Future.value();
 
   bool _eqEnabled = false;
   String _eqPresetName = 'Flat';
@@ -880,8 +882,72 @@ class MusicController extends ChangeNotifier {
     _trackedSessionStartedAt = DateTime.now();
     _trackedSessionListenedMs = 0;
     _lastSessionSamplePosMs = initialPosMs;
+    _sessionResumeWatermarkMs = null;
     _trackedSessionCommitted = false;
     _trackedSessionEventIndex = -1;
+    unawaited(_storage.clearActivePlaySession());
+  }
+
+  void _restoreActivePlaySession(AudioTrack track, int initialPosMs) {
+    if (options.flag('private') || _trackedSessionTrack != null) return;
+    final saved = _storage.loadActivePlaySession();
+    if (saved == null || saved.trackId != track.id) {
+      if (saved != null) unawaited(_storage.clearActivePlaySession());
+      return;
+    }
+    var matchedIndex = -1;
+    if (saved.committed) {
+      for (var i = _playHistory.length - 1; i >= 0; i--) {
+        final event = _playHistory[i];
+        if (event.trackId == saved.trackId &&
+            event.playedAt.millisecondsSinceEpoch == saved.startedAtMs) {
+          matchedIndex = i;
+          break;
+        }
+      }
+    }
+    _trackedSessionTrack = track;
+    _trackedSessionStartedAt = DateTime.fromMillisecondsSinceEpoch(
+      saved.startedAtMs,
+    );
+    _lastSessionSamplePosMs = initialPosMs;
+    _sessionResumeWatermarkMs = saved.lastPosMs > initialPosMs
+        ? saved.lastPosMs
+        : null;
+    if (matchedIndex >= 0) {
+      final existing = _playHistory[matchedIndex];
+      final restoredMs = max(existing.listenedMs, saved.listenedMs);
+      if (restoredMs != existing.listenedMs) {
+        _playHistory[matchedIndex] = existing.copyWith(listenedMs: restoredMs);
+      }
+      _trackedSessionEventIndex = matchedIndex;
+      _trackedSessionCommitted = true;
+      _trackedSessionListenedMs = restoredMs;
+      _checkpointMs = existing.listenedMs;
+    } else {
+      _trackedSessionEventIndex = -1;
+      _trackedSessionCommitted = false;
+      _trackedSessionListenedMs = saved.listenedMs;
+      _checkpointMs = 0;
+    }
+  }
+
+  void _persistActivePlaySession() {
+    final track = _trackedSessionTrack;
+    final startedAt = _trackedSessionStartedAt;
+    if (track == null || startedAt == null || options.flag('private')) return;
+    if (_trackedSessionListenedMs <= 0 && !_trackedSessionCommitted) return;
+    final posMs =
+        _lastSessionSamplePosMs ?? positionNotifier.value.inMilliseconds;
+    _sessionWrite = _storage
+        .saveActivePlaySession(
+          trackId: track.id,
+          startedAtMs: startedAt.millisecondsSinceEpoch,
+          listenedMs: _trackedSessionListenedMs,
+          lastPosMs: posMs < 0 ? 0 : posMs,
+          committed: _trackedSessionCommitted,
+        )
+        .catchError((Object _) {});
   }
 
   void _handlePositionForHistory(Duration pos) {
@@ -903,12 +969,23 @@ class MusicController extends ChangeNotifier {
     _sampleClock
       ..reset()
       ..start();
-    final delta = posMs - (_lastSessionSamplePosMs ?? posMs);
+    final prevPosMs = _lastSessionSamplePosMs ?? posMs;
+    final delta = posMs - prevPosMs;
     _lastSessionSamplePosMs = posMs;
     // Delayed callbacks during background playback can span several seconds.
     // A discontinuity alone is never evidence of another play.
     if (delta <= 0 || (delta > 4000 && delta > elapsed + 500)) return;
-    _addListeningTime(track, delta);
+    var effectiveDelta = delta;
+    final watermark = _sessionResumeWatermarkMs;
+    if (watermark != null) {
+      if (posMs <= watermark) return;
+      if (prevPosMs < watermark) {
+        effectiveDelta = posMs - watermark;
+      }
+      _sessionResumeWatermarkMs = null;
+    }
+    if (effectiveDelta <= 0) return;
+    _addListeningTime(track, effectiveDelta);
   }
 
   void _addListeningTime(AudioTrack track, int delta) {
@@ -971,6 +1048,7 @@ class MusicController extends ChangeNotifier {
   }
 
   void _checkpointHistory() {
+    _persistActivePlaySession();
     if (!_trackedSessionCommitted || _checkpointMs == _trackedSessionListenedMs)
       return;
     _checkpointMs = _trackedSessionListenedMs;
@@ -982,7 +1060,10 @@ class MusicController extends ChangeNotifier {
     });
   }
 
-  void _flushActivePlaySession({required bool reset}) {
+  void _flushActivePlaySession({
+    required bool reset,
+    bool clearSavedSession = true,
+  }) {
     _checkpointHistory();
     _sampleClock
       ..stop()
@@ -993,8 +1074,14 @@ class MusicController extends ChangeNotifier {
       _trackedSessionStartedAt = null;
       _trackedSessionListenedMs = 0;
       _lastSessionSamplePosMs = null;
+      _sessionResumeWatermarkMs = null;
       _trackedSessionCommitted = false;
       _trackedSessionEventIndex = -1;
+      if (clearSavedSession) {
+        _sessionWrite = _storage.clearActivePlaySession().catchError(
+          (Object _) {},
+        );
+      }
     }
   }
 
@@ -1806,11 +1893,12 @@ class MusicController extends ChangeNotifier {
     _audioHandler.onHistorySeek = (position) {
       _historySeeking = position == null;
       _lastSessionSamplePosMs = position?.inMilliseconds;
+      _sessionResumeWatermarkMs = null;
       _sampleClock.reset();
     };
     _audioHandler.onBeforeTaskRemoved = () async {
       _flushActivePlaySession(reset: false);
-      await Future.wait([_historyWrite, _persistQueueState()]);
+      await Future.wait([_historyWrite, _sessionWrite, _persistQueueState()]);
     };
 
     _subs.add(
@@ -3100,6 +3188,8 @@ class MusicController extends ChangeNotifier {
       _lyricsRequest++;
       _deferredForegroundTrackId = _currentTrack!.id;
     }
+    _flushActivePlaySession(reset: false);
+    unawaited(_persistQueueState());
     AnimatedCanvasCache.clearAll();
   }
 
@@ -5899,6 +5989,7 @@ class MusicController extends ChangeNotifier {
       if (live.durationMs > 0) {
         durationNotifier.value = Duration(milliseconds: live.durationMs);
       }
+      _restoreActivePlaySession(live, positionNotifier.value.inMilliseconds);
       unawaited(_onTrackActivated(live));
       return;
     }
@@ -5950,6 +6041,7 @@ class MusicController extends ChangeNotifier {
       if (activeTrack.durationMs > 0) {
         durationNotifier.value = Duration(milliseconds: activeTrack.durationMs);
       }
+      _restoreActivePlaySession(activeTrack, initialPos.inMilliseconds);
       notifyListeners();
 
       await _audioHandler.playTrackList(
@@ -6235,8 +6327,9 @@ class MusicController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
     AnimatedCanvasCache.clearAll();
-    _flushActivePlaySession(reset: true);
+    _flushActivePlaySession(reset: true, clearSavedSession: false);
     _audioHandler.onNaturalEnd = null;
     _audioHandler.onHistorySeek = null;
     _audioHandler.onBeforeTaskRemoved = null;

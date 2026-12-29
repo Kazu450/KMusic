@@ -12,14 +12,14 @@ KMusic is an Android player for the music files you keep on your phone. Scan fol
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/home.png" alt="Home with Quick Play and Recently Added" width="29%">
-  <img src="docs/screenshots/audio-formats.png" alt="Now Playing with FLAC audio specs" width="29%">
-  <img src="docs/screenshots/artwork-and-lyrics.png" alt="Animated artwork and synced lyrics" width="29%">
+  <img src="docs/screenshots/home.jpg" alt="Home with Quick Play and Recently Added" width="29%">
+  <img src="docs/screenshots/audio-formats.jpg" alt="Now Playing with FLAC audio specs" width="29%">
+  <img src="docs/screenshots/artwork-and-lyrics.jpg" alt="Animated artwork and synced lyrics" width="29%">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/rewind.png" alt="Rewind listening stats and story" width="29%">
-  <img src="docs/screenshots/customize.png" alt="Track editing and album artwork options" width="29%">
+  <img src="docs/screenshots/rewind.jpg" alt="Rewind listening stats and story" width="29%">
+  <img src="docs/screenshots/customize.jpg" alt="Track editing and album artwork options" width="29%">
 </p>
 
 

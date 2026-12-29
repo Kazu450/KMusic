@@ -2409,6 +2409,180 @@ void main() {
       expect(scanRequests, isNotEmpty);
     },
   );
+
+  test(
+    'closing the app and resuming the same song keeps 1 play and exact minutes',
+    () async {
+      final (:controller, :handler) = await setupQueue();
+      final storage = (controller as _LocalMusicController).storage;
+      handler.finishLoad.complete();
+      await controller.initialize();
+
+      // Listen from 0:00 to 1:00 (60s -> 1 play, 60000ms).
+      handler.playing.add(true);
+      for (var s = 0; s <= 60; s++) {
+        handler.positions.add(Duration(seconds: s));
+      }
+      expect(controller.playHistory, hasLength(1));
+      expect(controller.playHistory.single.listenedMs, 60000);
+
+      // Close the app cleanly (task removed + controller disposed).
+      await handler.onBeforeTaskRemoved!();
+      controller.dispose();
+
+      // Reopen app with a fresh MusicController on the same storage & resume 1:00 -> 2:00.
+      final handler2 = _RestoringAudioHandler()..finishLoad.complete();
+      final controller2 = _LocalMusicController(storage, handler2);
+      addTearDown(() async {
+        controller2.dispose();
+        await storage.loadPlayHistory();
+      });
+      await controller2.initialize();
+
+      handler2.playing.add(true);
+      for (var s = 60; s <= 120; s++) {
+        handler2.positions.add(Duration(seconds: s));
+      }
+      handler2.playing.add(false);
+
+      expect(controller2.playHistory, hasLength(1));
+      expect(controller2.playHistory.single.listenedMs, 120000);
+      expect(
+        controller2.replayStatsFor(ReplayPeriod.allTime).totalPlays,
+        1,
+      );
+      expect(
+        controller2.replayStatsFor(ReplayPeriod.allTime).totalListenedMs,
+        120000,
+      );
+
+      // Finishing the song naturally and replaying it counts as a legitimate 2nd play.
+      handler2.onNaturalEnd!(
+        controller2.currentTrack!.id,
+        const Duration(seconds: 180),
+      );
+      handler2.playing.add(true);
+      for (var s = 0; s <= 35; s++) {
+        handler2.positions.add(Duration(seconds: s));
+      }
+      handler2.playing.add(false);
+      expect(controller2.playHistory, hasLength(2));
+    },
+  );
+
+  test(
+    'abrupt close with stale queue position does not double-count minutes on resume',
+    () async {
+      final (:controller, :handler) = await setupQueue();
+      final storage = (controller as _LocalMusicController).storage;
+      handler.finishLoad.complete();
+      await controller.initialize();
+
+      // Listen 0:00 -> 1:00 (60s), then background and simulate stale queue at 0:00.
+      handler.playing.add(true);
+      for (var s = 0; s <= 60; s++) {
+        handler.positions.add(Duration(seconds: s));
+      }
+      controller.onAppBackgrounded();
+      await Future<void>.delayed(Duration.zero);
+      await storage.saveQueueState(
+        trackIds: ['older', 'active'],
+        index: 1,
+        positionMs: 0,
+      );
+      controller.dispose();
+
+      // Reopen app (restarts at 0:00) and play through 0:00 -> 2:00.
+      final handler2 = _RestoringAudioHandler()..finishLoad.complete();
+      final controller2 = _LocalMusicController(storage, handler2);
+      addTearDown(() async {
+        controller2.dispose();
+        await storage.loadPlayHistory();
+      });
+      await controller2.initialize();
+
+      handler2.playing.add(true);
+      for (var s = 0; s <= 120; s++) {
+        handler2.positions.add(Duration(seconds: s));
+      }
+      handler2.playing.add(false);
+
+      expect(controller2.playHistory, hasLength(1));
+      expect(controller2.playHistory.single.listenedMs, 120000);
+    },
+  );
+
+  testWidgets(
+    'landscape Now Playing lyrics use side-by-side full-height view in Immersive and Classic',
+    (tester) async {
+      final controller = (await tester.runAsync(() async {
+        final (:controller, :handler) = await setupQueue();
+        final initialization = controller.initialize();
+        await handler.loadStarted.future.timeout(const Duration(seconds: 3));
+        handler.finishLoad.complete();
+        await initialization;
+        await controller.saveCustomLyrics(
+          controller.currentTrack!,
+          '[00:00.00]First landscape lyric line\n'
+          '[00:05.00]Second landscape lyric line\n'
+          '[00:10.00]Third landscape lyric line\n'
+          '[00:15.00]Fourth landscape lyric line',
+        );
+        return controller;
+      }))!;
+
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(740, 360);
+
+      for (final layout in [
+        NowPlayingLayout.immersive,
+        NowPlayingLayout.classic,
+      ]) {
+        await controller.setNowPlayingLayout(layout);
+        final captured = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = captured.add;
+        try {
+          await tester.pumpWidget(
+            ChangeNotifierProvider<MusicController>.value(
+              value: controller,
+              child: MaterialApp(
+                theme: buildKazuTheme(KazuPalette.amoledDark),
+                home: const NowPlayingScreen(),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+
+          await tester.tap(find.text('Lyrics').first);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+
+          expect(
+            captured,
+            isEmpty,
+            reason: 'Landscape lyrics overflow in $layout:\n${captured.join('\n')}',
+          );
+          final lyricsFinder = find.byType(SyncedLyricsView);
+          expect(lyricsFinder, findsOneWidget);
+          final lyricsSize = tester.getSize(lyricsFinder);
+          expect(
+            lyricsSize.height,
+            greaterThanOrEqualTo(260),
+            reason: 'Expected tall landscape lyrics pane in $layout, got $lyricsSize',
+          );
+          expect(find.textContaining('First landscape lyric line'), findsOneWidget);
+          expect(find.textContaining('Second landscape lyric line'), findsOneWidget);
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+        await tester.pumpWidget(const SizedBox());
+      }
+    },
+  );
 }
 
 class _LifecyclePlayer extends Fake implements AudioPlayer {

@@ -271,68 +271,81 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         style: controller.playerBackgroundStyle,
                       ),
                     SafeArea(
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
-                        child: Column(
-                          children: [
-                            GestureDetector(
-                              behavior: HitTestBehavior.translucent,
-                              onVerticalDragStart: _showLyrics
-                                  ? _handleVerticalDragStart
-                                  : null,
-                              onVerticalDragUpdate: _showLyrics
-                                  ? _handleVerticalDragUpdate
-                                  : null,
-                              onVerticalDragEnd: _showLyrics
-                                  ? _handleVerticalDragEnd
-                                  : null,
-                              child: _buildHeader(
-                                context,
-                                p,
-                                track,
-                                controller,
-                              ),
+                      child: Builder(
+                        builder: (context) {
+                          final size = MediaQuery.sizeOf(context);
+                          final compactLandscapeLyrics =
+                              _showLyrics &&
+                              size.width > size.height &&
+                              size.height < 460;
+                          return Padding(
+                            padding: compactLandscapeLyrics
+                                ? const EdgeInsets.fromLTRB(16, 2, 16, 6)
+                                : const EdgeInsets.fromLTRB(20, 8, 20, 16),
+                            child: Column(
+                              children: [
+                                GestureDetector(
+                                  behavior: HitTestBehavior.translucent,
+                                  onVerticalDragStart: _showLyrics
+                                      ? _handleVerticalDragStart
+                                      : null,
+                                  onVerticalDragUpdate: _showLyrics
+                                      ? _handleVerticalDragUpdate
+                                      : null,
+                                  onVerticalDragEnd: _showLyrics
+                                      ? _handleVerticalDragEnd
+                                      : null,
+                                  child: _buildHeader(
+                                    context,
+                                    p,
+                                    track,
+                                    controller,
+                                    compact: compactLandscapeLyrics,
+                                  ),
+                                ),
+                                SizedBox(
+                                  height: compactLandscapeLyrics ? 2 : 10,
+                                ),
+                                Expanded(
+                                  child: LayoutBuilder(
+                                    builder: (context, constraints) {
+                                      final isWide =
+                                          (size.width > size.height &&
+                                              size.width >= 560) ||
+                                          size.width >= 780;
+                                      if (isWide) {
+                                        return _buildWideLayout(
+                                          context,
+                                          p,
+                                          track,
+                                          controller,
+                                          constraints,
+                                        );
+                                      }
+                                      return IndexedStack(
+                                        index: _showLyrics ? 1 : 0,
+                                        children: [
+                                          _buildArtworkOrCanvasLayout(
+                                            context,
+                                            p,
+                                            track,
+                                            controller,
+                                          ),
+                                          _buildLyricsLayout(
+                                            context,
+                                            p,
+                                            track,
+                                            controller,
+                                          ),
+                                        ],
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(height: 10),
-                            Expanded(
-                              child: LayoutBuilder(
-                                builder: (context, constraints) {
-                                  final size = MediaQuery.sizeOf(context);
-                                  final isWide =
-                                      (size.width > size.height &&
-                                          size.width >= 560) ||
-                                      size.width >= 780;
-                                  if (isWide) {
-                                    return _buildWideLayout(
-                                      context,
-                                      p,
-                                      track,
-                                      controller,
-                                      constraints,
-                                    );
-                                  }
-                                  return IndexedStack(
-                                    index: _showLyrics ? 1 : 0,
-                                    children: [
-                                      _buildArtworkOrCanvasLayout(
-                                        context,
-                                        p,
-                                        track,
-                                        controller,
-                                      ),
-                                      _buildLyricsLayout(
-                                        context,
-                                        p,
-                                        track,
-                                        controller,
-                                      ),
-                                    ],
-                                  );
-                                },
-                              ),
-                            ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
                     ),
                   ],
@@ -401,8 +414,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     BuildContext context,
     KazuPalette p,
     AudioTrack track,
-    MusicController controller,
-  ) {
+    MusicController controller, {
+    bool compact = false,
+  }) {
     final playbackSource = controller.playbackSource;
     final matchingAlbum = (!_showLyrics && playbackSource == null)
         ? controller.albums
@@ -425,16 +439,21 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       children: [
         IconButton(
           onPressed: () => Navigator.pop(context),
+          visualDensity: compact ? VisualDensity.compact : null,
+          padding: compact ? EdgeInsets.zero : null,
+          constraints: compact
+              ? const BoxConstraints(minWidth: 36, minHeight: 34)
+              : null,
           icon: Icon(
             Icons.keyboard_arrow_down_rounded,
-            size: 26,
+            size: compact ? 24 : 26,
             color: p.iconActive,
           ),
           tooltip: 'Close player',
         ),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
+            padding: EdgeInsets.symmetric(vertical: compact ? 2 : 4),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -462,7 +481,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             ),
           ),
         ),
-        _trackOptions(context, track, p),
+        IconButton(
+          onPressed: () =>
+              showTrackActionsSheet(context, track, showSleepTimer: true),
+          visualDensity: compact ? VisualDensity.compact : null,
+          padding: compact ? EdgeInsets.zero : null,
+          constraints: compact
+              ? const BoxConstraints(minWidth: 36, minHeight: 34)
+              : null,
+          icon: Icon(Icons.more_horiz_rounded, size: 22, color: p.iconActive),
+          tooltip: 'Track options',
+        ),
       ],
     );
   }
@@ -668,49 +697,24 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   children: [
                     if (!compactHeight) ...[
                       buildArtwork(compactArtSize),
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 14),
                     ],
                     titleRow,
-                    const SizedBox(height: 10),
+                    SizedBox(height: compactHeight ? 6 : 10),
                     _buildSeekBar(p, controller, track),
-                    const SizedBox(height: 10),
+                    SizedBox(height: compactHeight ? 6 : 10),
                     _buildTransportRow(p, controller, compact: true),
-                    const SizedBox(height: 10),
+                    SizedBox(height: compactHeight ? 6 : 10),
                     _buildUtilityBar(context, p, controller),
                   ],
                 ),
               ),
             ),
           ),
-          const SizedBox(width: 24),
+          SizedBox(width: compactHeight ? 16 : 24),
           Expanded(
             flex: 6,
-            child: SyncedLyricsView(
-              key: ValueKey((
-                controller.options.number('align'),
-                controller.options.number('font'),
-              )),
-              centered: controller.options.number('align') == 2,
-              forceLeft: controller.options.number('align') == 1,
-              tapToSeek: controller.options.flag('tap'),
-              fontSize: controller.options.number('font').toDouble(),
-              toolbarIconColor: p.iconIdle,
-              loadState: controller.lyricsState,
-              document: controller.currentLyrics,
-              isPlaying: controller.isPlaying,
-              positionProvider: () => controller.lyricsPosition,
-              errorMessage: controller.lyricsError,
-              onSeek: controller.seekTo,
-              onAdjustTiming: () => showLyricsTimingSheet(context),
-              onEditLyrics: () => showEditLyricsSheet(context),
-              onFetchOnline: controller.fetchLyricsOnline,
-              onImportFile: () async {
-                final ok = await controller.importLyricsForCurrentTrack();
-                if (context.mounted && ok) {
-                  showCleanToast(context, 'Imported synced lyrics');
-                }
-              },
-            ),
+            child: _buildSyncedLyricsWidget(context, p, controller),
           ),
         ],
       );
@@ -747,6 +751,39 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     );
   }
 
+  Widget _buildSyncedLyricsWidget(
+    BuildContext context,
+    KazuPalette p,
+    MusicController controller,
+  ) {
+    return SyncedLyricsView(
+      key: ValueKey((
+        controller.options.number('align'),
+        controller.options.number('font'),
+      )),
+      centered: controller.options.number('align') == 2,
+      forceLeft: controller.options.number('align') == 1,
+      tapToSeek: controller.options.flag('tap'),
+      fontSize: controller.options.number('font').toDouble(),
+      toolbarIconColor: p.iconIdle,
+      loadState: controller.lyricsState,
+      document: controller.currentLyrics,
+      isPlaying: controller.isPlaying,
+      positionProvider: () => controller.lyricsPosition,
+      errorMessage: controller.lyricsError,
+      onSeek: controller.seekTo,
+      onAdjustTiming: () => showLyricsTimingSheet(context),
+      onEditLyrics: () => showEditLyricsSheet(context),
+      onFetchOnline: controller.fetchLyricsOnline,
+      onImportFile: () async {
+        final ok = await controller.importLyricsForCurrentTrack();
+        if (context.mounted && ok) {
+          showCleanToast(context, 'Imported synced lyrics');
+        }
+      },
+    );
+  }
+
   Widget _buildLyricsLayout(
     BuildContext context,
     KazuPalette p,
@@ -755,34 +792,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   ) {
     return Column(
       children: [
-        Expanded(
-          child: SyncedLyricsView(
-            key: ValueKey((
-              controller.options.number('align'),
-              controller.options.number('font'),
-            )),
-            centered: controller.options.number('align') == 2,
-            forceLeft: controller.options.number('align') == 1,
-            tapToSeek: controller.options.flag('tap'),
-            fontSize: controller.options.number('font').toDouble(),
-            toolbarIconColor: p.iconIdle,
-            loadState: controller.lyricsState,
-            document: controller.currentLyrics,
-            isPlaying: controller.isPlaying,
-            positionProvider: () => controller.lyricsPosition,
-            errorMessage: controller.lyricsError,
-            onSeek: controller.seekTo,
-            onAdjustTiming: () => showLyricsTimingSheet(context),
-            onEditLyrics: () => showEditLyricsSheet(context),
-            onFetchOnline: controller.fetchLyricsOnline,
-            onImportFile: () async {
-              final ok = await controller.importLyricsForCurrentTrack();
-              if (context.mounted && ok) {
-                showCleanToast(context, 'Imported synced lyrics');
-              }
-            },
-          ),
-        ),
+        Expanded(child: _buildSyncedLyricsWidget(context, p, controller)),
         const SizedBox(height: 8),
         _buildSeekBar(p, controller, track),
         const SizedBox(height: 8),
@@ -1325,9 +1335,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   ) {
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        24,
+        math.max(24.0, padding.left + 12.0),
         padding.top + 14,
-        24,
+        math.max(24.0, padding.right + 12.0),
         padding.bottom + 14,
       ),
       child: LayoutBuilder(
@@ -1524,6 +1534,61 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       PlayerBackgroundStyle.gradient,
       controller.currentArtworkColors,
     );
+    final size = MediaQuery.sizeOf(context);
+    final isWide =
+        (size.width > size.height && size.width >= 560) || size.width >= 780;
+    final compactHeight = size.height < 440;
+
+    final trackHeader = GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragStart: _handleVerticalDragStart,
+      onVerticalDragUpdate: _handleVerticalDragUpdate,
+      onVerticalDragEnd: _handleVerticalDragEnd,
+      child: Row(
+        children: [
+          ArtworkBox(
+            artworkPath: track.artworkPath,
+            size: 42,
+            radius: KazuPalette.radiusControl,
+            iconSize: 20,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: lp.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  track.nowPlayingArtistCredit,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13, color: lp.textBody),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            onPressed: () =>
+                showTrackActionsSheet(context, track, showSleepTimer: true),
+            icon: Icon(Icons.more_horiz_rounded, size: 22, color: lp.iconActive),
+            tooltip: 'Track options',
+          ),
+        ],
+      ),
+    );
+
+    final lyricsWidget = _buildSyncedLyricsWidget(context, lp, controller);
+
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -1534,107 +1599,71 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           artworkPath: track.artworkPath,
           style: PlayerBackgroundStyle.gradient,
         ),
-        Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            padding.top + 12,
-            20,
-            padding.bottom + 16,
-          ),
-          child: Column(
-            children: [
-              GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onVerticalDragStart: _handleVerticalDragStart,
-                onVerticalDragUpdate: _handleVerticalDragUpdate,
-                onVerticalDragEnd: _handleVerticalDragEnd,
-                child: Row(
-                  children: [
-                    ArtworkBox(
-                      artworkPath: track.artworkPath,
-                      size: 42,
-                      radius: KazuPalette.radiusControl,
-                      iconSize: 20,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
+        if (isWide)
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              math.max(20.0, padding.left + 12.0),
+              padding.top + (compactHeight ? 6.0 : 14.0),
+              math.max(20.0, padding.right + 12.0),
+              padding.bottom + (compactHeight ? 6.0 : 14.0),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  flex: 4,
+                  child: Center(
+                    child: SingleChildScrollView(
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(
-                            track.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                              color: lp.textPrimary,
+                          if (!compactHeight) ...[
+                            ArtworkBox(
+                              artworkPath: track.artworkPath,
+                              size: (size.height * 0.28).clamp(110.0, 200.0),
+                              radius: KazuPalette.radiusCard,
+                              iconSize: 40,
                             ),
-                          ),
-                          const SizedBox(height: 1),
-                          Text(
-                            track.nowPlayingArtistCredit,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 13, color: lp.textBody),
-                          ),
+                            const SizedBox(height: 14),
+                          ],
+                          trackHeader,
+                          SizedBox(height: compactHeight ? 8 : 14),
+                          _buildSeekBar(lp, controller, track),
+                          SizedBox(height: compactHeight ? 6 : 12),
+                          _buildTransportRow(lp, controller, compact: true),
+                          SizedBox(height: compactHeight ? 6 : 10),
+                          _buildUtilityBar(context, lp, controller),
                         ],
                       ),
                     ),
-                    IconButton(
-                      onPressed: () => showTrackActionsSheet(
-                        context,
-                        track,
-                        showSleepTimer: true,
-                      ),
-                      icon: Icon(
-                        Icons.more_horiz_rounded,
-                        size: 22,
-                        color: lp.iconActive,
-                      ),
-                      tooltip: 'Track options',
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: SyncedLyricsView(
-                  key: ValueKey((
-                    controller.options.number('align'),
-                    controller.options.number('font'),
-                  )),
-                  centered: controller.options.number('align') == 2,
-                  forceLeft: controller.options.number('align') == 1,
-                  tapToSeek: controller.options.flag('tap'),
-                  fontSize: controller.options.number('font').toDouble(),
-                  toolbarIconColor: lp.iconIdle,
-                  loadState: controller.lyricsState,
-                  document: controller.currentLyrics,
-                  isPlaying: controller.isPlaying,
-                  positionProvider: () => controller.lyricsPosition,
-                  errorMessage: controller.lyricsError,
-                  onSeek: controller.seekTo,
-                  onAdjustTiming: () => showLyricsTimingSheet(context),
-                  onEditLyrics: () => showEditLyricsSheet(context),
-                  onFetchOnline: controller.fetchLyricsOnline,
-                  onImportFile: () async {
-                    final ok = await controller.importLyricsForCurrentTrack();
-                    if (context.mounted && ok) {
-                      showCleanToast(context, 'Imported synced lyrics');
-                    }
-                  },
-                ),
-              ),
-              const SizedBox(height: 8),
-              _buildSeekBar(lp, controller, track),
-              const SizedBox(height: 8),
-              _buildTransportRow(lp, controller, compact: true),
-              const SizedBox(height: 10),
-              _buildUtilityBar(context, lp, controller),
-            ],
+                SizedBox(width: compactHeight ? 18 : 24),
+                Expanded(flex: 6, child: lyricsWidget),
+              ],
+            ),
+          )
+        else
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              20,
+              padding.top + 12,
+              20,
+              padding.bottom + 16,
+            ),
+            child: Column(
+              children: [
+                trackHeader,
+                const SizedBox(height: 12),
+                Expanded(child: lyricsWidget),
+                const SizedBox(height: 8),
+                _buildSeekBar(lp, controller, track),
+                const SizedBox(height: 8),
+                _buildTransportRow(lp, controller, compact: true),
+                const SizedBox(height: 10),
+                _buildUtilityBar(context, lp, controller),
+              ],
+            ),
           ),
-        ),
       ],
     );
   }

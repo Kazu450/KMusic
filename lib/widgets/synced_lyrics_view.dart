@@ -346,8 +346,9 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
     if (renderObj == null || !renderObj.attached) return null;
 
     final viewport = RenderAbstractViewport.of(renderObj);
-    final revealed = viewport.getOffsetToReveal(renderObj, 0.28);
     final pos = _scrollController.position;
+    final align = pos.viewportDimension < 340 ? 0.24 : 0.28;
+    final revealed = viewport.getOffsetToReveal(renderObj, align);
     return revealed.offset.clamp(pos.minScrollExtent, pos.maxScrollExtent);
   }
 
@@ -422,10 +423,15 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
           ],
         );
       case LyricsLoadState.error:
-        return ErrorStateCard(
-          title: 'Could not load lyrics',
-          message: widget.errorMessage ?? 'Unable to fetch or parse lyrics.',
-          onRetry: widget.onFetchOnline,
+        return Center(
+          child: SingleChildScrollView(
+            child: ErrorStateCard(
+              title: 'Could not load lyrics',
+              message:
+                  widget.errorMessage ?? 'Unable to fetch or parse lyrics.',
+              onRetry: widget.onFetchOnline,
+            ),
+          ),
         );
       case LyricsLoadState.empty:
         return _buildEmpty();
@@ -529,166 +535,197 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView>
     LyricsDocument doc,
   ) {
     final toolbarIconColor = widget.toolbarIconColor ?? p.iconIdle;
-    return Stack(
-      children: [
-        Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compactHeight = constraints.maxHeight < 380;
+        final btnConstraints = compactHeight
+            ? const BoxConstraints(minWidth: 36, minHeight: 34)
+            : null;
+        final btnPadding = compactHeight ? EdgeInsets.zero : null;
+        final btnDensity = compactHeight ? VisualDensity.compact : null;
+        final fadeStops = compactHeight
+            ? const [0.0, 0.04, 0.88, 1.0]
+            : const [0.0, 0.05, 0.86, 1.0];
+        final listPadding = compactHeight
+            ? const EdgeInsets.fromLTRB(4, 8, 4, 48)
+            : const EdgeInsets.fromLTRB(4, 24, 4, 96);
+
+        return Stack(
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
+            Column(
               children: [
-                if (doc.isSynced)
-                  IconButton(
-                    onPressed: widget.onAdjustTiming,
-                    icon: Icon(
-                      Icons.tune_rounded,
-                      size: 18,
-                      color: toolbarIconColor,
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    if (doc.isSynced)
+                      IconButton(
+                        onPressed: widget.onAdjustTiming,
+                        visualDensity: btnDensity,
+                        padding: btnPadding,
+                        constraints: btnConstraints,
+                        icon: Icon(
+                          Icons.tune_rounded,
+                          size: 18,
+                          color: toolbarIconColor,
+                        ),
+                        tooltip: 'Adjust lyric timing',
+                      ),
+                    if (widget.onEditLyrics != null)
+                      IconButton(
+                        onPressed: widget.onEditLyrics,
+                        visualDensity: btnDensity,
+                        padding: btnPadding,
+                        constraints: btnConstraints,
+                        icon: Icon(
+                          Icons.edit_outlined,
+                          size: 18,
+                          color: toolbarIconColor,
+                        ),
+                        tooltip: 'Edit or paste lyrics',
+                      ),
+                    IconButton(
+                      onPressed: widget.onImportFile,
+                      visualDensity: btnDensity,
+                      padding: btnPadding,
+                      constraints: btnConstraints,
+                      icon: Icon(
+                        Icons.upload_file_outlined,
+                        size: 18,
+                        color: toolbarIconColor,
+                      ),
+                      tooltip: 'Import .lrc or .ttml',
                     ),
-                    tooltip: 'Adjust lyric timing',
-                  ),
-                if (widget.onEditLyrics != null)
-                  IconButton(
-                    onPressed: widget.onEditLyrics,
-                    icon: Icon(
-                      Icons.edit_outlined,
-                      size: 18,
-                      color: toolbarIconColor,
+                    IconButton(
+                      onPressed: widget.onFetchOnline,
+                      visualDensity: btnDensity,
+                      padding: btnPadding,
+                      constraints: btnConstraints,
+                      icon: Icon(
+                        Icons.refresh_rounded,
+                        size: 18,
+                        color: toolbarIconColor,
+                      ),
+                      tooltip: 'Refresh online lyrics',
                     ),
-                    tooltip: 'Edit or paste lyrics',
-                  ),
-                IconButton(
-                  onPressed: widget.onImportFile,
-                  icon: Icon(
-                    Icons.upload_file_outlined,
-                    size: 18,
-                    color: toolbarIconColor,
-                  ),
-                  tooltip: 'Import .lrc or .ttml',
+                  ],
                 ),
-                IconButton(
-                  onPressed: widget.onFetchOnline,
-                  icon: Icon(
-                    Icons.refresh_rounded,
-                    size: 18,
-                    color: toolbarIconColor,
+                Expanded(
+                  child: NotificationListener<ScrollNotification>(
+                    onNotification: (notification) {
+                      if (notification is ScrollStartNotification &&
+                          notification.dragDetails != null) {
+                        _onUserScroll();
+                      } else if (notification is ScrollUpdateNotification) {
+                        if (notification.dragDetails != null) {
+                          _onUserScroll();
+                        } else if (_userScrolling) {
+                          _updateAwayFromCurrent();
+                        }
+                      } else if (notification is ScrollEndNotification &&
+                          _userScrolling) {
+                        _updateAwayFromCurrent();
+                      }
+                      return false;
+                    },
+                    child: ShaderMask(
+                      blendMode: BlendMode.dstIn,
+                      shaderCallback: (bounds) {
+                        return LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          stops: fadeStops,
+                          colors: const [
+                            Colors.transparent,
+                            Colors.white,
+                            Colors.white,
+                            Colors.transparent,
+                          ],
+                        ).createShader(bounds);
+                      },
+                      child: RepaintBoundary(
+                        child: MediaQuery(
+                          data: MediaQuery.of(context).copyWith(
+                            textScaler: TextScaler.linear(
+                              MediaQuery.textScalerOf(context).scale(25) *
+                                  widget.fontSize /
+                                  625,
+                            ),
+                          ),
+                          child: SingleChildScrollView(
+                            controller: _scrollController,
+                            physics: const BouncingScrollPhysics(
+                              parent: AlwaysScrollableScrollPhysics(),
+                            ),
+                            padding: listPadding,
+                            child: ValueListenableBuilder<_LyricViewState>(
+                              valueListenable: _lineState,
+                              builder: (context, state, _) {
+                                final active = state.active.toSet();
+                                final latest = state.latest;
+                                return Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    for (var i = 0; i < doc.lines.length; i++) ...[
+                                      if (_gapKeys[i] case final GlobalKey key)
+                                        _buildInstrumentalRow(
+                                          p,
+                                          key: key,
+                                          visible:
+                                              state.showDots &&
+                                              state.gapBefore == i,
+                                          nextLineStart: doc.lines[i].start,
+                                        ),
+                                      _buildLine(
+                                        p,
+                                        doc,
+                                        i,
+                                        isActive: active.contains(i),
+                                        isPast: latest > -1 && i < latest,
+                                      ),
+                                    ],
+                                  ],
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                  tooltip: 'Refresh online lyrics',
                 ),
               ],
             ),
-            Expanded(
-              child: NotificationListener<ScrollNotification>(
-                onNotification: (notification) {
-                  if (notification is ScrollStartNotification &&
-                      notification.dragDetails != null) {
-                    _onUserScroll();
-                  } else if (notification is ScrollUpdateNotification) {
-                    if (notification.dragDetails != null) {
-                      _onUserScroll();
-                    } else if (_userScrolling) {
-                      _updateAwayFromCurrent();
-                    }
-                  } else if (notification is ScrollEndNotification &&
-                      _userScrolling) {
-                    _updateAwayFromCurrent();
-                  }
-                  return false;
-                },
-                child: ShaderMask(
-                  blendMode: BlendMode.dstIn,
-                  shaderCallback: (bounds) {
-                    return const LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: [0.0, 0.05, 0.86, 1.0],
-                      colors: [
-                        Colors.transparent,
-                        Colors.white,
-                        Colors.white,
-                        Colors.transparent,
-                      ],
-                    ).createShader(bounds);
-                  },
-                  child: RepaintBoundary(
-                    child: MediaQuery(
-                      data: MediaQuery.of(context).copyWith(
-                        textScaler: TextScaler.linear(
-                          MediaQuery.textScalerOf(context).scale(25) *
-                              widget.fontSize /
-                              625,
+            if (doc.isSynced)
+              Positioned(
+                right: 4,
+                bottom: compactHeight ? 8 : 12,
+                child: IgnorePointer(
+                  ignoring: !_isAwayFromCurrent,
+                  child: AnimatedOpacity(
+                    opacity: _isAwayFromCurrent ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedScale(
+                      scale: _isAwayFromCurrent ? 1.0 : 0.88,
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      child: ElevatedButton.icon(
+                        onPressed: _jumpToCurrent,
+                        icon: const Icon(Icons.my_location_rounded, size: 16),
+                        label: const Text('Current lyric'),
+                        style: ElevatedButton.styleFrom(
+                          minimumSize: Size(0, compactHeight ? 34 : 40),
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
                         ),
                       ),
-                      child: SingleChildScrollView(
-                        controller: _scrollController,
-                      physics: const BouncingScrollPhysics(
-                        parent: AlwaysScrollableScrollPhysics(),
-                      ),
-                      padding: const EdgeInsets.fromLTRB(4, 24, 4, 96),
-                      child: ValueListenableBuilder<_LyricViewState>(
-                        valueListenable: _lineState,
-                        builder: (context, state, _) {
-                          final active = state.active.toSet();
-                          final latest = state.latest;
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              for (var i = 0; i < doc.lines.length; i++) ...[
-                                if (_gapKeys[i] case final GlobalKey key)
-                                  _buildInstrumentalRow(
-                                    p,
-                                    key: key,
-                                    visible:
-                                        state.showDots && state.gapBefore == i,
-                                    nextLineStart: doc.lines[i].start,
-                                  ),
-                                _buildLine(
-                                  p,
-                                  doc,
-                                  i,
-                                  isActive: active.contains(i),
-                                  isPast: latest > -1 && i < latest,
-                                ),
-                              ],
-                            ],
-                          );
-                        },
-                      ),
-                    ),
                     ),
                   ),
                 ),
               ),
-            ),
           ],
-        ),
-        if (doc.isSynced)
-          Positioned(
-            right: 4,
-            bottom: 12,
-            child: IgnorePointer(
-              ignoring: !_isAwayFromCurrent,
-              child: AnimatedOpacity(
-                opacity: _isAwayFromCurrent ? 1.0 : 0.0,
-                duration: const Duration(milliseconds: 220),
-                curve: Curves.easeOutCubic,
-                child: AnimatedScale(
-                  scale: _isAwayFromCurrent ? 1.0 : 0.88,
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOutCubic,
-                  child: ElevatedButton.icon(
-                    onPressed: _jumpToCurrent,
-                    icon: const Icon(Icons.my_location_rounded, size: 16),
-                    label: const Text('Current lyric'),
-                    style: ElevatedButton.styleFrom(
-                      minimumSize: const Size(0, 40),
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-      ],
+        );
+      },
     );
   }
 
