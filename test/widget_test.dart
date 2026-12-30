@@ -24,6 +24,95 @@ Widget _wrapAmoled(Widget child) {
 }
 
 void main() {
+  testWidgets('Android system bars leave both insets untinted', (
+    tester,
+  ) async {
+    final key = GlobalKey();
+    for (final top in [24, 0]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Center(
+            child: MediaQuery(
+              data: MediaQueryData(
+                viewPadding: EdgeInsets.only(top: top.toDouble(), bottom: 32),
+              ),
+              child: RepaintBoundary(
+                key: key,
+                child: const SizedBox(
+                  width: 80,
+                  height: 120,
+                  child: KMusicSystemBars(
+                    child: ColoredBox(color: Colors.white),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final boundary =
+          key.currentContext!.findRenderObject() as RenderRepaintBoundary;
+      await tester.runAsync(() async {
+        final image = await boundary.toImage();
+        try {
+          final bytes = (await image.toByteData())!;
+          expect(
+            bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+            everyElement(255),
+          );
+        } finally {
+          image.dispose();
+        }
+      });
+    }
+  });
+
+  testWidgets('Artwork top shade matches the album gradient on white', (
+    tester,
+  ) async {
+    final key = GlobalKey();
+    for (final inset in [24.0, 48.0]) {
+      await tester.pumpWidget(
+        Center(
+          child: RepaintBoundary(
+            key: key,
+            child: SizedBox(
+              width: 80,
+              height: 240,
+              child: Stack(
+                fit: StackFit.expand,
+                textDirection: TextDirection.ltr,
+                children: [
+                  const ColoredBox(color: Colors.white),
+                  ArtworkTopShade(topInset: inset),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      final boundary =
+          key.currentContext!.findRenderObject() as RenderRepaintBoundary;
+      await tester.runAsync(() async {
+        final image = await boundary.toImage();
+        try {
+          final bytes = (await image.toByteData())!;
+          for (var y = 0; y < image.height; y++) {
+            final red = bytes.getUint8((y * image.width + 40) * 4);
+            if (y >= inset + 48) {
+              expect(red, 255);
+            } else {
+              final t = (y + 0.5) / (inset + 48);
+              expect(red, closeTo(255 * (1 - 0.34 * (1 - t)), 1.5));
+            }
+          }
+        } finally {
+          image.dispose();
+        }
+      });
+    }
+  });
+
   testWidgets(
     'album fade seals bright artwork at fractional scroll positions',
     (tester) async {

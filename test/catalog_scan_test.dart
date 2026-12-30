@@ -667,26 +667,16 @@ https://mvod.itunes.apple.com/test/tall_avc.m3u8
 https://mvod.itunes.apple.com/test/480_avc.m3u8
 ''', 200);
         }
-        if (request.url.path == '/test/480_avc.m3u8') {
+        if (request.url.path == '/test/tall_avc.m3u8') {
           return http.Response('''
 #EXTM3U
-#EXT-X-MAP:URI="motion_selected.mp4",BYTERANGE="896@0"
+#EXT-X-MAP:URI="motion_720x960-.mp4",BYTERANGE="896@0"
 #EXT-X-BYTERANGE:4000@896
-motion_selected.mp4
+motion_720x960-.mp4
 #EXT-X-ENDLIST
 ''', 200);
         }
-        if (request.url.path == '/test/768_avc.m3u8') {
-          return http.Response('''
-#EXTM3U
-#EXT-X-MAP:URI="motion_768x768-.mp4",BYTERANGE="896@0"
-#EXT-X-BYTERANGE:4000@896
-motion_768x768-.mp4
-#EXT-X-ENDLIST
-''', 200);
-        }
-        if (request.url.path == '/test/motion_768x768-.mp4' ||
-            request.url.path == '/test/motion_selected.mp4') {
+        if (request.url.path == '/test/motion_720x960-.mp4') {
           return http.Response.bytes(fakeMp4, 200);
         }
         return http.Response('{}', 404);
@@ -704,15 +694,16 @@ motion_768x768-.mp4
       final mp4Companion = path.replaceAll(RegExp(r'\.m3u8$'), '.mp4');
       expect(File(mp4Companion).existsSync(), isTrue);
       final m3u8Text = await File(path).readAsString();
-      expect(m3u8Text, contains('am_'));
-      expect(m3u8Text, isNot(contains('motion_768x768-.mp4')));
+      expect(m3u8Text, contains('am_tall_'));
+      expect(m3u8Text, isNot(contains('motion_720x960-.mp4')));
 
       final cached = service.getCachedAlbum('After Hours', 'The Weeknd');
       expect(cached?.animatedArtworkChecked, isTrue);
-      expect(cached?.animatedArtworkPath, path);
+      expect(cached?.animatedArtworkPath, isNull);
+      expect(cached?.tallAnimatedArtworkPath, path);
       expect(
-        cached?.animatedArtworkStreamUrl,
-        'https://mvod.itunes.apple.com/test/768_avc.m3u8',
+        cached?.tallAnimatedArtworkStreamUrl,
+        'https://mvod.itunes.apple.com/test/tall_avc.m3u8',
       );
       expect(
         cached?.animatedArtworkVersion,
@@ -803,11 +794,11 @@ motion_768x768-.mp4
           if (request.url.path == '/test/square_default.m3u8') {
             return http.Response('''
 #EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=768x768
-https://mvod.itunes.apple.com/test/768_avc.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=720x960
+https://mvod.itunes.apple.com/test/tall_avc.m3u8
 ''', 200);
           }
-          if (request.url.path == '/test/768_avc.m3u8') {
+          if (request.url.path == '/test/tall_avc.m3u8') {
             return http.Response('''
 #EXTM3U
 #EXT-X-MAP:URI="motion.mp4",BYTERANGE="896@0"
@@ -1003,7 +994,7 @@ motion.mp4
           'Featured Guest',
           candidateArtists: const ['Test Artist', 'Featured Guest'],
         );
-        expect(collabLookup?.animatedArtworkPath, deluxePath);
+        expect(collabLookup?.tallAnimatedArtworkPath, deluxePath);
       },
     );
 
@@ -1537,7 +1528,7 @@ motion.mp4
                           'trackCount': 12,
                           'videoArtwork': {
                             'dictionary': {
-                              'motionDetailSquare': {'video': 'https://mvod.itunes.apple.com/mbf/sq.m3u8'},
+                              'motionDetailTall': {'video': 'https://mvod.itunes.apple.com/mbf/tall.m3u8'},
                             },
                           },
                         },
@@ -1588,14 +1579,14 @@ motion.mp4
             headers: const {'content-type': 'text/html'},
           );
         }
-        if (request.url.path == '/mbf/sq.m3u8') {
+        if (request.url.path == '/mbf/tall.m3u8') {
           return http.Response('''
 #EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=768x768
-https://mvod.itunes.apple.com/mbf/768.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=720x960
+https://mvod.itunes.apple.com/mbf/720x960.m3u8
 ''', 200);
         }
-        if (request.url.path == '/mbf/768.m3u8') {
+        if (request.url.path == '/mbf/720x960.m3u8') {
           return http.Response('''
 #EXTM3U
 #EXT-X-MAP:URI="mbf.mp4",BYTERANGE="896@0"
@@ -1707,7 +1698,7 @@ mbf.mp4
                           'trackCount': 19,
                           'videoArtwork': {
                             'dictionary': {
-                              'motionDetailSquare': {'video': 'https://mvod.itunes.apple.com/utopia/sq.m3u8'},
+                              'motionDetailTall': {'video': 'https://mvod.itunes.apple.com/utopia/tall.m3u8'},
                             },
                           },
                         },
@@ -1763,14 +1754,14 @@ mbf.mp4
         if (request.url.path.contains('9999999')) {
           fail('Must never follow Deluxe edition in other-versions');
         }
-        if (request.url.path == '/utopia/sq.m3u8') {
+        if (request.url.path == '/utopia/tall.m3u8') {
           return http.Response('''
 #EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=768x768
-https://mvod.itunes.apple.com/utopia/768.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=720x960
+https://mvod.itunes.apple.com/utopia/720x960.m3u8
 ''', 200);
         }
-        if (request.url.path == '/utopia/768.m3u8') {
+        if (request.url.path == '/utopia/720x960.m3u8') {
           return http.Response('''
 #EXTM3U
 #EXT-X-MAP:URI="utopia.mp4",BYTERANGE="896@0"
@@ -1830,7 +1821,7 @@ utopia.mp4
                           'trackCount': 15,
                           'videoArtwork': {
                             'dictionary': {
-                              'motionDetailSquare': {'video': 'https://mvod.itunes.apple.com/brat/sq.m3u8'},
+                              'motionDetailTall': {'video': 'https://mvod.itunes.apple.com/brat/tall.m3u8'},
                             },
                           },
                         },
@@ -1892,14 +1883,14 @@ utopia.mp4
         if (request.url.path.contains('1739079974')) {
           return http.Response.bytes(utf8.encode(bratHtml), 200);
         }
-        if (request.url.path == '/brat/sq.m3u8') {
+        if (request.url.path == '/brat/tall.m3u8') {
           return http.Response('''
 #EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=768x768
-https://mvod.itunes.apple.com/brat/768.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,CODECS="avc1.64001f",RESOLUTION=720x960
+https://mvod.itunes.apple.com/brat/720x960.m3u8
 ''', 200);
         }
-        if (request.url.path == '/brat/768.m3u8') {
+        if (request.url.path == '/brat/720x960.m3u8') {
           return http.Response('''
 #EXTM3U
 #EXT-X-MAP:URI="brat.mp4",BYTERANGE="896@0"
@@ -2292,7 +2283,7 @@ brat.mp4
                           'trackCount': 17,
                           'videoArtwork': {
                             'dictionary': {
-                              'motionDetailSquare': {'video': 'https://mvod.itunes.apple.com/dlx/master.m3u8'},
+                              'motionDetailTall': {'video': 'https://mvod.itunes.apple.com/dlx/master.m3u8'},
                             },
                           },
                         },
@@ -2314,7 +2305,7 @@ brat.mp4
           })}</script></html>''';
 
       const dlxMasterM3u8 = '''#EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1080x1080,CODECS="avc1.640028"
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1080x1440,CODECS="avc1.640028"
 dlx_1080.m3u8
 ''';
       const dlxVariantM3u8 = '''#EXTM3U
@@ -2387,7 +2378,7 @@ dlx_1080.mp4
         'Sabrina Carpenter',
       );
       expect(
-        cached?.animatedArtworkStreamUrl,
+        cached?.tallAnimatedArtworkStreamUrl,
         'https://mvod.itunes.apple.com/dlx/dlx_1080.m3u8',
       );
       expect(
@@ -2502,17 +2493,6 @@ tall_4k.m3u8
             ],
           })}</script></html>''';
 
-      const sqMasterM3u8 = '''#EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1080x1080,CODECS="avc1.640028"
-sq_1080.m3u8
-''';
-      const sqVariantM3u8 = '''#EXTM3U
-#EXT-X-MAP:URI="sq_1080.mp4",BYTERANGE="512@0"
-#EXTINF:5.000,
-#EXT-X-BYTERANGE:1024@512
-sq_1080.mp4
-#EXT-X-ENDLIST
-''';
       const tallVariantM3u8 = '''#EXTM3U
 #EXT-X-MAP:URI="tall_1080_avc.mp4",BYTERANGE="512@0"
 #EXTINF:5.000,
@@ -2544,14 +2524,10 @@ tall_1080_avc.mp4
         if (u.contains('/1750307020')) {
           return http.Response.bytes(utf8.encode(albumPageHtml), 200);
         }
-        if (u == 'https://mvod.itunes.apple.com/sq/master.m3u8') {
-          return http.Response(sqMasterM3u8, 200);
-        }
-        if (u == 'https://mvod.itunes.apple.com/sq/sq_1080.m3u8') {
-          return http.Response(sqVariantM3u8, 200);
-        }
-        if (u == 'https://mvod.itunes.apple.com/sq/sq_1080.mp4') {
-          return http.Response.bytes(List<int>.filled(5000, 1), 200);
+        if (u == 'https://mvod.itunes.apple.com/sq/master.m3u8' ||
+            u == 'https://mvod.itunes.apple.com/sq/sq_1080.m3u8' ||
+            u == 'https://mvod.itunes.apple.com/sq/sq_1080.mp4') {
+          fail('Square animated cover must not be fetched in tall-only mode: $u');
         }
         if (u == 'https://mvod.itunes.apple.com/tall/master.m3u8') {
           return http.Response(tallMasterM3u8, 200);
@@ -2580,16 +2556,28 @@ tall_1080_avc.mp4
         "Short n' Sweet",
         'Sabrina Carpenter',
       );
-      expect(cached?.animatedArtworkPath, isNotNull);
-      expect(File(cached!.animatedArtworkPath!).existsSync(), isTrue);
-      expect(cached.tallAnimatedArtworkPath, isNotNull);
-      expect(File(cached.tallAnimatedArtworkPath!).existsSync(), isTrue);
+      expect(cached?.animatedArtworkPath, isNull);
+      expect(cached?.animatedArtworkStreamUrl, isNull);
+      expect(cached?.tallAnimatedArtworkPath, isNotNull);
+      expect(File(cached!.tallAnimatedArtworkPath!).existsSync(), isTrue);
       expect(cached.tallAnimatedArtworkPath, contains('am_tall_'));
       expect(
         cached.tallAnimatedArtworkStreamUrl,
         'https://mvod.itunes.apple.com/tall/tall_1080_avc.m3u8',
       );
       expect(cached.tallAnimatedArtworkBgColor, '1a0904');
+
+      // Verify legacy square am_*.mp4/.m3u8 files are automatically purged on
+      // trimDownloads while preserving tall am_tall_* animated covers.
+      final canvasDir = await setup.storage.canvasCacheDir;
+      final legacySqMp4 = File('${canvasDir.path}/am_deadbeef_1080.mp4')
+        ..writeAsBytesSync(List<int>.filled(4096, 3));
+      final legacySqM3u8 = File('${canvasDir.path}/am_deadbeef_1080.m3u8')
+        ..writeAsStringSync('#EXTM3U\nam_deadbeef_1080.mp4\n');
+      await setup.storage.trimDownloads({});
+      expect(legacySqMp4.existsSync(), isFalse);
+      expect(legacySqM3u8.existsSync(), isFalse);
+      expect(File(cached.tallAnimatedArtworkPath!).existsSync(), isTrue);
     });
 
     test(

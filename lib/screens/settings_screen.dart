@@ -400,33 +400,9 @@ class _CategoryPage extends StatelessWidget {
                 ],
                 _Category.appearance => [
                   section('Now Playing', [
-                    _SettingsActionRow(
-                      title: 'Now Playing style',
-                      subtitle: controller.nowPlayingLayout.label,
-                      onTap: () async {
-                        final picked =
-                            await showCleanOptionSheet<NowPlayingLayout>(
-                              context: context,
-                              title: 'Now Playing Style',
-                              selectedValue: controller.nowPlayingLayout,
-                              options: NowPlayingLayout.values
-                                  .map(
-                                    (s) => CleanSheetOption<NowPlayingLayout>(
-                                      value: s,
-                                      label: s.label,
-                                      subtitle: s.subtitle,
-                                    ),
-                                  )
-                                  .toList(),
-                            );
-                        if (picked != null) {
-                          await controller.setNowPlayingLayout(picked);
-                        }
-                      },
-                    ),
                     _SettingsSwitchRow(
                       title: 'Animated Artwork Canvas',
-                      subtitle: 'Ambient color backdrop and uploaded video or GIF loops',
+                      subtitle: 'Ambient color backdrop and tall animated covers',
                       value: controller.animatedCanvasEnabled,
                       onChanged: controller.setAnimatedCanvasEnabled,
                     ),
@@ -752,6 +728,7 @@ class _CategoryPage extends StatelessWidget {
                           );
                           return;
                         }
+                        controller.clearCatalogCooldowns();
                         controller.autoScanCatalog();
                         controller.autoDownloadLyrics(forceRetryMisses: true);
                         showCleanToast(

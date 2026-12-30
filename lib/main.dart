@@ -31,16 +31,7 @@ Future<void> main() async {
   PaintingBinding.instance.imageCache.maximumSize = 180;
   PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-  SystemChrome.setSystemUIOverlayStyle(
-    const SystemUiOverlayStyle(
-      statusBarColor: Colors.transparent,
-      statusBarIconBrightness: Brightness.light,
-      systemNavigationBarColor: Colors.transparent,
-      systemNavigationBarDividerColor: Colors.transparent,
-      systemNavigationBarIconBrightness: Brightness.light,
-      systemNavigationBarContrastEnforced: false,
-    ),
-  );
+  SystemChrome.setSystemUIOverlayStyle(kSystemBarStyle);
 
   final audioHandler = KazuAudioHandler();
   try {
@@ -88,6 +79,7 @@ class KMusicApp extends StatelessWidget {
         title: appName,
         debugShowCheckedModeBanner: false,
         navigatorObservers: [appRouteObserver],
+        builder: (_, child) => KMusicSystemBars(child: child!),
         theme: buildKazuTheme(KazuPalette.amoledDark),
         home: showOnboarding ? const OnboardingScreen() : const HomeShell(),
       ),

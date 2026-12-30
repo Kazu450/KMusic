@@ -25,7 +25,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     with WidgetsBindingObserver, TickerProviderStateMixin {
   int _step = 0;
   bool _goingForward = true;
-  static const int _totalSteps = 4;
+  static const int _totalSteps = 3;
 
   bool _audioGranted = false;
   bool _notificationsGranted = false;
@@ -35,8 +35,6 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   bool _finishing = false;
 
   late final AnimationController _ambientController;
-  late final AnimationController _layoutMorphController;
-  bool _layoutMorphInitialized = false;
 
   @override
   void initState() {
@@ -45,10 +43,6 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     _ambientController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 10),
-    );
-    _layoutMorphController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 520),
     );
     _refreshPermissions();
   }
@@ -64,22 +58,12 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     } else if (!_ambientController.isAnimating) {
       _ambientController.repeat();
     }
-
-    final controller = context.read<MusicController>();
-    final target = controller.nowPlayingLayout == NowPlayingLayout.immersive
-        ? 1.0
-        : 0.0;
-    if (!_layoutMorphInitialized) {
-      _layoutMorphController.value = target;
-      _layoutMorphInitialized = true;
-    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ambientController.dispose();
-    _layoutMorphController.dispose();
     super.dispose();
   }
 
@@ -197,20 +181,6 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     }
   }
 
-  Future<void> _selectNowPlayingLayout(
-    MusicController controller,
-    NowPlayingLayout layout,
-  ) async {
-    HapticFeedback.selectionClick();
-    final target = layout == NowPlayingLayout.immersive ? 1.0 : 0.0;
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _layoutMorphController.value = target;
-    } else {
-      _layoutMorphController.animateTo(target, curve: Curves.easeOutCubic);
-    }
-    await controller.setNowPlayingLayout(layout);
-  }
-
   Future<void> _finishOnboarding() async {
     if (_finishing) return;
     setState(() => _finishing = true);
@@ -311,16 +281,11 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             Positioned.fill(
               child: IgnorePointer(
                 child: AnimatedBuilder(
-                  animation: Listenable.merge([
-                    _ambientController,
-                    _layoutMorphController,
-                  ]),
+                  animation: _ambientController,
                   builder: (context, _) {
                     return CustomPaint(
                       painter: _AmbientBackdropPainter(
                         phase: _ambientController.value,
-                        step: _step,
-                        immersiveMix: _layoutMorphController.value,
                         isDark: p.isDark,
                       ),
                     );
@@ -418,38 +383,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                                 ],
                               ),
                             ),
-                            SizedBox(
-                              width: 44,
-                              height: 44,
-                              child: AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 220),
-                                child: _step == 1
-                                    ? Align(
-                                        key: const ValueKey('skip'),
-                                        alignment: Alignment.centerRight,
-                                        child: GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
-                                          onTap: _nextStep,
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              vertical: 10,
-                                            ),
-                                            child: Text(
-                                              'Skip',
-                                              style: TextStyle(
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w500,
-                                                color: p.textMuted,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      )
-                                    : const SizedBox.shrink(
-                                        key: ValueKey('noskip'),
-                                      ),
-                              ),
-                            ),
+                            const SizedBox(width: 44, height: 44),
                           ],
                         ),
                       ),
@@ -543,8 +477,6 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       case 0:
         return _buildWelcomeStep(p);
       case 1:
-        return _buildStyleStep(p, controller);
-      case 2:
         return _buildPermissionsStep(p);
       default:
         return _buildLibrarySetupStep(p, controller);
@@ -637,100 +569,6 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             subtitle: 'See your top tracks, artists, and albums — and save tag changes directly to your audio files.',
           ),
         ),
-      ],
-    );
-  }
-
-  Widget _buildStyleStep(KazuPalette p, MusicController controller) {
-    const layouts = [NowPlayingLayout.immersive, NowPlayingLayout.classic];
-    final selected = controller.nowPlayingLayout;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _EditorialReveal(
-          delayMs: 0,
-          child: Text(
-            'NOW PLAYING',
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 2.6,
-              color: p.textMuted,
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        _EditorialReveal(
-          delayMs: 60,
-          child: Text(
-            'Choose how your\nplayer feels',
-            style: TextStyle(
-              fontSize: 32,
-              fontWeight: FontWeight.w800,
-              color: p.textPrimary,
-              letterSpacing: -0.9,
-              height: 1.1,
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        _EditorialReveal(
-          delayMs: 110,
-          child: Text(
-            'Immersive is the default. You can switch styles anytime in Settings.',
-            style: TextStyle(fontSize: 14, color: p.textMuted, height: 1.5),
-          ),
-        ),
-        const SizedBox(height: 16),
-        // Unboxed atmospheric motion study morphing between Standard and Immersive.
-        _EditorialReveal(
-          delayMs: 150,
-          child: SizedBox(
-            height: 88,
-            width: double.infinity,
-            child: AnimatedBuilder(
-              animation: Listenable.merge([
-                _ambientController,
-                _layoutMorphController,
-              ]),
-              builder: (context, _) {
-                return CustomPaint(
-                  painter: _NowPlayingMoodPainter(
-                    phase: _ambientController.value,
-                    immersiveMix: _layoutMorphController.value,
-                    primaryColor: p.textPrimary,
-                    mutedColor: p.textMuted,
-                    isDark: p.isDark,
-                  ),
-                );
-              },
-            ),
-          ),
-        ),
-        const SizedBox(height: 14),
-        _HairlineRule(color: p.border),
-        ...List.generate(layouts.length, (i) {
-          final layout = layouts[i];
-          final isSelected = layout == selected;
-          final detail = layout == NowPlayingLayout.classic
-              ? 'A framed square cover with a header above it and playback controls below.'
-              : 'Tall animated artwork blends into the controls when available. Other covers stay square.';
-          return Column(
-            children: [
-              _EditorialReveal(
-                delayMs: 200 + (i * 70),
-                child: _UnboxedChoiceRow(
-                  title: layout.label,
-                  subtitle: detail,
-                  selected: isSelected,
-                  onTap: () => _selectNowPlayingLayout(controller, layout),
-                ),
-              ),
-              if (i < layouts.length - 1) _HairlineRule(color: p.border),
-            ],
-          );
-        }),
       ],
     );
   }
@@ -1021,111 +859,6 @@ class _EditorialFeatureRow extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _UnboxedChoiceRow extends StatelessWidget {
-  const _UnboxedChoiceRow({
-    required this.title,
-    required this.subtitle,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String title;
-  final String subtitle;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.palette;
-    return InkWell(
-      onTap: onTap,
-      splashColor: p.textPrimary.withValues(alpha: 0.06),
-      highlightColor: Colors.transparent,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            // Slender vertical hairline accent that grows smoothly when active.
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 280),
-              curve: Curves.easeOutCubic,
-              width: 2,
-              height: selected ? 42 : 0,
-              color: p.brandAccent,
-            ),
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 280),
-              curve: Curves.easeOutCubic,
-              width: selected ? 14 : 0,
-            ),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  AnimatedDefaultTextStyle(
-                    duration: const Duration(milliseconds: 220),
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                      color: selected ? p.textPrimary : p.textMuted,
-                      letterSpacing: -0.3,
-                    ),
-                    child: Text(title),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    subtitle,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: selected ? p.textBody : p.iconIdle,
-                      height: 1.45,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 14),
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 220),
-              child: selected
-                  ? Row(
-                      key: const ValueKey('active'),
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Active',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: p.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Icon(
-                          Icons.check_rounded,
-                          size: 18,
-                          color: p.textPrimary,
-                        ),
-                      ],
-                    )
-                  : Text(
-                      'Select',
-                      key: const ValueKey('idle'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                        color: p.iconIdle,
-                      ),
-                    ),
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -1432,16 +1165,9 @@ class _EditorialReveal extends StatelessWidget {
 
 /// Soft edge-free radial light that breathes quietly behind the canvas.
 class _AmbientBackdropPainter extends CustomPainter {
-  const _AmbientBackdropPainter({
-    required this.phase,
-    required this.step,
-    required this.immersiveMix,
-    required this.isDark,
-  });
+  const _AmbientBackdropPainter({required this.phase, required this.isDark});
 
   final double phase;
-  final int step;
-  final double immersiveMix;
   final bool isDark;
 
   @override
@@ -1451,19 +1177,15 @@ class _AmbientBackdropPainter extends CustomPainter {
     final driftX = math.sin(angle) * 0.14;
     final driftY = math.cos(angle) * 0.06;
 
-    final baseY = step == 1 ? -0.18 + (immersiveMix * 0.12) : -0.34;
-    final alpha = step == 1 ? (0.09 + immersiveMix * 0.07) : 0.085;
-    final radius = step == 1 ? (0.85 + immersiveMix * 0.25) : 0.92;
-
-    final center = Alignment(driftX, baseY + driftY);
+    final center = Alignment(driftX, -0.34 + driftY);
     final rect = Offset.zero & size;
     final paint = Paint()
       ..shader = RadialGradient(
         center: center,
-        radius: radius,
+        radius: 0.92,
         colors: [
-          Colors.white.withValues(alpha: alpha),
-          Colors.white.withValues(alpha: alpha * 0.35),
+          Colors.white.withValues(alpha: 0.085),
+          Colors.white.withValues(alpha: 0.085 * 0.35),
           Colors.transparent,
         ],
         stops: const [0.0, 0.45, 1.0],
@@ -1473,10 +1195,7 @@ class _AmbientBackdropPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_AmbientBackdropPainter oldDelegate) =>
-      oldDelegate.phase != phase ||
-      oldDelegate.step != step ||
-      oldDelegate.immersiveMix != immersiveMix ||
-      oldDelegate.isDark != isDark;
+      oldDelegate.phase != phase || oldDelegate.isDark != isDark;
 }
 
 /// Flowing multi-harmonic acoustic lines that taper cleanly to zero at both edges.
@@ -1570,140 +1289,4 @@ class _HarmonicRibbonPainter extends CustomPainter {
       oldDelegate.primaryColor != primaryColor ||
       oldDelegate.mutedColor != mutedColor ||
       oldDelegate.amplitudeScale != amplitudeScale;
-}
-
-/// Unboxed atmospheric motion study showing the difference between
-/// Standard (centered restrained waves) and Immersive (expansive vertical glow & wave sweep).
-class _NowPlayingMoodPainter extends CustomPainter {
-  const _NowPlayingMoodPainter({
-    required this.phase,
-    required this.immersiveMix,
-    required this.primaryColor,
-    required this.mutedColor,
-    required this.isDark,
-  });
-
-  final double phase;
-  final double immersiveMix;
-  final Color primaryColor;
-  final Color mutedColor;
-  final bool isDark;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = Offset.zero & size;
-    final t = phase * math.pi * 2;
-    final mix = immersiveMix.clamp(0.0, 1.0);
-
-    // Atmospheric radial bloom: tighter in Standard, wide vertical bleed in Immersive.
-    final glowRadius = 0.42 + (mix * 0.58);
-    final glowAlpha = isDark ? (0.10 + mix * 0.14) : (0.06 + mix * 0.08);
-    final glowPaint = Paint()
-      ..shader = RadialGradient(
-        center: Alignment(math.sin(t) * 0.12, -0.15 + (mix * 0.1)),
-        radius: glowRadius,
-        colors: [
-          primaryColor.withValues(alpha: glowAlpha),
-          primaryColor.withValues(alpha: glowAlpha * 0.28),
-          Colors.transparent,
-        ],
-        stops: const [0.0, 0.52, 1.0],
-      ).createShader(rect);
-    canvas.drawRect(rect, glowPaint);
-
-    // Concentric fading acoustic arcs (Standard = tight center focus, Immersive = wide edge-to-edge drift).
-    final scale = (size.height / 116.0).clamp(0.65, 1.25);
-    final cx = size.width * 0.5;
-    final cy = size.height * (0.48 - mix * 0.08);
-    for (var i = 0; i < 4; i++) {
-      final breath = math.sin(t + i * 1.1) * 2.5 * scale;
-      final baseR = (16.0 + i * 12.0) * scale * (1.0 + mix * 0.65) + breath;
-      final ringAlpha = (0.34 - i * 0.07) * (1.0 - mix * 0.35);
-      final ringPaint = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.9
-        ..color = primaryColor.withValues(alpha: ringAlpha.clamp(0.04, 0.4));
-      canvas.drawArc(
-        Rect.fromCircle(center: Offset(cx, cy), radius: baseR),
-        -math.pi * (0.78 + mix * 0.18),
-        math.pi * (0.56 + mix * 0.36),
-        false,
-        ringPaint,
-      );
-    }
-
-    // Smooth wave horizon echoing Standard framing vs Immersive curved dissolve.
-    final waveY = size.height * (0.64 + mix * 0.12);
-    final waveSpan = 0.58 + (mix * 0.42);
-    final startX = size.width * (0.5 - waveSpan * 0.5);
-    final width = size.width * waveSpan;
-    const steps = 80;
-
-    for (var layer = 0; layer < 2; layer++) {
-      final path = Path();
-      final freq = layer == 0 ? 1.5 + mix * 0.8 : 2.6 + mix * 0.6;
-      final amp = (layer == 0 ? 10.0 : 5.5) * (1.0 + mix * 0.75);
-      final speed = layer == 0 ? 1.0 : -1.5;
-
-      for (var i = 0; i <= steps; i++) {
-        final u = i / steps;
-        final x = startX + u * width;
-        final env = math.pow(math.sin(u * math.pi), 1.5).toDouble();
-        final curveLift = mix * math.sin(u * math.pi) * -10.0;
-        final y =
-            waveY +
-            curveLift +
-            math.sin(u * math.pi * 2 * freq + t * speed) * amp * env;
-        if (i == 0) {
-          path.moveTo(x, y);
-        } else {
-          path.lineTo(x, y);
-        }
-      }
-
-      final strokePaint = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = layer == 0 ? 1.3 : 0.85
-        ..strokeCap = StrokeCap.round
-        ..shader = LinearGradient(
-          colors: [
-            Colors.transparent,
-            primaryColor.withValues(alpha: layer == 0 ? 0.85 : 0.36),
-            primaryColor.withValues(alpha: layer == 0 ? 0.85 : 0.36),
-            Colors.transparent,
-          ],
-          stops: const [0.0, 0.22, 0.78, 1.0],
-        ).createShader(Rect.fromLTWH(startX, 0, width, size.height));
-      canvas.drawPath(path, strokePaint);
-    }
-
-    // Minimalist open seek-line trace underneath (zero boxes, pure hairline).
-    final lineWidth = size.width * (0.44 + mix * 0.36);
-    final lineLeft = (size.width - lineWidth) * 0.5;
-    final lineY = size.height - 8;
-    canvas.drawLine(
-      Offset(lineLeft, lineY),
-      Offset(lineLeft + lineWidth, lineY),
-      Paint()
-        ..strokeWidth = 1.0
-        ..color = mutedColor.withValues(alpha: 0.28),
-    );
-    final progressFrac = 0.35 + (math.sin(t * 0.5) * 0.15 + 0.15);
-    canvas.drawLine(
-      Offset(lineLeft, lineY),
-      Offset(lineLeft + lineWidth * progressFrac, lineY),
-      Paint()
-        ..strokeWidth = 1.4
-        ..strokeCap = StrokeCap.round
-        ..color = primaryColor.withValues(alpha: 0.82),
-    );
-  }
-
-  @override
-  bool shouldRepaint(_NowPlayingMoodPainter oldDelegate) =>
-      oldDelegate.phase != phase ||
-      oldDelegate.immersiveMix != immersiveMix ||
-      oldDelegate.primaryColor != primaryColor ||
-      oldDelegate.mutedColor != mutedColor ||
-      oldDelegate.isDark != isDark;
 }

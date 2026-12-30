@@ -601,6 +601,7 @@ class StorageService {
           protected,
           active: activePaths,
           includeTemporary: true,
+          pruneLegacySquare: true,
           categoryBudgets: categoryBudgets,
         ),
       );
@@ -675,7 +676,6 @@ class StorageService {
           _keySortField,
           _keyEqPreset,
           _keyPlayerBgStyle,
-          _keyNowPlayingLayout,
         }.contains(key) ||
         key.startsWith(_keyArtistGenrePrefix) ||
         key.startsWith(_keyAlbumReleaseTypePrefix) ||
@@ -759,7 +759,6 @@ class StorageService {
   static const _keyAlbumReleaseTypePrefix = 'kazu_album_release_type_';
   static const _keyAlbumReleaseYearPrefix = 'kazu_album_release_year_';
   static const _keyPlayerBgStyle = 'kazu_player_bg_style';
-  static const _keyNowPlayingLayout = 'kazu_now_playing_layout';
   static const _keyColorMiniPlayer = 'kazu_album_color_mini_player';
   static const _keyShowPlayerSpecs = 'kazu_show_player_specs';
   static const _keyCollectionViewPrefix = 'kazu_collection_view_';
@@ -1004,17 +1003,6 @@ class StorageService {
 
   Future<void> savePlayerBackgroundStyle(PlayerBackgroundStyle style) =>
       _prefs.setString(_keyPlayerBgStyle, style.name);
-
-  NowPlayingLayout loadNowPlayingLayout() {
-    final raw = _prefs.getString(_keyNowPlayingLayout);
-    return NowPlayingLayout.values.firstWhere(
-      (s) => s.name == raw,
-      orElse: () => NowPlayingLayout.immersive,
-    );
-  }
-
-  Future<void> saveNowPlayingLayout(NowPlayingLayout layout) =>
-      _prefs.setString(_keyNowPlayingLayout, layout.name);
 
   bool loadColorMiniPlayer() => _prefs.getBool(_keyColorMiniPlayer) ?? true;
   Future<void> saveColorMiniPlayer(bool enabled) =>
@@ -1353,9 +1341,11 @@ class StorageService {
     }
   }
 
+  bool get hasCatalogScanCache => _catalogScanFile.existsSync();
+
   Future<Map<String, dynamic>> loadCatalogScanCache() async {
     try {
-      if (!await _catalogScanFile.exists()) return {};
+      if (!_catalogScanFile.existsSync()) return {};
       final raw = await _catalogScanFile.readAsString();
       if (raw.trim().isEmpty) return {};
       final decoded = jsonDecode(raw);
@@ -1553,9 +1543,13 @@ bool trimMediaCache(String root, int budget, Set<String> protected) =>
   Set<String> protected, {
   Set<String> active = const {},
   bool includeTemporary = false,
+  bool pruneLegacySquare = false,
   Map<MediaCacheCategory, int>? categoryBudgets,
 }) {
-  final motion = RegExp(r'^am_(?:tall_)?[0-9a-f-]+(?:_\d+)?\.(mp4|m3u8)$');
+  final tallMotion = RegExp(r'^am_tall_[0-9a-f-]+(?:_\d+)?\.(mp4|m3u8)$');
+  final legacySquareMotion = RegExp(
+    r'^am_(?!tall_)[0-9a-f-]+(?:_\d+)?\.(mp4|m3u8)$',
+  );
   final portraits = RegExp(r'^[0-9a-f-]+(?:_v\d+)?\.(jpg|png)$');
   final normalizedProtected = protected.map(p.normalize).toSet();
   final groups = <String, List<({File file, int size})>>{};
@@ -1587,7 +1581,22 @@ bool trimMediaCache(String root, int budget, Set<String> protected) =>
     if (!dir.existsSync()) continue;
     for (final file in dir.listSync(followLinks: false).whereType<File>()) {
       final name = p.basename(file.path);
-      if (folder == 'canvas_cache' && !motion.hasMatch(name)) continue;
+      if (folder == 'canvas_cache') {
+        if (legacySquareMotion.hasMatch(name)) {
+          if (pruneLegacySquare &&
+              !normalizedProtected.contains(p.normalize(file.path))) {
+            try {
+              file.deleteSync();
+              removed = true;
+            } on FileSystemException {
+              // Ignore concurrent removal.
+            }
+            continue;
+          }
+        } else if (!tallMotion.hasMatch(name)) {
+          continue;
+        }
+      }
       if ((folder == 'artist_cache' || folder == 'kmusic_portraits') &&
           !portraits.hasMatch(name)) {
         continue;

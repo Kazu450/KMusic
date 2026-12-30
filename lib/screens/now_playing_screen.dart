@@ -3,7 +3,6 @@ import 'dart:math' as math;
 
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/audio_track.dart';
@@ -251,106 +250,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         }
 
         final isDragging = _dragOffsetY > 0.5;
-        final isFullArt =
-            controller.nowPlayingLayout == NowPlayingLayout.immersive;
-        final scaffold = isFullArt
-            ? _buildFullArtScaffold(context, p, track, controller)
-            : Scaffold(
-                backgroundColor: p.canvas,
-                extendBody: true,
-                extendBodyBehindAppBar: true,
-                body: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (controller.playerBackgroundStyle !=
-                        PlayerBackgroundStyle.solid)
-                      AmbientArtworkBackdrop(
-                        colors: controller.currentArtworkColors,
-                        isPlaying: _routeSettled && controller.isPlaying,
-                        artworkPath: track.artworkPath,
-                        style: controller.playerBackgroundStyle,
-                      ),
-                    SafeArea(
-                      child: Builder(
-                        builder: (context) {
-                          final size = MediaQuery.sizeOf(context);
-                          final compactLandscapeLyrics =
-                              _showLyrics &&
-                              size.width > size.height &&
-                              size.height < 460;
-                          return Padding(
-                            padding: compactLandscapeLyrics
-                                ? const EdgeInsets.fromLTRB(16, 2, 16, 6)
-                                : const EdgeInsets.fromLTRB(20, 8, 20, 16),
-                            child: Column(
-                              children: [
-                                GestureDetector(
-                                  behavior: HitTestBehavior.translucent,
-                                  onVerticalDragStart: _showLyrics
-                                      ? _handleVerticalDragStart
-                                      : null,
-                                  onVerticalDragUpdate: _showLyrics
-                                      ? _handleVerticalDragUpdate
-                                      : null,
-                                  onVerticalDragEnd: _showLyrics
-                                      ? _handleVerticalDragEnd
-                                      : null,
-                                  child: _buildHeader(
-                                    context,
-                                    p,
-                                    track,
-                                    controller,
-                                    compact: compactLandscapeLyrics,
-                                  ),
-                                ),
-                                SizedBox(
-                                  height: compactLandscapeLyrics ? 2 : 10,
-                                ),
-                                Expanded(
-                                  child: LayoutBuilder(
-                                    builder: (context, constraints) {
-                                      final isWide =
-                                          (size.width > size.height &&
-                                              size.width >= 560) ||
-                                          size.width >= 780;
-                                      if (isWide) {
-                                        return _buildWideLayout(
-                                          context,
-                                          p,
-                                          track,
-                                          controller,
-                                          constraints,
-                                        );
-                                      }
-                                      return IndexedStack(
-                                        index: _showLyrics ? 1 : 0,
-                                        children: [
-                                          _buildArtworkOrCanvasLayout(
-                                            context,
-                                            p,
-                                            track,
-                                            controller,
-                                          ),
-                                          _buildLyricsLayout(
-                                            context,
-                                            p,
-                                            track,
-                                            controller,
-                                          ),
-                                        ],
-                                      );
-                                    },
-                                  ),
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              );
+        final scaffold = _buildFullArtScaffold(context, p, track, controller);
         final playerSurface = ClipRRect(
           borderRadius: isDragging
               ? const BorderRadius.vertical(top: Radius.circular(22))
@@ -364,28 +264,18 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           onPopInvokedWithResult: (didPop, _) {
             if (!didPop && _showLyrics) setState(() => _showLyrics = false);
           },
-          child: AnnotatedRegion<SystemUiOverlayStyle>(
-            value: const SystemUiOverlayStyle(
-              statusBarColor: Colors.transparent,
-              statusBarIconBrightness: Brightness.light,
-              systemNavigationBarColor: Colors.transparent,
-              systemNavigationBarDividerColor: Colors.transparent,
-              systemNavigationBarIconBrightness: Brightness.light,
-              systemNavigationBarContrastEnforced: false,
-            ),
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onVerticalDragStart: _showLyrics
-                  ? null
-                  : _handleVerticalDragStart,
-              onVerticalDragUpdate: _showLyrics
-                  ? null
-                  : _handleVerticalDragUpdate,
-              onVerticalDragEnd: _showLyrics ? null : _handleVerticalDragEnd,
-              child: Transform.translate(
-                offset: Offset(0, _dragOffsetY),
-                child: playerSurface,
-              ),
+          child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onVerticalDragStart: _showLyrics
+                ? null
+                : _handleVerticalDragStart,
+            onVerticalDragUpdate: _showLyrics
+                ? null
+                : _handleVerticalDragUpdate,
+            onVerticalDragEnd: _showLyrics ? null : _handleVerticalDragEnd,
+            child: Transform.translate(
+              offset: Offset(0, _dragOffsetY),
+              child: playerSurface,
             ),
           ),
         );
@@ -393,15 +283,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     );
   }
 
-  Widget _addToPlaylist(
-    BuildContext context,
-    AudioTrack track,
-    KazuPalette p,
-  ) => IconButton(
-    onPressed: () => pickPlaylistForTrack(context, track),
-    icon: Icon(Icons.playlist_add_rounded, color: p.iconIdle),
-    tooltip: 'Add to playlist',
-  );
   Widget _trackOptions(BuildContext context, AudioTrack track, KazuPalette p) =>
       IconButton(
         onPressed: () =>
@@ -409,92 +290,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         icon: Icon(Icons.more_horiz_rounded, size: 22, color: p.iconActive),
         tooltip: 'Track options',
       );
-
-  Widget _buildHeader(
-    BuildContext context,
-    KazuPalette p,
-    AudioTrack track,
-    MusicController controller, {
-    bool compact = false,
-  }) {
-    final playbackSource = controller.playbackSource;
-    final matchingAlbum = (!_showLyrics && playbackSource == null)
-        ? controller.albums
-              .where((a) => a.name == track.album && a.artist == track.artist)
-              .firstOrNull
-        : null;
-    final headerTag = _showLyrics
-        ? 'LYRICS'
-        : (playbackSource?.label ??
-              ((matchingAlbum?.isSingle ?? false)
-                  ? 'PLAYING FROM SINGLE'
-                  : 'PLAYING FROM ALBUM'));
-    final headerTitle = _showLyrics
-        ? track.title
-        : (playbackSource?.title?.trim().isNotEmpty == true
-              ? playbackSource!.title!
-              : track.album);
-
-    return Row(
-      children: [
-        IconButton(
-          onPressed: () => Navigator.pop(context),
-          visualDensity: compact ? VisualDensity.compact : null,
-          padding: compact ? EdgeInsets.zero : null,
-          constraints: compact
-              ? const BoxConstraints(minWidth: 36, minHeight: 34)
-              : null,
-          icon: Icon(
-            Icons.keyboard_arrow_down_rounded,
-            size: compact ? 24 : 26,
-            color: p.iconActive,
-          ),
-          tooltip: 'Close player',
-        ),
-        Expanded(
-          child: Padding(
-            padding: EdgeInsets.symmetric(vertical: compact ? 2 : 4),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  headerTag,
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.9,
-                    color: p.textMuted,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  headerTitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: p.textPrimary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        IconButton(
-          onPressed: () =>
-              showTrackActionsSheet(context, track, showSleepTimer: true),
-          visualDensity: compact ? VisualDensity.compact : null,
-          padding: compact ? EdgeInsets.zero : null,
-          constraints: compact
-              ? const BoxConstraints(minWidth: 36, minHeight: 34)
-              : null,
-          icon: Icon(Icons.more_horiz_rounded, size: 22, color: p.iconActive),
-          tooltip: 'Track options',
-        ),
-      ],
-    );
-  }
 
   Widget _buildUtilityBar(
     BuildContext context,
@@ -528,229 +323,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     );
   }
 
-  Widget _buildArtworkOrCanvasLayout(
-    BuildContext context,
-    KazuPalette p,
-    AudioTrack track,
-    MusicController controller,
-  ) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final textScaler = MediaQuery.textScalerOf(context);
-        final compact =
-            constraints.maxHeight < 580 || constraints.maxWidth < 340;
-        final extraFontH = math.max(0.0, textScaler.scale(16) - 16.0) * 3.5;
-        final reservedControlsH = (compact ? 248.0 : 292.0) + extraFontH;
-        final maxByWidth = constraints.maxWidth * 0.98;
-        final maxByHeight = math.min(
-          constraints.maxHeight * 0.56,
-          math.max(96.0, constraints.maxHeight - reservedControlsH - 16.0),
-        );
-        final artSize = math
-            .min(400.0, math.min(maxByWidth, maxByHeight))
-            .clamp(48.0, 400.0)
-            .toDouble();
-
-        return Column(
-          children: [
-            const Spacer(flex: 1),
-            if (controller.animatedCanvasEnabled)
-              AnimatedAlbumCanvas(
-                tall: false,
-                artworkPath: track.artworkPath,
-                customCanvasPath: controller.currentCustomCanvasPath,
-                fallbackCanvasUrl: controller.currentCustomCanvasFallbackUrl,
-                isPlaying: !_showLyrics && controller.isPlaying,
-                size: artSize,
-                keepWarmOnDispose: true,
-                prewarmNextPath: !_showLyrics
-                    ? controller.nextTrackCanvasPath
-                    : null,
-              )
-            else
-              ArtworkBox(
-                artworkPath: track.artworkPath,
-                size: artSize,
-                radius: KazuPalette.radiusCard,
-                iconSize: (artSize * 0.2).clamp(28.0, 56.0),
-              ),
-            const Spacer(flex: 2),
-            ..._playbackControls(
-              context,
-              p,
-              track,
-              controller,
-              compact: compact,
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Widget _buildWideLayout(
-    BuildContext context,
-    KazuPalette p,
-    AudioTrack track,
-    MusicController controller,
-    BoxConstraints constraints,
-  ) {
-    final isFav = controller.isFavorite(track.id);
-    final compactHeight = constraints.maxHeight < 420;
-
-    Widget buildArtwork(double artSize) {
-      if (controller.animatedCanvasEnabled) {
-        return AnimatedAlbumCanvas(
-          tall: false,
-          artworkPath: track.artworkPath,
-          customCanvasPath: controller.currentCustomCanvasPath,
-          fallbackCanvasUrl: controller.currentCustomCanvasFallbackUrl,
-          isPlaying: controller.isPlaying,
-          size: artSize,
-          keepWarmOnDispose: true,
-          prewarmNextPath: controller.nextTrackCanvasPath,
-        );
-      }
-      return ArtworkBox(
-        artworkPath: track.artworkPath,
-        size: artSize,
-        radius: KazuPalette.radiusCard,
-        iconSize: (artSize * 0.2).clamp(28.0, 56.0),
-      );
-    }
-
-    final titleRow = Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              InkWell(
-                onTap: () => _openAlbum(context, controller, track),
-                borderRadius: BorderRadius.circular(KazuPalette.radiusCompact),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Text(
-                    track.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: compactHeight ? 18 : 22,
-                      fontWeight: FontWeight.w700,
-                      color: p.textPrimary,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 2),
-              InkWell(
-                onTap: () => _openArtist(context, controller, track),
-                borderRadius: BorderRadius.circular(KazuPalette.radiusCompact),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Text(
-                    track.nowPlayingArtistCredit,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w400,
-                      color: p.textBody,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        _addToPlaylist(context, track, p),
-        IconButton(
-          onPressed: () async {
-            await controller.toggleFavorite(track.id);
-            if (context.mounted) {
-              showCleanToast(
-                context,
-                isFav ? 'Removed from favorites' : 'Added to favorites',
-              );
-            }
-          },
-          icon: Icon(
-            isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-            color: isFav ? p.textPrimary : p.iconIdle,
-          ),
-          tooltip: 'Favorite',
-        ),
-      ],
-    );
-
-    if (_showLyrics) {
-      final compactArtSize = (constraints.maxHeight * 0.34).clamp(110.0, 220.0);
-      return Row(
-        children: [
-          Expanded(
-            flex: 4,
-            child: Center(
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (!compactHeight) ...[
-                      buildArtwork(compactArtSize),
-                      const SizedBox(height: 14),
-                    ],
-                    titleRow,
-                    SizedBox(height: compactHeight ? 6 : 10),
-                    _buildSeekBar(p, controller, track),
-                    SizedBox(height: compactHeight ? 6 : 10),
-                    _buildTransportRow(p, controller, compact: true),
-                    SizedBox(height: compactHeight ? 6 : 10),
-                    _buildUtilityBar(context, p, controller),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          SizedBox(width: compactHeight ? 16 : 24),
-          Expanded(
-            flex: 6,
-            child: _buildSyncedLyricsWidget(context, p, controller),
-          ),
-        ],
-      );
-    }
-
-    final maxArtW = constraints.maxWidth * 0.44;
-    final maxArtH = constraints.maxHeight * 0.90;
-    final artSize = (maxArtW < maxArtH ? maxArtW : maxArtH).clamp(150.0, 420.0);
-
-    return Row(
-      children: [
-        Expanded(flex: 5, child: Center(child: buildArtwork(artSize))),
-        const SizedBox(width: 28),
-        Expanded(
-          flex: 6,
-          child: Center(
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  titleRow,
-                  SizedBox(height: compactHeight ? 10 : 16),
-                  _buildSeekBar(p, controller, track),
-                  SizedBox(height: compactHeight ? 10 : 16),
-                  _buildTransportRow(p, controller, compact: compactHeight),
-                  SizedBox(height: compactHeight ? 8 : 16),
-                  _buildUtilityBar(context, p, controller),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _buildSyncedLyricsWidget(
     BuildContext context,
     KazuPalette p,
@@ -781,25 +353,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           showCleanToast(context, 'Imported synced lyrics');
         }
       },
-    );
-  }
-
-  Widget _buildLyricsLayout(
-    BuildContext context,
-    KazuPalette p,
-    AudioTrack track,
-    MusicController controller,
-  ) {
-    return Column(
-      children: [
-        Expanded(child: _buildSyncedLyricsWidget(context, p, controller)),
-        const SizedBox(height: 8),
-        _buildSeekBar(p, controller, track),
-        const SizedBox(height: 8),
-        _buildTransportRow(p, controller, compact: true),
-        const SizedBox(height: 10),
-        _buildUtilityBar(context, p, controller),
-      ],
     );
   }
 
@@ -1233,6 +786,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               children: [
                 RepaintBoundary(child: SizedBox.expand(child: motion)),
                 MultiColorArtworkBlendOverlay(palette: blendPalette),
+                if (padding.top > 0) ArtworkTopShade(topInset: padding.top),
               ],
             ),
           ),
@@ -1403,7 +957,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     MusicController controller, {
     bool compact = false,
     bool expandVertical = true,
-    bool immersive = false,
   }) {
     final isFav = controller.isFavorite(track.id);
     return [
@@ -1456,7 +1009,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               ],
             ),
           ),
-          if (!immersive) _addToPlaylist(context, track, p),
           IconButton(
             onPressed: () async {
               await controller.toggleFavorite(track.id);
@@ -1473,7 +1025,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             ),
             tooltip: 'Favorite',
           ),
-          if (immersive) _trackOptions(context, track, p),
+          _trackOptions(context, track, p),
         ],
       ),
       SizedBox(height: compact ? 10 : 16),
@@ -1515,7 +1067,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           controller,
           compact: compact,
           expandVertical: expandVertical,
-          immersive: true,
         ),
       ),
     );

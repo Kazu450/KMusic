@@ -49,6 +49,10 @@ class AlbumScanResult {
   final int animatedArtworkVersion;
   final int animatedArtworkQuality;
 
+  /// Returns `null` for cached clean misses (`source == 'none'`) so they never
+  /// override local track release-type heuristics.
+  String? get effectiveReleaseType => source == 'none' ? null : releaseType;
+
   AlbumScanResult copyWith({
     String? releaseType,
     int? releaseTypeScanVersion,
@@ -176,6 +180,7 @@ class ArtistGenreResult {
     required this.genres,
     required this.source,
     required this.scannedAt,
+    this.genreChecked = false,
     this.imagePath,
     this.imageSource,
     this.imageVersion = 0,
@@ -188,6 +193,7 @@ class ArtistGenreResult {
   final List<String> genres;
   final String source;
   final DateTime scannedAt;
+  final bool genreChecked;
   final String? imagePath;
   final String? imageSource;
   final int imageVersion;
@@ -200,6 +206,7 @@ class ArtistGenreResult {
     List<String>? genres,
     String? source,
     DateTime? scannedAt,
+    bool? genreChecked,
     String? imagePath,
     bool clearImagePath = false,
     String? imageSource,
@@ -216,6 +223,7 @@ class ArtistGenreResult {
       genres: genres ?? this.genres,
       source: source ?? this.source,
       scannedAt: scannedAt ?? this.scannedAt,
+      genreChecked: genreChecked ?? this.genreChecked,
       imagePath: clearImagePath ? null : (imagePath ?? this.imagePath),
       imageSource: clearImageSource ? null : (imageSource ?? this.imageSource),
       imageVersion: imageVersion ?? this.imageVersion,
@@ -235,6 +243,7 @@ class ArtistGenreResult {
       'genres': genres,
       'source': source,
       'scannedAt': scannedAt.toIso8601String(),
+      'genreChecked': genreChecked || genres.isNotEmpty,
       'imagePath': imagePath,
       'imageSource': imageSource,
       'imageVersion': imageVersion,
@@ -253,16 +262,24 @@ class ArtistGenreResult {
 
   factory ArtistGenreResult.fromJson(Map<String, dynamic> json) {
     final raw = json['genres'] as List<dynamic>? ?? const [];
+    final parsedGenres = raw
+        .map((e) => e.toString())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final source = json['source'] as String? ?? 'cache';
     final retiredPhoto =
         json['imageSource'] == 'theaudiodb' ||
         (json['imageVersion'] as int? ?? 0) <
             CatalogScanService.currentArtistImageVersion;
     return ArtistGenreResult(
-      genres: raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(),
-      source: json['source'] as String? ?? 'cache',
+      genres: parsedGenres,
+      source: source,
       scannedAt:
           DateTime.tryParse(json['scannedAt'] as String? ?? '') ??
           DateTime.now(),
+      genreChecked:
+          json['genreChecked'] as bool? ??
+          (parsedGenres.isNotEmpty || source == 'none'),
       imagePath: retiredPhoto ? null : json['imagePath'] as String?,
       imageSource: retiredPhoto ? null : json['imageSource'] as String?,
       imageVersion: json['imageVersion'] as int? ?? 0,
@@ -290,9 +307,15 @@ class CatalogScanService {
     return _http;
   }
 
+  // Metadata caches are intentionally unlimited (no entry cap or byte limit);
+  // only downloaded media files (covers, lyrics, portraits) are subject to
+  // per-category storage limits.
   final Map<String, AlbumScanResult> _albumCache = {};
   final Map<String, ArtistGenreResult> _artistCache = {};
+  final Map<String, int> _retryAfterMs = {};
+  DateTime? _musicBrainzBackoffUntil;
   bool _cacheLoaded = false;
+  bool get isCacheLoaded => _cacheLoaded;
 
   static const int currentReleaseTypeScanVersion = 2;
   static const int currentAnimatedArtworkVersion = 9;
@@ -474,11 +497,12 @@ class CatalogScanService {
     if (cached.animatedArtworkVersion < currentAnimatedArtworkVersion) {
       return true;
     }
-    final localPath = cached.animatedArtworkPath;
+    final localPath = cached.tallAnimatedArtworkPath;
     if (localPath != null && localPath.isNotEmpty) {
       final f = File(localPath);
-      if (!f.existsSync())
-        return cached.animatedArtworkStreamUrl?.isNotEmpty != true;
+      if (!f.existsSync()) {
+        return cached.tallAnimatedArtworkStreamUrl?.isNotEmpty != true;
+      }
       // Older caches stored a raw fragmented HLS .mp4 without a sibling .m3u8.
       if (localPath.toLowerCase().endsWith('.mp4') &&
           p.basename(localPath).startsWith('am_')) {
@@ -533,10 +557,87 @@ class CatalogScanService {
         }
       }
     }
+    final retryMap = raw['retryAfter'];
+    if (retryMap is Map) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      for (final entry in retryMap.entries) {
+        final until = entry.value;
+        if (until is int && until > nowMs) {
+          _retryAfterMs[entry.key.toString()] = until;
+        }
+      }
+    }
     _cacheLoaded = true;
   }
 
   int _pendingChanges = 0;
+
+  bool canRetryCatalogKey(String key, {DateTime? now}) {
+    final until = _retryAfterMs[key];
+    if (until == null) return true;
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    if (until <= nowMs) {
+      _retryAfterMs.remove(key);
+      _pendingChanges++;
+      return true;
+    }
+    return false;
+  }
+
+  void recordCatalogRetry(
+    String key, {
+    required bool complete,
+    Duration cooldown = const Duration(hours: 24),
+  }) {
+    if (complete) {
+      if (_retryAfterMs.remove(key) != null) {
+        _pendingChanges++;
+      }
+      return;
+    }
+    final until = DateTime.now().add(cooldown).millisecondsSinceEpoch;
+    _retryAfterMs[key] = until;
+    _pendingChanges++;
+  }
+
+  void clearRetryAfter({String? prefix}) {
+    final before = _retryAfterMs.length;
+    if (prefix == null) {
+      _retryAfterMs.clear();
+    } else {
+      _retryAfterMs.removeWhere((k, _) => k.startsWith(prefix));
+    }
+    if (_retryAfterMs.length != before) {
+      _pendingChanges++;
+    }
+  }
+
+  /// Drops cached local portrait file paths after the user explicitly clears
+  /// the Artist photos cache, while keeping unlimited artist metadata (genres,
+  /// checked flags, video URLs) intact so restarting the app does not silently
+  /// re-download cleared portraits.
+  Future<void> clearCachedArtistPhotoPaths() async {
+    if (!_cacheLoaded) {
+      if (!_storage.hasCatalogScanCache) return;
+      await loadCache();
+    }
+    var changed = false;
+    for (final key in _artistCache.keys.toList()) {
+      final entry = _artistCache[key];
+      if (entry != null &&
+          (entry.imagePath != null || entry.imageSource != null)) {
+        _artistCache[key] = entry.copyWith(
+          clearImagePath: true,
+          clearImageSource: true,
+        );
+        changed = true;
+      }
+    }
+    if (changed) {
+      _pendingChanges++;
+      await flushChanges();
+    }
+  }
 
   Future<void> _saveCache() async {
     if (++_pendingChanges < 8 && _storage.inCatalogScan) return;
@@ -546,10 +647,14 @@ class CatalogScanService {
   Future<void> flushChanges() async {
     if (_pendingChanges == 0) return;
     _pendingChanges = 0;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _retryAfterMs.removeWhere((_, until) => until <= nowMs);
     await _storage.saveCatalogScanCache({
       'symbolAlbumsV1': true,
       'albums': _albumCache.map((k, v) => MapEntry(k, v.toJson())),
       'artists': _artistCache.map((k, v) => MapEntry(k, v.toJson())),
+      if (_retryAfterMs.isNotEmpty)
+        'retryAfter': Map<String, int>.from(_retryAfterMs),
     });
   }
 
@@ -571,10 +676,10 @@ class CatalogScanService {
     if (direct != null &&
         direct.animatedArtworkQuality == quality &&
         direct.animatedArtworkVersion >= currentAnimatedArtworkVersion &&
-        ((direct.animatedArtworkPath != null &&
-                direct.animatedArtworkPath!.isNotEmpty) ||
-            (direct.animatedArtworkStreamUrl != null &&
-                direct.animatedArtworkStreamUrl!.isNotEmpty))) {
+        ((direct.tallAnimatedArtworkPath != null &&
+                direct.tallAnimatedArtworkPath!.isNotEmpty) ||
+            (direct.tallAnimatedArtworkStreamUrl != null &&
+                direct.tallAnimatedArtworkStreamUrl!.isNotEmpty))) {
       return direct;
     }
 
@@ -594,10 +699,10 @@ class CatalogScanService {
       if (_storage.motionRemoved(entry.key)) continue;
       if (res.animatedArtworkVersion < currentAnimatedArtworkVersion) continue;
       final hasMotion =
-          (res.animatedArtworkPath != null &&
-              res.animatedArtworkPath!.isNotEmpty) ||
-          (res.animatedArtworkStreamUrl != null &&
-              res.animatedArtworkStreamUrl!.isNotEmpty);
+          (res.tallAnimatedArtworkPath != null &&
+              res.tallAnimatedArtworkPath!.isNotEmpty) ||
+          (res.tallAnimatedArtworkStreamUrl != null &&
+              res.tallAnimatedArtworkStreamUrl!.isNotEmpty);
       if (!hasMotion) continue;
       final cachedArtist = entry.key.substring(prefix.length);
       final cachedParts = allArtistSearchCandidates(cachedArtist)
@@ -666,52 +771,65 @@ class CatalogScanService {
     // iTunes frequently returns a reissue, remaster, or digital licensing date
     // instead of the original release date. MusicBrainz `first-release-date`
     // reflects the true original release date of the album.
-    try {
-      final escapedAlbum = _escapeLucene(
-        result == null ? cleanAlbum : _stripEditionMarkers(cleanAlbum),
-      );
-      final escapedArtist = _escapeLucene(primaryArtistForSearch(queryArtist));
-      if (escapedAlbum.isNotEmpty) {
-        final query = escapedArtist.isNotEmpty
-            ? 'releasegroup:"$escapedAlbum" AND artist:"$escapedArtist"'
-            : 'releasegroup:"$escapedAlbum"';
-        final uri = Uri.https('musicbrainz.org', '/ws/2/release-group/', {
-          'query': query,
-          'fmt': 'json',
-          'limit': '8',
-        });
-        final res = await _client
-            .get(uri, headers: const {'User-Agent': _userAgent})
-            .timeout(_timeout);
-        if (res.statusCode == 200) {
-          final mb = parseMusicBrainzReleaseGroupResponse(
-            _decodeBody(res),
-            album: cleanAlbum,
-            artist: queryArtist,
-          );
-          checkedReleaseType = true;
-          if (result == null) {
-            result = mb;
-          } else if (mb != null) {
-            if ((result.genre?.trim().isEmpty ?? true) && mb.genre != null) {
-              result = result.copyWith(genre: mb.genre);
+    final mbAllowed =
+        forceRefresh ||
+        _musicBrainzBackoffUntil == null ||
+        !DateTime.now().isBefore(_musicBrainzBackoffUntil!);
+    if (mbAllowed) {
+      try {
+        final escapedAlbum = _escapeLucene(
+          result == null ? cleanAlbum : _stripEditionMarkers(cleanAlbum),
+        );
+        final escapedArtist = _escapeLucene(primaryArtistForSearch(queryArtist));
+        if (escapedAlbum.isNotEmpty) {
+          final query = escapedArtist.isNotEmpty
+              ? 'releasegroup:"$escapedAlbum" AND artist:"$escapedArtist"'
+              : 'releasegroup:"$escapedAlbum"';
+          final uri = Uri.https('musicbrainz.org', '/ws/2/release-group/', {
+            'query': query,
+            'fmt': 'json',
+            'limit': '8',
+          });
+          final res = await _client
+              .get(uri, headers: const {'User-Agent': _userAgent})
+              .timeout(_timeout);
+          if (res.statusCode == 200) {
+            _musicBrainzBackoffUntil = null;
+            final mb = parseMusicBrainzReleaseGroupResponse(
+              _decodeBody(res),
+              album: cleanAlbum,
+              artist: queryArtist,
+            );
+            checkedReleaseType = true;
+            if (result == null) {
+              result = mb;
+            } else if (mb != null) {
+              if ((result.genre?.trim().isEmpty ?? true) && mb.genre != null) {
+                result = result.copyWith(genre: mb.genre);
+              }
+              if (specialReleaseTypes.containsValue(mb.releaseType)) {
+                result = result.copyWith(releaseType: mb.releaseType);
+              }
+              final mbDate = mb.releaseDate;
+              final itDate = result.releaseDate;
+              if (mbDate != null && (itDate == null || mbDate.isBefore(itDate))) {
+                result = result.copyWith(releaseDate: mbDate);
+              }
+              if (mb.albumArtists.isNotEmpty) {
+                result = result.copyWith(albumArtists: mb.albumArtists);
+              }
             }
-            if (specialReleaseTypes.containsValue(mb.releaseType)) {
-              result = result.copyWith(releaseType: mb.releaseType);
-            }
-            final mbDate = mb.releaseDate;
-            final itDate = result.releaseDate;
-            if (mbDate != null && (itDate == null || mbDate.isBefore(itDate))) {
-              result = result.copyWith(releaseDate: mbDate);
-            }
-            if (mb.albumArtists.isNotEmpty) {
-              result = result.copyWith(albumArtists: mb.albumArtists);
-            }
+          } else if (res.statusCode == 429 || res.statusCode == 503) {
+            // MusicBrainz enforces a strict 1 req/s limit; back off so a large
+            // library scan doesn't hammer doomed requests.
+            _musicBrainzBackoffUntil = DateTime.now().add(
+              const Duration(seconds: 60),
+            );
           }
         }
+      } catch (_) {
+        // Leave iTunes result or null if offline / unreachable.
       }
-    } catch (_) {
-      // Leave iTunes result or null if offline / unreachable.
     }
 
     if (result != null) {
@@ -745,6 +863,24 @@ class CatalogScanService {
       _albumCache[key] = merged;
       await _saveCache();
       return merged;
+    }
+
+    // Both catalogs responded cleanly with no match: persist a clean-miss
+    // marker in the unlimited metadata cache so restarts don't re-query it.
+    if (itunes.contacted && checkedReleaseType) {
+      final prev = _albumCache[key];
+      _albumCache[key] =
+          (prev ??
+                  AlbumScanResult(
+                    releaseType: 'Album',
+                    source: 'none',
+                    scannedAt: DateTime.now(),
+                  ))
+              .copyWith(
+                releaseTypeScanVersion: currentReleaseTypeScanVersion,
+                scannedAt: DateTime.now(),
+              );
+      await _saveCache();
     }
     return null;
   }
@@ -1040,8 +1176,8 @@ class CatalogScanService {
     await _saveCache();
   }
 
-  /// Scans public Apple Music album pages for 1:1 square animated artwork
-  /// (`.m3u8` + offline byte-ranged `.mp4` HLS bundle), caching locally.
+  /// Scans public Apple Music album pages for official tall (3:4) animated
+  /// artwork (`.m3u8` + offline byte-ranged `.mp4` HLS bundle), caching locally.
   ///
   /// Uses multi-signal album verification (album title, edition/Deluxe parity,
   /// artist credits, release type, track count, release year, and on-page
@@ -1072,59 +1208,43 @@ class CatalogScanService {
     if (_storage.motionRemoved(key)) return null;
     const quality = StorageService.defaultAnimatedArtworkQuality;
     final cached = _albumCache[key];
-    final existingPath = cached?.animatedArtworkPath;
+    final existingSquarePath = cached?.animatedArtworkPath;
+    final existingTallPath = cached?.tallAnimatedArtworkPath;
     final hasValidLocal =
-        existingPath != null &&
-        existingPath.isNotEmpty &&
-        File(existingPath).existsSync() &&
+        existingTallPath != null &&
+        existingTallPath.isNotEmpty &&
+        File(existingTallPath).existsSync() &&
         !needsAnimatedArtworkRefresh(cached, quality: quality);
 
     if (!forceRefresh) {
-      if (hasValidLocal) return existingPath;
+      if (hasValidLocal) return existingTallPath;
       if (cached != null &&
           cached.animatedArtworkChecked &&
           cached.animatedArtworkQuality == quality &&
           cached.animatedArtworkVersion >= currentAnimatedArtworkVersion) {
-        final streamUrl = cached.animatedArtworkStreamUrl;
+        final tallStream = cached.tallAnimatedArtworkStreamUrl;
         if (_storage.canCacheCategory(MediaCacheCategory.animatedCovers) &&
             !_storage.scanCancelled &&
-            streamUrl != null &&
-            streamUrl.isNotEmpty) {
-          final recachedSquare = await _cacheVariantFromStreamUrl(
-            streamUrl,
+            tallStream != null &&
+            tallStream.isNotEmpty) {
+          final recachedTall = await _cacheVariantFromStreamUrl(
+            tallStream,
             cleanAlbum,
             cleanArtist,
             quality,
-            isTall: false,
+            isTall: true,
           );
-          final tallStream = cached.tallAnimatedArtworkStreamUrl;
-          final existingTall = cached.tallAnimatedArtworkPath;
-          final hasValidTall =
-              existingTall != null &&
-              existingTall.isNotEmpty &&
-              File(existingTall).existsSync();
-          final recachedTall = (!hasValidTall &&
-                  tallStream != null &&
-                  tallStream.isNotEmpty)
-              ? await _cacheVariantFromStreamUrl(
-                  tallStream,
-                  cleanAlbum,
-                  cleanArtist,
-                  quality,
-                  isTall: true,
-                )
-              : null;
-          if (recachedSquare != null || recachedTall != null) {
+          if (recachedTall != null) {
             _albumCache[key] = cached.copyWith(
-              animatedArtworkPath: recachedSquare ?? cached.animatedArtworkPath,
-              tallAnimatedArtworkPath:
-                  recachedTall ?? cached.tallAnimatedArtworkPath,
+              clearAnimatedArtworkPath: true,
+              clearAnimatedArtworkStreamUrl: true,
+              tallAnimatedArtworkPath: recachedTall,
             );
             await _saveCache();
+            return recachedTall;
           }
-          if (recachedSquare != null) return recachedSquare;
         }
-        return streamUrl;
+        return tallStream;
       }
     }
 
@@ -1168,9 +1288,6 @@ class CatalogScanService {
       ...itunes.collectionUrls,
     ];
     final visitedIds = <String>{};
-    final existingTallPath = cached?.tallAnimatedArtworkPath;
-    String? savedMotionPath;
-    String? streamVariantUrl;
     String? savedTallPath;
     String? tallStreamVariantUrl;
     String? tallBgColor;
@@ -1179,6 +1296,8 @@ class CatalogScanService {
         : null;
     List<String> verifiedPageArtists = const [];
     var pageFetched = false;
+    var sawApple404 = false;
+    var hadTransientAppleError = false;
     var fetchedCount = 0;
 
     void enqueueMatchingOtherVersions(
@@ -1241,7 +1360,14 @@ class CatalogScanService {
         final pageRes = await _client
             .get(pageUri, headers: const {'User-Agent': _browserAgent})
             .timeout(const Duration(seconds: 10));
-        if (pageRes.statusCode != 200) return false;
+        if (pageRes.statusCode == 404) {
+          sawApple404 = true;
+          return false;
+        }
+        if (pageRes.statusCode != 200) {
+          hadTransientAppleError = true;
+          return false;
+        }
         pageFetched = true;
         fetchedCount++;
 
@@ -1266,8 +1392,12 @@ class CatalogScanService {
           verifiedPageArtists = parsedPage.artists;
         }
 
-        final masterUrls = parsedPage.motionPlaylistUrls;
-        if (masterUrls.isEmpty) {
+        final tallMasterUrls = parsedPage.tallMotionPlaylistUrls.isNotEmpty
+            ? parsedPage.tallMotionPlaylistUrls
+            : (!parsedPage.isStructuredPage
+                  ? parsedPage.motionPlaylistUrls
+                  : const <String>[]);
+        if (tallMasterUrls.isEmpty) {
           if (parsedPage.isStructuredPage) {
             enqueueMatchingOtherVersions(
               parsedPage.otherVersions,
@@ -1277,33 +1407,14 @@ class CatalogScanService {
           return false;
         }
 
-        final sq = await _downloadMotionFromMasterUrls(
-          masterUrls: masterUrls,
-          album: cleanAlbum,
-          artist: cleanArtist,
-          quality: quality,
-          preferTall: false,
-          existingLocalPath: cached?.animatedArtworkQuality == quality
-              ? existingPath
-              : null,
-          existingStreamUrl: cached?.animatedArtworkQuality == quality
-              ? cached?.animatedArtworkStreamUrl
-              : null,
-        );
-        if (sq.streamUrl != null) {
-          streamVariantUrl = sq.streamUrl;
-          savedMotionPath = sq.localPath;
-          matchedCollectionUrl = pageUrl;
-        }
-
-        if (!_storage.scanCancelled &&
-            parsedPage.tallMotionPlaylistUrls.isNotEmpty) {
+        if (!_storage.scanCancelled) {
           final tl = await _downloadMotionFromMasterUrls(
-            masterUrls: parsedPage.tallMotionPlaylistUrls,
+            masterUrls: tallMasterUrls,
             album: cleanAlbum,
             artist: cleanArtist,
             quality: quality,
             preferTall: true,
+            requireTallPortrait: parsedPage.tallMotionPlaylistUrls.isEmpty,
             existingLocalPath: cached?.animatedArtworkQuality == quality
                 ? existingTallPath
                 : null,
@@ -1315,10 +1426,10 @@ class CatalogScanService {
             tallStreamVariantUrl = tl.streamUrl;
             savedTallPath = tl.localPath;
             tallBgColor = parsedPage.tallBgColor;
-            matchedCollectionUrl ??= pageUrl;
+            matchedCollectionUrl = pageUrl;
           }
         }
-        return streamVariantUrl != null || tallStreamVariantUrl != null;
+        return tallStreamVariantUrl != null;
       } catch (_) {
         return false;
       }
@@ -1363,8 +1474,7 @@ class CatalogScanService {
 
     // Also run bridge discovery when iTunes returned 0 direct matches
     // (e.g. Explicit-only Deluxe editions like "Short n' Sweet (Deluxe)").
-    if (streamVariantUrl == null &&
-        tallStreamVariantUrl == null &&
+    if (tallStreamVariantUrl == null &&
         candidateQueue.isEmpty &&
         itunes.bridgeUrls.isNotEmpty) {
       await runBridgeDiscovery(-1);
@@ -1382,15 +1492,13 @@ class CatalogScanService {
     }
 
     final checkedSuccessfully =
-        pageFetched || (itunes.contacted && candidateQueue.isEmpty);
+        pageFetched ||
+        (!hadTransientAppleError &&
+            (sawApple404 || (itunes.contacted && candidateQueue.isEmpty)));
 
-    // If re-verification confirmed no animated cover exists (or old path was
-    // replaced), clean up any stale local .m3u8/.mp4 bundle from disk.
-    if (checkedSuccessfully &&
-        existingPath != null &&
-        existingPath.isNotEmpty &&
-        savedMotionPath != existingPath) {
-      await _deleteMotionFiles(existingPath);
+    // Clean up any legacy square animated cover bundle or replaced tall bundle.
+    if (existingSquarePath != null && existingSquarePath.isNotEmpty) {
+      await _deleteMotionFiles(existingSquarePath);
     }
     if (checkedSuccessfully &&
         existingTallPath != null &&
@@ -1399,11 +1507,7 @@ class CatalogScanService {
       await _deleteMotionFiles(existingTallPath);
     }
 
-    final resolvedMotion =
-        savedMotionPath ??
-        streamVariantUrl ??
-        savedTallPath ??
-        tallStreamVariantUrl;
+    final resolvedMotion = savedTallPath ?? tallStreamVariantUrl;
     final base =
         _albumCache[key] ??
         cached ??
@@ -1422,10 +1526,8 @@ class CatalogScanService {
       collectionViewUrl: matchedCollectionUrl,
       clearCollectionViewUrl:
           matchedCollectionUrl == null && !canReuseCachedUrl,
-      animatedArtworkPath: savedMotionPath,
-      clearAnimatedArtworkPath: savedMotionPath == null,
-      animatedArtworkStreamUrl: streamVariantUrl,
-      clearAnimatedArtworkStreamUrl: streamVariantUrl == null,
+      clearAnimatedArtworkPath: true,
+      clearAnimatedArtworkStreamUrl: true,
       tallAnimatedArtworkPath: savedTallPath,
       clearTallAnimatedArtworkPath: savedTallPath == null,
       tallAnimatedArtworkStreamUrl: tallStreamVariantUrl,
@@ -1452,6 +1554,7 @@ class CatalogScanService {
     required String artist,
     required int quality,
     required bool preferTall,
+    bool requireTallPortrait = false,
     String? existingLocalPath,
     String? existingStreamUrl,
   }) async {
@@ -1468,6 +1571,7 @@ class CatalogScanService {
         baseUri: masterUri,
         quality: quality,
         preferTall: preferTall,
+        requireTallPortrait: requireTallPortrait,
       );
       for (final variantUrl in rankedVariants.take(4)) {
         final variantUri = Uri.tryParse(variantUrl);
@@ -1608,11 +1712,15 @@ class CatalogScanService {
     }
 
     final key = artistKey(cleanArtist);
-    if (!forceRefresh && (_artistCache[key]?.genres.isNotEmpty ?? false)) {
-      return _artistCache[key];
+    final existing = _artistCache[key];
+    if (!forceRefresh &&
+        existing != null &&
+        (existing.genres.isNotEmpty || existing.genreChecked)) {
+      return existing;
     }
 
     ArtistGenreResult? result;
+    var contacted = false;
     try {
       final uri = Uri.https('itunes.apple.com', '/search', {
         'term': cleanArtist,
@@ -1623,6 +1731,7 @@ class CatalogScanService {
           .get(uri, headers: const {'User-Agent': _userAgent})
           .timeout(_timeout);
       if (res.statusCode == 200) {
+        contacted = true;
         result = parseItunesArtistResponse(
           _decodeBody(res),
           artist: cleanArtist,
@@ -1639,9 +1748,27 @@ class CatalogScanService {
           genres: result.genres,
           source: result.source,
           scannedAt: result.scannedAt,
+          genreChecked: true,
         );
+      } else {
+        result = result.copyWith(genreChecked: true);
       }
       _artistCache[key] = result;
+      await _saveCache();
+      return result;
+    }
+
+    if (contacted) {
+      final previous = _artistCache[key];
+      final cleanMiss =
+          (previous ??
+                  ArtistGenreResult(
+                    genres: const [],
+                    source: 'none',
+                    scannedAt: DateTime.now(),
+                  ))
+              .copyWith(scannedAt: DateTime.now(), genreChecked: true);
+      _artistCache[key] = cleanMiss;
       await _saveCache();
     }
     return result;
@@ -1882,6 +2009,7 @@ class CatalogScanService {
     String? squareStreamUrl;
     String? wideStreamUrl;
     var checkedCleanly = false;
+    var inspectedApplePage = false;
     var hadTransientFailure = false;
 
     for (final appleUrl in lookup.appleLinkUrls.take(3)) {
@@ -1895,11 +2023,14 @@ class CatalogScanService {
               .timeout(const Duration(seconds: 12));
           if (res.statusCode == 200) {
             pageRes = res;
+            inspectedApplePage = true;
             break;
           }
           if (res.statusCode == 404) {
+            inspectedApplePage = true;
             break;
           }
+          if (attempt == 1) hadTransientFailure = true;
         } catch (_) {
           if (attempt == 1) hadTransientFailure = true;
         }
@@ -1934,8 +2065,8 @@ class CatalogScanService {
 
     if (!checkedCleanly &&
         !hadTransientFailure &&
-        lookup.itunesContacted &&
-        lookup.appleLinkUrls.isEmpty) {
+        (inspectedApplePage ||
+            (lookup.itunesContacted && lookup.appleLinkUrls.isEmpty))) {
       checkedCleanly = true;
     }
 
@@ -1961,6 +2092,10 @@ class CatalogScanService {
                   ? lookup.genreSource
                   : (existing?.source ?? 'none'),
               scannedAt: DateTime.now(),
+              genreChecked:
+                  (existing?.genreChecked ?? false) ||
+                  lookup.genres.isNotEmpty ||
+                  lookup.itunesContacted,
               videoProfileStreamUrl: squareStreamUrl,
               clearVideoProfileStreamUrl: checkedCleanly && squareStreamUrl == null,
               videoProfileWideStreamUrl: wideStreamUrl,
@@ -2147,8 +2282,8 @@ class CatalogScanService {
       if (includeVideoProfile &&
           !resolvedVideoThisRun &&
           !appleHadTransientFailure &&
-          itunesContacted &&
-          appleLinkUrls.isEmpty) {
+          (applePagesConfirmedNoPhoto ||
+              (itunesContacted && appleLinkUrls.isEmpty))) {
         videoCheckedCleanly = true;
         videoVersion = currentArtistVideoVersion;
         videoSquareUrl = null;
@@ -2204,6 +2339,8 @@ class CatalogScanService {
 
     if (genres.isEmpty &&
         savedImagePath == null &&
+        !checkedAppleCleanly &&
+        !itunesContacted &&
         !videoCheckedCleanly &&
         videoSquareUrl == null &&
         videoWideUrl == null) {
@@ -2214,6 +2351,10 @@ class CatalogScanService {
       genres: genres,
       source: genreSource,
       scannedAt: DateTime.now(),
+      genreChecked:
+          (existing?.genreChecked ?? false) ||
+          genres.isNotEmpty ||
+          itunesContacted,
       imagePath: savedImagePath,
       imageSource: savedImageSource,
       imageVersion: checkedAppleCleanly
@@ -4132,6 +4273,7 @@ class CatalogScanService {
     Uri? baseUri,
     int quality = StorageService.defaultAnimatedArtworkQuality,
     bool preferTall = false,
+    bool requireTallPortrait = false,
   }) {
     final lines = masterM3u8
         .split(RegExp(r'\r?\n'))
@@ -4157,6 +4299,7 @@ class CatalogScanService {
       final isExactSquare = w == h;
       final isNearSquare = ratio >= 0.85;
       final isTallPortrait = h > w && ratio >= 0.60 && ratio <= 0.88;
+      if (requireTallPortrait && !isTallPortrait) continue;
       // Allow 1:1 square and Apple Music 3:4 tall editorial covers; skip
       // extreme wide banners or tiny thumbnails.
       final isAcceptable = isExactSquare || isNearSquare || isTallPortrait;

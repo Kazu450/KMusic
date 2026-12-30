@@ -44,6 +44,14 @@ class LibraryScanner {
     'telegram',
   };
 
+  /// Passive permission check for silent background/startup scans (never
+  /// triggers an Android permission dialog).
+  Future<bool> hasAudioPermission() async {
+    if (!Platform.isAndroid) return true;
+    if ((await Permission.audio.status).isGranted) return true;
+    return (await Permission.storage.status).isGranted;
+  }
+
   Future<bool> ensureAudioPermission() async {
     if (!Platform.isAndroid) return true;
 
@@ -181,10 +189,53 @@ class LibraryScanner {
   Future<List<AudioTrack>> scanNewFiles(
     List<String> dirs,
     Set<String> known,
-  ) async {
+  ) async => (await scanNewFilesWithPresence(dirs, known)).added;
+
+  /// Walks [dirs] once in a background isolate, skipping metadata/stat reads
+  /// for every file already in [known] while recording which [known] paths
+  /// are still present so callers can prune deleted tracks with zero extra
+  /// disk checks.
+  Future<({List<AudioTrack> added, Set<String> present})>
+  scanNewFilesWithPresence(List<String> dirs, Set<String> known) async {
     final artDir = await _storage.artworkCacheDir;
     final excluded = _storage.options.excluded;
-    return Isolate.run(() => _scanDirectories(dirs, artDir, excluded, known));
+    return Isolate.run(
+      () => _scanNewFilesInWorker(dirs, artDir, excluded, known),
+    );
+  }
+
+  static Future<({List<AudioTrack> added, Set<String> present})>
+  _scanNewFilesInWorker(
+    List<String> directoryPaths,
+    Directory artDir,
+    List<String> excluded,
+    Set<String> known,
+  ) async {
+    final discoveredFiles = <File>[];
+    final seenNewPaths = <String>{};
+    final presentKnown = <String>{};
+    final knownNormalized = {for (final path in known) p.normalize(path)};
+    final normalizedExcluded = _normalizeExcluded(excluded);
+
+    for (final dirPath in directoryPaths) {
+      final dir = Directory(dirPath);
+      if (!dir.existsSync()) continue;
+      _walkDirectorySync(
+        dir,
+        discoveredFiles: discoveredFiles,
+        seenNewPaths: seenNewPaths,
+        knownNormalized: knownNormalized,
+        presentKnown: presentKnown,
+        normalizedExcluded: normalizedExcluded,
+        isVolumeRoot: _isRemovableVolumeRootPath(dirPath),
+      );
+    }
+
+    if (discoveredFiles.isEmpty) {
+      return (added: const <AudioTrack>[], present: presentKnown);
+    }
+    final added = await _parseFiles(discoveredFiles, artDir);
+    return (added: added, present: presentKnown);
   }
 
   static Future<List<AudioTrack>> _scanInBackground(
@@ -201,22 +252,46 @@ class LibraryScanner {
     bool Function(File)? shouldRead,
   ]) async {
     final discoveredFiles = <File>[];
-    final seenPaths = known ?? <String>{};
+    final seenNewPaths = <String>{};
+    final knownNormalized = known == null
+        ? null
+        : {for (final path in known) p.normalize(path)};
+    final normalizedExcluded = _normalizeExcluded(excluded);
 
     for (final dirPath in directoryPaths) {
       final dir = Directory(dirPath);
-      if (!await dir.exists()) continue;
-      await _walkDirectory(
+      if (!dir.existsSync()) continue;
+      _walkDirectorySync(
         dir,
         discoveredFiles: discoveredFiles,
-        seenPaths: seenPaths,
-        excluded: excluded,
+        seenNewPaths: seenNewPaths,
+        knownNormalized: knownNormalized,
+        presentKnown: null,
+        normalizedExcluded: normalizedExcluded,
         isVolumeRoot: _isRemovableVolumeRootPath(dirPath),
       );
     }
 
     if (shouldRead != null) discoveredFiles.retainWhere(shouldRead);
+    if (discoveredFiles.isEmpty) return const <AudioTrack>[];
     return _parseFiles(discoveredFiles, artDir);
+  }
+
+  static List<String> _normalizeExcluded(List<String> excluded) {
+    if (excluded.isEmpty) return const [];
+    return [
+      for (final path in excluded)
+        if (path.trim().isNotEmpty) p.normalize(path),
+    ];
+  }
+
+  static bool _isExcludedDir(String dirPath, List<String> normalizedExcluded) {
+    if (normalizedExcluded.isEmpty) return false;
+    final normalized = p.normalize(dirPath);
+    for (final ex in normalizedExcluded) {
+      if (p.equals(ex, normalized) || p.isWithin(ex, normalized)) return true;
+    }
+    return false;
   }
 
   static bool _isRemovableVolumeRootPath(String dirPath) {
@@ -231,24 +306,29 @@ class LibraryScanner {
         segments[1] != 'self';
   }
 
-  static Future<void> _walkDirectory(
+  static void _walkDirectorySync(
     Directory dir, {
     required List<File> discoveredFiles,
-    required Set<String> seenPaths,
+    required Set<String> seenNewPaths,
+    required Set<String>? knownNormalized,
+    required Set<String>? presentKnown,
     required bool isVolumeRoot,
-    required List<String> excluded,
+    required List<String> normalizedExcluded,
     int depth = 0,
-  }) async {
-    if (depth > 12 ||
-        excluded.any(
-          (path) => p.equals(path, dir.path) || p.isWithin(path, dir.path),
-        ))
-      return;
+  }) {
+    if (depth > 12 || _isExcludedDir(dir.path, normalizedExcluded)) return;
     try {
-      await for (final entity in dir.list(followLinks: false)) {
+      for (final entity in dir.listSync(followLinks: false)) {
         if (entity is File) {
-          if (_isSupportedAudioFile(entity.path) &&
-              seenPaths.add(entity.path)) {
+          final path = entity.path;
+          if (!_isSupportedAudioFile(path)) continue;
+          final normalizedPath = p.normalize(path);
+          if (knownNormalized != null &&
+              knownNormalized.contains(normalizedPath)) {
+            presentKnown?.add(normalizedPath);
+            continue;
+          }
+          if (seenNewPaths.add(normalizedPath)) {
             discoveredFiles.add(entity);
           }
         } else if (entity is Directory) {
@@ -258,11 +338,13 @@ class LibraryScanner {
             continue;
           }
           if (name == 'android' && depth <= 1) continue;
-          await _walkDirectory(
+          _walkDirectorySync(
             entity,
             discoveredFiles: discoveredFiles,
-            seenPaths: seenPaths,
-            excluded: excluded,
+            seenNewPaths: seenNewPaths,
+            knownNormalized: knownNormalized,
+            presentKnown: presentKnown,
+            normalizedExcluded: normalizedExcluded,
             isVolumeRoot: isVolumeRoot,
             depth: depth + 1,
           );

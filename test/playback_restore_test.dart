@@ -19,7 +19,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
-import 'package:kazu_music/main.dart' show kAudioServiceConfig;
+import 'package:kazu_music/main.dart' show KMusicApp, kAudioServiceConfig;
 import 'package:kazu_music/models/audio_track.dart';
 import 'package:kazu_music/models/listening_history.dart';
 import 'package:kazu_music/screens/album_detail_screen.dart';
@@ -45,6 +45,7 @@ import 'package:kazu_music/theme/app_tokens.dart';
 import 'package:kazu_music/widgets/queue_sheet.dart';
 import 'package:kazu_music/widgets/track_tile.dart';
 import 'package:kazu_music/widgets/playback_buttons.dart';
+import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
@@ -872,7 +873,7 @@ void main() {
       expect(find.text('Settings'), findsOneWidget);
       for (final entry in {
         'Playback': 'Crossfade',
-        'Appearance': 'Now Playing style',
+        'Appearance': 'Animated Artwork Canvas',
         'Lyrics': 'Lyrics font size',
         'Music library': 'Scan device music',
         'Rewind & backup': 'Listening History',
@@ -1285,6 +1286,52 @@ void main() {
     expect(find.text('active'), findsNothing);
     expect(find.text('0 up next'), findsOneWidget);
   });
+
+  testWidgets(
+    'Android system bars stay transparent through Profile and Rewind',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 820);
+      tester.view.viewPadding = const FakeViewPadding(top: 30, bottom: 48);
+      tester.view.padding = tester.view.viewPadding;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewPadding);
+      final controller = (await tester.runAsync(() async {
+        final (:controller, :handler) = await setupQueue();
+        handler.finishLoad.complete();
+        await controller.initialize();
+        return controller;
+      }))!;
+      void checkBars() {
+        final style = SystemChrome.latestStyle!;
+        expect(style.statusBarColor, Colors.transparent);
+        expect(style.statusBarIconBrightness, Brightness.light);
+        expect(style.systemStatusBarContrastEnforced, isFalse);
+        expect(style.systemNavigationBarColor, Colors.transparent);
+        expect(style.systemNavigationBarDividerColor, Colors.transparent);
+        expect(style.systemNavigationBarContrastEnforced, isFalse);
+      }
+
+      await tester.pumpWidget(KMusicApp(controller: controller));
+      await tester.pumpAndSettle();
+      checkBars();
+      await tester.tap(find.byTooltip('Profile'));
+      await tester.pumpAndSettle();
+      checkBars();
+      await tester.tap(find.text('Open Rewind'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      checkBars();
+      await tester.pumpAndSettle();
+      expect(find.byType(ReplayScreen), findsOneWidget);
+      checkBars();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      checkBars();
+    },
+  );
 
   testWidgets('Clearing recent searches requires explicit confirmation', (
     tester,
@@ -1822,7 +1869,7 @@ void main() {
   });
 
   testWidgets(
-    'OnboardingScreen is unboxed, navigates all steps, and updates Now Playing style',
+    'OnboardingScreen is unboxed and navigates all 3 steps cleanly',
     (tester) async {
       final controller = (await tester.runAsync(() async {
         SharedPreferences.setMockInitialValues({});
@@ -1862,34 +1909,22 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Welcome step: unboxed (zero ElevatedButton or rounded ClipRRect cards), zero transient callbacks when reduced motion is on.
+      // Step 1: Welcome (unboxed, zero ElevatedButton or rounded ClipRRect cards).
       expect(find.text('WELCOME TO'), findsOneWidget);
       expect(find.text('Get Started'), findsOneWidget);
       expect(find.byType(ElevatedButton), findsNothing);
       expect(find.byType(ClipRRect), findsNothing);
       expect(tester.binding.transientCallbackCount, 0);
 
-      // Step 2: Now Playing style (Standard vs Immersive).
+      // Step 2: Permissions (Standard/Immersive chooser removed).
       await tester.tap(find.text('Get Started'));
       await tester.pumpAndSettle();
-      expect(find.text('NOW PLAYING'), findsOneWidget);
-      expect(find.text('Standard'), findsOneWidget);
-      expect(find.text('Immersive'), findsOneWidget);
-      expect(controller.nowPlayingLayout, NowPlayingLayout.immersive);
-
-      await tester.ensureVisible(find.text('Standard'));
-      await tester.tap(find.text('Standard'));
-      await tester.pumpAndSettle();
-      expect(controller.nowPlayingLayout, NowPlayingLayout.classic);
-
-      // Step 3: Permissions.
-      await tester.tap(find.text('Continue'));
-      await tester.pumpAndSettle();
+      expect(find.text('NOW PLAYING'), findsNothing);
       expect(find.text('PERMISSIONS'), findsOneWidget);
       expect(find.text('Music & Audio'), findsOneWidget);
       expect(find.text('All Files Access'), findsOneWidget);
 
-      // Step 4: Library setup.
+      // Step 3: Library setup.
       await tester.tap(find.text('Continue'));
       await tester.pumpAndSettle();
       expect(find.text('YOUR LIBRARY'), findsOneWidget);
@@ -1959,26 +1994,14 @@ void main() {
             reason: 'HomeShell on $label:\n${captured.join('\n')}',
           );
 
-          // Classic Now Playing
-          await controller.setNowPlayingLayout(NowPlayingLayout.classic);
+          // Immersive Now Playing
           await tester.pumpWidget(wrap(const NowPlayingScreen()));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 50));
           expect(
             captured,
             isEmpty,
-            reason: 'NowPlaying Classic on $label:\n${captured.join('\n')}',
-          );
-
-          // Full Art (Immersive) Now Playing
-          await controller.setNowPlayingLayout(NowPlayingLayout.immersive);
-          await tester.pumpWidget(wrap(const NowPlayingScreen()));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 50));
-          expect(
-            captured,
-            isEmpty,
-            reason: 'NowPlaying Full Art on $label:\n${captured.join('\n')}',
+            reason: 'NowPlaying Immersive on $label:\n${captured.join('\n')}',
           );
 
           // Album Detail Screen
@@ -2846,59 +2869,51 @@ void main() {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(740, 360);
 
-      for (final layout in [
-        NowPlayingLayout.immersive,
-        NowPlayingLayout.classic,
-      ]) {
-        await controller.setNowPlayingLayout(layout);
-        final captured = <FlutterErrorDetails>[];
-        final prevOnError = FlutterError.onError;
-        FlutterError.onError = captured.add;
-        try {
-          await tester.pumpWidget(
-            ChangeNotifierProvider<MusicController>.value(
-              value: controller,
-              child: MaterialApp(
-                theme: buildKazuTheme(KazuPalette.amoledDark),
-                home: const NowPlayingScreen(),
-              ),
+      final captured = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = captured.add;
+      try {
+        await tester.pumpWidget(
+          ChangeNotifierProvider<MusicController>.value(
+            value: controller,
+            child: MaterialApp(
+              theme: buildKazuTheme(KazuPalette.amoledDark),
+              home: const NowPlayingScreen(),
             ),
-          );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 50));
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
 
-          await tester.tap(find.text('Lyrics').first);
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
+        await tester.tap(find.text('Lyrics').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
 
-          expect(
-            captured,
-            isEmpty,
-            reason:
-                'Landscape lyrics overflow in $layout:\n${captured.join('\n')}',
-          );
-          final lyricsFinder = find.byType(SyncedLyricsView);
-          expect(lyricsFinder, findsOneWidget);
-          final lyricsSize = tester.getSize(lyricsFinder);
-          expect(
-            lyricsSize.height,
-            greaterThanOrEqualTo(260),
-            reason:
-                'Expected tall landscape lyrics pane in $layout, got $lyricsSize',
-          );
-          expect(
-            find.textContaining('First landscape lyric line'),
-            findsOneWidget,
-          );
-          expect(
-            find.textContaining('Second landscape lyric line'),
-            findsOneWidget,
-          );
-        } finally {
-          FlutterError.onError = prevOnError;
-        }
-        await tester.pumpWidget(const SizedBox());
+        expect(
+          captured,
+          isEmpty,
+          reason: 'Landscape lyrics overflow:\n${captured.join('\n')}',
+        );
+        final lyricsFinder = find.byType(SyncedLyricsView);
+        expect(lyricsFinder, findsOneWidget);
+        final lyricsSize = tester.getSize(lyricsFinder);
+        expect(
+          lyricsSize.height,
+          greaterThanOrEqualTo(260),
+          reason: 'Expected tall landscape lyrics pane, got $lyricsSize',
+        );
+        expect(
+          find.textContaining('First landscape lyric line'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Second landscape lyric line'),
+          findsOneWidget,
+        );
+      } finally {
+        FlutterError.onError = prevOnError;
       }
+      await tester.pumpWidget(const SizedBox());
     },
   );
 
@@ -3835,6 +3850,393 @@ sq_1080.m3u8
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  test(
+    'Scan on startup is enabled by default, runs silently off-thread without permission popups, preserves edits, defers while backgrounded, and skips UI churn when unchanged',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final dir = await Directory.systemTemp.createTemp('km_startup_autoscan_');
+      final musicDir = Directory('${dir.path}/music')..createSync();
+      final excludedDir = Directory('${musicDir.path}/ringtones')..createSync();
+      final oldFile = File('${musicDir.path}/existing_song.mp3')
+        ..writeAsStringSync('audio-old');
+      final newFile = File('${musicDir.path}/fresh_song.mp3')
+        ..writeAsStringSync('audio-new');
+      File('${excludedDir.path}/alarm.mp3').writeAsStringSync('audio-excl');
+
+      final storage = StorageService(
+        await SharedPreferences.getInstance(),
+        dir,
+      );
+      await storage.saveOnboardingCompleted(true);
+      await storage.saveWatchedFolders([musicDir.path]);
+      await storage.saveTagSchemaVersion(StorageService.currentTagSchemaVersion);
+      await storage.options.set('excluded', [excludedDir.path]);
+      storage.options.wifi = false;
+
+      // Default must be enabled.
+      expect(storage.options.flag('startup'), isTrue);
+
+      final editedExisting = AudioTrack(
+        id: 'existing_1',
+        title: 'My Custom Edited Title',
+        artist: 'Custom Artist',
+        album: 'Custom Album',
+        filePath: oldFile.path,
+        folderPath: musicDir.path,
+        fileSizeBytes: oldFile.lengthSync(),
+        dateAdded: DateTime(2026, 1, 1),
+        durationMs: 210000,
+        format: 'MP3',
+      );
+      await storage.saveTracks([editedExisting]);
+
+      // 1. Without granted permission, silent startup scan must NOT pop up a
+      //    permission prompt or show an error state.
+      final deniedScanner = _TrackingStartupScanner(storage)
+        ..hasPermission = false;
+      final deniedHandler = _RestoringAudioHandler()..finishLoad.complete();
+      final deniedCtrl = _StartupScanTestController(
+        storage,
+        deniedScanner,
+        deniedHandler,
+      );
+      await deniedCtrl.initialize();
+      await deniedCtrl.waitForStartupScan();
+      expect(deniedScanner.hasPermissionCalls, 1);
+      expect(deniedScanner.ensurePermissionCalls, 0);
+      expect(deniedScanner.presenceScanCalls, 0);
+      expect(deniedCtrl.errorMessage, isNull);
+      expect(deniedCtrl.viewState, LibraryViewState.data);
+      expect(deniedCtrl.allTracks.length, 1);
+      deniedCtrl.dispose();
+
+      // 2. When backgrounded at cold start, startup scan waits until foreground
+      //    resume, then discovers ONLY fresh_song.mp3, skips excluded folders,
+      //    preserves My Custom Edited Title, and never sets isScanning/loading.
+      final scanner = _TrackingStartupScanner(storage)..hasPermission = true;
+      final handler = _RestoringAudioHandler()..finishLoad.complete();
+      final ctrl = _StartupScanTestController(
+        storage,
+        scanner,
+        handler,
+        startupScanDelay: Duration.zero,
+      );
+      var initialized = false;
+      var sawScanningFlag = false;
+      var sawLoadingAfterInit = false;
+      var notifyCount = 0;
+      ctrl.addListener(() {
+        notifyCount++;
+        if (ctrl.isScanning) sawScanningFlag = true;
+        if (initialized && ctrl.viewState == LibraryViewState.loading) {
+          sawLoadingAfterInit = true;
+        }
+      });
+
+      ctrl.onAppBackgrounded();
+      await ctrl.initialize();
+      initialized = true;
+      await ctrl.waitForStartupScan();
+      expect(scanner.presenceScanCalls, 0);
+      expect(ctrl.allTracks.length, 1);
+
+      await ctrl.onAppResumed();
+      await ctrl.waitForStartupScan();
+      expect(scanner.hasPermissionCalls, 1);
+      expect(scanner.ensurePermissionCalls, 0);
+      expect(scanner.presenceScanCalls, 1);
+      expect(sawScanningFlag, isFalse);
+      expect(sawLoadingAfterInit, isFalse);
+      expect(ctrl.allTracks.length, 2);
+      expect(
+        ctrl.allTracks
+            .firstWhere((t) => p.equals(t.filePath, oldFile.path))
+            .title,
+        'My Custom Edited Title',
+      );
+      expect(
+        ctrl.allTracks.any((t) => p.equals(t.filePath, newFile.path)),
+        isTrue,
+      );
+      expect(
+        ctrl.allTracks.any((t) => t.filePath.contains('ringtones')),
+        isFalse,
+      );
+
+      // 3. Re-running silent startup scan with zero changes emits zero UI notifications.
+      notifyCount = 0;
+      final secondAdded = await ctrl.scanDeviceMusic(onlyNew: true, silent: true);
+      expect(secondAdded, 0);
+      expect(notifyCount, 0);
+
+      ctrl.dispose();
+
+      // 4. Turning Scan on startup OFF prevents scanning on initialize().
+      await storage.options.set('startup', false);
+      final offScanner = _TrackingStartupScanner(storage)..hasPermission = true;
+      final offHandler = _RestoringAudioHandler()..finishLoad.complete();
+      final offCtrl = _StartupScanTestController(
+        storage,
+        offScanner,
+        offHandler,
+      );
+      await offCtrl.initialize();
+      await offCtrl.waitForStartupScan();
+      expect(offScanner.hasPermissionCalls, 0);
+      expect(offScanner.presenceScanCalls, 0);
+      offCtrl.dispose();
+
+      await storage.waitForCleanup();
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    },
+  );
+
+  test(
+    'restarting app does not re-scan cached metadata, clean misses, or rate-limited lookups, and metadata cache stays unlimited across media cache clears/limits',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final dir = await Directory.systemTemp.createTemp('km_meta_restart_');
+      addTearDown(() {
+        try {
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+
+      final prefs = await SharedPreferences.getInstance();
+      final storage1 = StorageService(prefs, dir);
+      await storage1.saveTagSchemaVersion(
+        StorageService.currentTagSchemaVersion,
+      );
+      await storage1.saveAutoFetchLyrics(false);
+      await storage1.options.set('startup', false);
+
+      final track1 = AudioTrack(
+        id: 'mr1',
+        filePath: (await File('${dir.path}/hit.mp3').writeAsBytes([1])).path,
+        title: 'Big Hit',
+        artist: 'Pop Star',
+        album: 'Chart Album',
+        durationMs: 200000,
+        format: 'MP3',
+        fileSizeBytes: 1,
+        folderPath: dir.path,
+        dateAdded: DateTime(2026),
+      );
+      final track2 = AudioTrack(
+        id: 'mr2',
+        filePath: (await File('${dir.path}/rare.mp3').writeAsBytes([2])).path,
+        title: 'Rare Demo',
+        artist: 'Local Producer',
+        album: 'Unreleased Bootleg',
+        durationMs: 180000,
+        format: 'MP3',
+        fileSizeBytes: 1,
+        folderPath: dir.path,
+        dateAdded: DateTime(2026),
+      );
+      await storage1.saveTracks([track1, track2]);
+
+      // Launch 1:
+      // - Chart Album: iTunes succeeds, MusicBrainz returns 503 (rate limit).
+      // - Unreleased Bootleg / Local Producer: clean 200 empty misses (no match,
+      //   no genre, no portrait, no video).
+      var mbCalls = 0;
+      var allowMb200 = false;
+      final launch1Urls = <Uri>[];
+      http.Client makeClient(List<Uri> log) => MockClient((request) async {
+        final uri = request.url;
+        log.add(uri);
+        if (uri.host == 'musicbrainz.org') {
+          mbCalls++;
+          if (!allowMb200) return http.Response('Rate limited', 503);
+          return http.Response(
+            jsonEncode({
+              'release-groups': [
+                {
+                  'title': 'Chart Album',
+                  'primary-type': 'Album',
+                  'first-release-date': '2024-05-01',
+                  'artist-credit': [
+                    {'name': 'Pop Star'},
+                  ],
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (uri.host == 'itunes.apple.com') {
+          final term = (uri.queryParameters['term'] ?? '').toLowerCase();
+          if (term.contains('chart album')) {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'collectionName': 'Chart Album',
+                    'artistName': 'Pop Star',
+                    'trackCount': 12,
+                    'primaryGenreName': 'Pop',
+                    'releaseDate': '2024-05-01T07:00:00Z',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (uri.queryParameters['entity'] == 'musicArtist' &&
+              term.contains('pop star')) {
+            return http.Response(
+              jsonEncode({
+                'resultCount': 1,
+                'results': [
+                  {
+                    'artistName': 'Pop Star',
+                    'primaryGenreName': 'Pop',
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode({'resultCount': 0, 'results': []}),
+            200,
+          );
+        }
+        if (uri.host == 'api.deezer.com') {
+          return http.Response(jsonEncode({'data': []}), 200);
+        }
+        return http.Response('{}', 404);
+      });
+
+      final catalog1 = CatalogScanService(storage1, client: makeClient(launch1Urls));
+      final ctrl1 = _MetadataController(storage1, catalog1);
+      await ctrl1.initialize();
+      await ctrl1.firstScan.future.timeout(const Duration(seconds: 5));
+      await catalog1.flushChanges();
+      await storage1.waitForCleanup();
+
+      // MusicBrainz 503 on Chart Album backed off so Unreleased Bootleg didn't
+      // hammer MusicBrainz again in the same scan.
+      expect(mbCalls, 1);
+      expect(
+        catalog1.getCachedAlbum('Chart Album', 'Pop Star')?.genre,
+        'Pop',
+      );
+      expect(
+        catalog1.getCachedArtist('Local Producer')?.genreChecked,
+        isTrue,
+      );
+      expect(
+        catalog1.getCachedArtist('Local Producer')?.imageVersion,
+        CatalogScanService.currentArtistImageVersion,
+      );
+      ctrl1.dispose();
+
+      // Simulate full app restart (brand-new StorageService, CatalogScanService,
+      // and MusicController reading from the same disk cache), even with all
+      // media caches set to Disabled (-1) and cleared:
+      // 1. Metadata cache remains intact (unlimited, never cleared by media limits).
+      // 2. Startup autoScanCatalog makes ZERO network requests and NEVER flips
+      //    isScanningCatalog to true!
+      final storage2 = StorageService(prefs, dir);
+      await storage2.saveCacheLimit(-1);
+      await storage2.trimDownloads({}, clear: true);
+      final launch2Urls = <Uri>[];
+      final catalog2 = CatalogScanService(storage2, client: makeClient(launch2Urls));
+      final ctrl2 = _MetadataController(storage2, catalog2);
+      var sawScanningOnRestart = false;
+      ctrl2.addListener(() {
+        if (ctrl2.isScanningCatalog) sawScanningOnRestart = true;
+      });
+      await ctrl2.initialize();
+      await ctrl2.firstScan.future.timeout(const Duration(seconds: 5));
+      await storage2.waitForCleanup();
+
+      expect(launch2Urls, isEmpty);
+      expect(sawScanningOnRestart, isFalse);
+      expect(
+        catalog2.getCachedAlbum('Chart Album', 'Pop Star')?.genre,
+        'Pop',
+      );
+      expect(
+        catalog2.getCachedArtist('Pop Star')?.genres,
+        ['Pop'],
+      );
+
+      // Explicit user action ("Scan & download all" clears cooldowns) retries
+      // previously rate-limited Chart Album and completes its MusicBrainz version.
+      allowMb200 = true;
+      ctrl2.clearCatalogCooldowns();
+      await ctrl2.autoScanCatalog();
+      await catalog2.flushChanges();
+      expect(launch2Urls, isNotEmpty);
+      expect(
+        catalog2
+            .getCachedAlbum('Chart Album', 'Pop Star')
+            ?.releaseTypeScanVersion,
+        CatalogScanService.currentReleaseTypeScanVersion,
+      );
+
+      ctrl2.dispose();
+    },
+  );
+}
+
+class _TrackingStartupScanner extends LibraryScanner {
+  _TrackingStartupScanner(super.storage);
+
+  bool hasPermission = true;
+  int hasPermissionCalls = 0;
+  int ensurePermissionCalls = 0;
+  int presenceScanCalls = 0;
+
+  @override
+  Future<bool> hasAudioPermission() async {
+    hasPermissionCalls++;
+    return hasPermission;
+  }
+
+  @override
+  Future<bool> ensureAudioPermission() async {
+    ensurePermissionCalls++;
+    return hasPermission;
+  }
+
+  @override
+  Future<({List<AudioTrack> added, Set<String> present})>
+  scanNewFilesWithPresence(List<String> dirs, Set<String> known) {
+    presenceScanCalls++;
+    return super.scanNewFilesWithPresence(dirs, known);
+  }
+}
+
+class _StartupScanTestController extends MusicController {
+  _StartupScanTestController(
+    StorageService storage,
+    LibraryScanner scanner,
+    KazuAudioHandler handler, {
+    super.startupScanDelay = Duration.zero,
+  }) : super(
+         storage: storage,
+         scanner: scanner,
+         audioHandler: handler,
+         lyricsAutoDownloadDelay: Duration.zero,
+       );
+
+  @override
+  Future<void> autoScanCatalog({
+    bool forceRefresh = false,
+    Set<String>? importedPaths,
+  }) async {}
+
+  @override
+  Future<void> autoDownloadLyrics({
+    Set<String>? importedPaths,
+    bool forceRetryMisses = false,
+  }) async {}
 }
 
 class _LifecyclePlayer extends Fake implements AudioPlayer {

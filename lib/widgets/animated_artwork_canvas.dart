@@ -1586,6 +1586,32 @@ class FullBleedAnimatedCanvas extends StatelessWidget {
   }
 }
 
+/// Shared top gradient for edge-to-edge album and Now Playing artwork.
+class ArtworkTopShade extends StatelessWidget {
+  const ArtworkTopShade({super.key, required this.topInset});
+
+  final double topInset;
+
+  @override
+  Widget build(BuildContext context) => Positioned(
+    top: 0,
+    left: 0,
+    right: 0,
+    height: topInset + 48,
+    child: IgnorePointer(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Colors.black.withValues(alpha: 0.34), Colors.transparent],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 /// Smooth, single-pass elliptical curved dissolve from the lower portion of a
 /// tall artwork hero into [color]. Because every iso-opacity contour follows a
 /// wide gentle ellipse rather than a flat horizontal strip, there is never a

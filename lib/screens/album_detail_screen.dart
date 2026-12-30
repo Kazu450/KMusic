@@ -316,31 +316,17 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
 
     final effectiveArt = liveAlbum?.artworkPath ?? _artworkPath;
     final artistId = (liveAlbum ?? widget.album).primaryArtistId;
-    final isFullArt = controller.nowPlayingLayout == NowPlayingLayout.immersive;
-    final customCanvas = isFullArt
-        ? controller.tallCanvasPathForAlbum(
-            _albumName,
-            _artistName,
-            artistId: artistId,
-          )
-        : controller.canvasPathForAlbum(
-            _albumName,
-            _artistName,
-            artistId: artistId,
-          );
-    final customCanvasFallback = isFullArt
-        ? controller.tallCanvasFallbackUrlForAlbum(
-            _albumName,
-            _artistName,
-            artistId: artistId,
-          )
-        : controller.canvasFallbackUrlForAlbum(
-            _albumName,
-            _artistName,
-            artistId: artistId,
-          );
+    final customCanvas = controller.tallCanvasPathForAlbum(
+      _albumName,
+      _artistName,
+      artistId: artistId,
+    );
+    final customCanvasFallback = controller.tallCanvasFallbackUrlForAlbum(
+      _albumName,
+      _artistName,
+      artistId: artistId,
+    );
     final showFullArtAlbumHero =
-        isFullArt &&
         controller.animatedCanvasEnabled &&
         FullBleedAnimatedCanvas.hasPlayableCanvas(customCanvas);
 
@@ -604,28 +590,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                                     alignment: Alignment.topCenter,
                                   ),
                                 ),
-                                Positioned(
-                                  top: 0,
-                                  left: 0,
-                                  right: 0,
-                                  height: topPad + 48,
-                                  child: IgnorePointer(
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        gradient: LinearGradient(
-                                          begin: Alignment.topCenter,
-                                          end: Alignment.bottomCenter,
-                                          colors: [
-                                            Colors.black.withValues(
-                                              alpha: 0.34,
-                                            ),
-                                            Colors.transparent,
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                                ArtworkTopShade(topInset: topPad),
                                 Positioned(
                                   top: topPad + 8,
                                   left: 16,
@@ -759,19 +724,6 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                                       : maxByHeight;
                                   final artSize = raw.clamp(170.0, 300.0);
                                   const artRadius = KazuPalette.radiusControl;
-                                  if (customCanvas != null &&
-                                      controller.animatedCanvasEnabled) {
-                                    return AnimatedAlbumCanvas(
-                                      tall: false,
-                                      artworkPath: effectiveArt,
-                                      customCanvasPath: customCanvas,
-                                      fallbackCanvasUrl: customCanvasFallback,
-                                      isPlaying: true,
-                                      size: artSize,
-                                      radius: artRadius,
-                                      releaseWhenCovered: true,
-                                    );
-                                  }
                                   return ArtworkBox(
                                     artworkPath: effectiveArt,
                                     size: artSize,

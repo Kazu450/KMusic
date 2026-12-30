@@ -24,6 +24,8 @@ void main() {
     expect(o.number('fade'), 0);
     expect(o.flag('disconnect'), true);
     expect(o.flag('resume'), false);
+    expect(o.flag('startup'), true);
+    expect(o.flag('wifi'), true);
     await o.set('fade', 12);
     await o.set('mono', true);
     await storage.saveHiddenAlbums({'hidden'});

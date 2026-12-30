@@ -12,7 +12,7 @@ class PlayerOptions {
     'mono': false,
     'disconnect': true,
     'resume': false,
-    'startup': false,
+    'startup': true,
     'wifi': true,
     'private': false,
     'tap': true,

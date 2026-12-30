@@ -3,6 +3,33 @@ import 'package:flutter/services.dart';
 
 import 'app_tokens.dart';
 
+const kSystemBarStyle = SystemUiOverlayStyle(
+  statusBarColor: Colors.transparent,
+  statusBarIconBrightness: Brightness.light,
+  statusBarBrightness: Brightness.dark,
+  systemStatusBarContrastEnforced: false,
+  systemNavigationBarColor: Colors.transparent,
+  systemNavigationBarDividerColor: Colors.transparent,
+  systemNavigationBarIconBrightness: Brightness.light,
+  systemNavigationBarContrastEnforced: false,
+);
+
+/// Keep the system bars stable even on routes without a Material AppBar.
+class KMusicSystemBars extends StatelessWidget {
+  const KMusicSystemBars({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (Theme.of(context).platform != TargetPlatform.android) return child;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: kSystemBarStyle,
+      child: child,
+    );
+  }
+}
+
 /// Builds Material ThemeData adhering strictly to clean-ui geometric radii,
 /// monochrome typography, and 60-30-10 surfaces.
 ThemeData buildKazuTheme(KazuPalette p) {
@@ -64,15 +91,7 @@ ThemeData buildKazuTheme(KazuPalette p) {
       elevation: 0,
       scrolledUnderElevation: 0,
       surfaceTintColor: Colors.transparent,
-      systemOverlayStyle: p.isDark
-          ? SystemUiOverlayStyle.light.copyWith(
-              statusBarColor: Colors.transparent,
-              systemNavigationBarColor: p.surface,
-            )
-          : SystemUiOverlayStyle.dark.copyWith(
-              statusBarColor: Colors.transparent,
-              systemNavigationBarColor: p.surface,
-            ),
+      systemOverlayStyle: kSystemBarStyle,
       titleTextStyle: TextStyle(
         fontSize: 20,
         fontWeight: FontWeight.w700,
